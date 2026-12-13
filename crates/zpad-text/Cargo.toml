@@ -1,0 +1,15 @@
+[package]
+name = "zpad-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+memchr = "2"
+memmap2 = "0.9"
+
+simdutf8 = "0.1"
+[dev-dependencies]
+tempfile = "3"

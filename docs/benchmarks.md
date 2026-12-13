@@ -1,0 +1,266 @@
+# Performance benchmarks
+
+Measured on the Linux development machine:
+
+- AMD Ryzen 7 4800H, 16 GB RAM, NVIDIA RTX 2060 + AMD Radeon iGPU
+  (Hyprland renders on the iGPU).
+- Hyprland/Wayland, Rust 1.99.1, release build (`fat` LTO, stripped).
+- Data directory isolated with `ZPAD_DATA_DIR` for every run.
+- "First frame" is the app's own log when its view builds the first element
+  tree, just before GPUI lays it out; RSS is sampled there, peak is `VmHWM`
+  after one second, steady at two seconds.
+
+## Startup and RSS
+
+```sh
+cargo build --release -p zpad-app
+scripts/bench-startup.sh small
+scripts/bench-startup.sh medium   # 20 MB / 330k lines
+scripts/bench-startup.sh large    # 31 MB / 500k lines
+```
+
+| Case | First frame | RSS at frame | Peak RSS | Steady RSS |
+| --- | --- | --- | --- | --- |
+| Small Go file (warm) | 182–193 ms | 104–108 MB | 165–166 MB | 145–148 MB |
+| 20 MB / 330k lines | 275–276 ms | 122–125 MB | 156 MB | 137 MB |
+| 500k lines / 31 MB | 307–350 ms | 130–133 MB | 187–188 MB | 146–147 MB |
+
+The first run of a freshly built binary takes ~3.0 s while the GPU driver
+compiles shaders; the table's warm runs follow it. The peak includes the
+transient decode buffers (`Vec<u8>` + decoded `String` + rope) while the
+document opens; the steady value is the useful number for a session. Models
+at or above Monaco's 20 MiB / 300k-line thresholds now disable the
+whole-document scans (links, unicode highlighting, occurrences/selection
+highlighting, minimap section headers), which is what brought the 20 MB
+steady RSS from 158 MB to 137 MB.
+
+## Search: 52.6 MB / 850k lines
+
+```sh
+scripts/bench-search.sh
+```
+
+| Operation | Result |
+| --- | --- |
+| Full scan for a query with no hits | 4.8–5.5 ms |
+| Capped scan with 2000 hits | 0.2 ms |
+
+The panel also snapshots the text (a 52 MB clone) on the UI thread before
+scanning off-thread; the engine scan itself is the number above.
+
+## Workspace search: 3000 small files
+
+```sh
+cargo test -p zpad-app --release workspace_search_parallel_bench -- --ignored --nocapture
+```
+
+The benchmark creates 3,000 files of 20 lines each; every fifth file has two
+`needle` matches (1,200 hits total):
+
+| Mode | Result |
+| --- | --- |
+| Sequential decode+scan | 27.5 ms |
+| rayon 64-file batches | 11.1 ms (2.5×) |
+
+Both produce the same hits in sorted path order. Decoded files over 4 MB are
+deferred out of the parallel batch and scanned one at a time, so a workspace
+of large encoded files cannot multiply peak memory by the rayon thread count;
+mmap-backed files above 200 MB stay parallel because they share mapped pages.
+
+## Engine: 500k lines
+
+```sh
+cargo test -p zpad-app --test perf_bench --release -- --ignored --nocapture
+```
+
+Results with 30.9 MB / 500,000 lines and 4 KiB rope chunks. The benchmark
+applies the same options as the app (minimap off; Monaco's large-file mode,
+with whole-document scans disabled, at 20 MiB / 300k lines) and starts its
+timer after the one-time Monaco/language-registry initialization:
+
+| Operation | Result |
+| --- | --- |
+| Model + editor + first frame | 74 ms |
+| 200 scroll steps | 228 ms total, 1.14 ms/step |
+| 100 keystrokes + frame | 147 ms total, 1.47 ms/key |
+| Full text readback | 24.0 ms |
+
+Scrolling and typing are comfortably interactive, and the engine is ready
+~74 ms after the text is available. The app's first frame for the same file,
+including startup and GPU work, is 307–350 ms warm.
+
+## Large encoded files (GBK/BIG5/UTF-16)
+
+A large file that is not UTF-8 is streamed through `encoding_rs` into a
+cached UTF-8 file (64 KiB input / 256 KiB output buffers), then opened with
+the same read-only mmap view and background line index as a UTF-8 file. The
+cache lives in `<data>/cache/large-utf8`, is keyed by canonical path, length,
+mtime and encoding, and is pruned oldest-first to 2 GiB at startup.
+
+| Fixture | First frame cold / warm | Converted cache |
+| --- | --- | --- |
+| 70 MB GBK, 1,000,001 lines | 653 ms / 250 ms | 82 MB |
+| 59 MB BIG5, 1,200,001 lines | 477 ms / 315 ms | 74 MB |
+| 60 MB UTF-16 LE, 800,001 lines | verified in the app | 42 MB |
+
+The cold numbers include the one-time streaming conversion and atomic cache
+write; warm opens map the cached UTF-8 file. Memory stays bounded during
+conversion, and the resulting mmap pages are file-backed rather than a
+resident decoded copy. The status bar keeps the original encoding, byte size
+and path; the open is read-only like every large-file view.
+
+## Large-file virtual view: 1 GiB in the app
+
+```sh
+cargo build --release -p zpad-app
+scripts/bench-1gb-view.sh 3
+```
+
+The release app opens `/tmp/zpad-1gb.txt` in the read-only mmap tab
+(threshold left at its default 50 MB). The
+first-frame RSS is sampled before the background index has touched most
+pages; the post-index RSS is the file-backed mapping, not a second copy.
+
+| Case | Result |
+| --- | --- |
+| Warm first frame | 165–200 ms |
+| First frame RSS | 115–199 MB (the index may have touched some pages) |
+| Background index + full UTF-8 validation | 398–460 ms |
+| RSS after index | ~1.15 GiB (one 1 GiB mmap + app baseline) |
+| Harness wall time to index-complete (includes startup) | 487–567 ms |
+| First run after a rebuild | ~3.1 s while shaders compile |
+
+The standalone P1 index is 178 ms; the app's index task additionally
+validates the whole file as UTF-8 before installing the index, hence the
+~220–260 ms difference. Scrolling uses the contiguous `line_ranges` API: forty
+visible rows take 0.45 ms p95, so the text/index work is well below a
+16 ms frame. PageDown/Home/End and search reveal were exercised on the
+16.5M-line file; End and a search hit near the last line both landed on the
+correct rows. Screenshots: `screenshots/1gb-virtual-view.png` and
+`screenshots/1gb-search.png`.
+
+## Targets vs current
+
+| Target | Current | Status |
+| --- | --- | --- |
+| Cold start <= 300 ms | 182–350 ms warm; ~3.0 s first run | partial (warm met) |
+| 20 MB open <= 1 s | 275–276 ms to first frame | met |
+| 500k editable ready <= 1 s | 74 ms engine-ready; 307–350 ms app first frame | met |
+| 500k scroll 60 fps | 1.14 ms/step (~880 steps/s) | met |
+| Key-to-paint p95 <= 8 ms | 1.47 ms/key average | likely met; p95 not separated |
+| Search 50 MB <= 200 ms | 4.8–5.5 ms | met |
+| RSS <= 150 MB with 20 MB file | 137 MB steady; 122–125 MB at first frame | met |
+| RSS <= 150 MB with 500k lines | 146–147 MB steady | met |
+| 1 GiB first frame <= 300 ms | 165–200 ms warm | met |
+| 1 GiB visible-row work <= 16 ms | 0.45 ms p95 for 40 rows | met |
+| 1 GiB background index | 398–460 ms (includes UTF-8 validation) | met |
+
+The residual RSS is split between the GPU driver stack (`libLLVM` alone is
+~41 MB, plus RADV), the app's own text pages (~35 MB), the 20 MB rope, the
+executable's resident code and the rest of the GPUI renderer. Before
+restricting the drivers the same case used ~225 MB at first frame and
+~308 MB peak.
+
+## P1 text engine: 1 GiB mmap document
+
+```sh
+scripts/bench-1gb.sh
+```
+
+This measures the standalone read-only storage/index layer
+(`crates/zpad-text`), not the GPUI editor. Fixture: 1,073,741,825 bytes of
+UTF-8, 16,519,105 newline-terminated lines (16,519,106 line starts including
+the final empty line), on the same Ryzen 7 4800H / NVMe machine.
+
+| Operation | Result |
+| --- | --- |
+| mmap open | 0.03–0.04 ms |
+| first 100 lines, before any index | < 0.01 ms, RSS 3.6 MiB |
+| full line index, background thread | 148–157 ms |
+| line count | 16,519,106 |
+| checkpoint table | 257 blocks, 6.0 KiB heap |
+| random line jump (range + text) p95 | 0.44–0.46 ms |
+| 40 visible rows (one frame) p95 | 0.45 ms |
+| offset → line p95 | 1.99–2.9 ms |
+| RSS / PSS after index | 1026.7 / 1024.9 MiB |
+| peak RSS (`VmHWM`) | 1026.8 MiB |
+
+The 1 GiB RSS is the file-backed mmap being resident, not a second heap copy:
+the heap checkpoint table is 6 KiB, and peak RSS stayed at about one file
+size rather than two or three. UTF-8 validation is deliberately lazy; the
+first screen and index only touch the bytes they need. CR/LF/CRLF and
+block-boundary cases are covered by the crate's unit tests.
+
+The engine currently supports read-only UTF-8/UTF-8 BOM. The GPUI virtual
+view consumes it directly; editing, Piece Table, lazy encoding conversion
+and worker cancellation remain later phases.
+
+## P2 search: 1 GiB mmap snapshot
+
+```sh
+scripts/bench-1gb-search.sh
+```
+
+Same 1 GiB fixture, searched in place without copying or building a line
+index first.
+
+| Query | Result |
+| --- | --- |
+| Literal, no hit, full scan | ~85 ms per scan (255 ms / 3 runs) |
+| 100 literal patterns (Aho-Corasick), no hit | 270–283 ms |
+| Regex, no hit, full scan | 67–90 ms |
+| Literal with 2000-hit cap | 0.1 ms |
+| Cancellation of a full literal scan | 10.4–10.5 ms latency |
+| RSS after scanning | ~1028 MiB (file-backed mmap, no text copy) |
+
+Each result carries the snapshot version; `SearchOutcome::is_current` is the
+install gate for a later editable model. Literal and multi-literal scans
+check the cancel flag between 8 MiB chunks; regex checks between matches, so
+a regex with no matches can only be cancelled after its current scan. No-hit
+regex scans above are therefore a cancellation-granularity caveat, not a
+latency target.
+
+## Markdown Mermaid preview
+
+```sh
+cargo test -p zpad-app mermaid -- --nocapture
+```
+
+Merman 0.12.3 SVG layout/render in the debug test profile on the same
+machine; times are per diagram and exclude the GPUI raster pass:
+
+| Diagram | Result |
+| --- | --- |
+| Flowchart | 2–8 ms |
+| Sequence | ~2.2 ms |
+| Class / state / ER | 4–5 ms |
+| Mindmap | ~3.1 ms |
+| Gantt / pie / journey / gitGraph / quadrant / xychart / timeline | 0.4–1.5 ms |
+
+The 13-family smoke render completes in about 35–40 ms of CPU across all
+diagrams. GPUI's resvg pass is about 37–39 ms per 2x flowchart once the
+system font database is warm; the first raster in a fresh test process is
+several seconds because GPUI loads system fonts, so it always runs on the
+background queue with a pending placeholder. Mermaid results are cached by
+source + theme + raster policy, so scrolling and later preview frames do not
+render again.
+
+## What changed
+
+- The full tree-sitter language registry (~300 ms of query compilation) is
+  built only when a bundled-language file opens, in the background; Go and
+  plain-text sessions start on the Monarch registry.
+- Vulkan is restricted to the ICD of the GPU with a connected display and
+  EGL vendor enumeration is skipped, so wgpu does not map the software
+  rasterizer, both GPU drivers and their shader compilers.
+- `gpui-monaco-text` is vendored with 4 KiB rope chunks instead of 256 B and
+  `malloc_trim` releases the decode buffers after a large open.
+- Cross-file search scans snapshots off the UI thread and cancels through an
+  atomic flag.
+- Files at or above the configured threshold (default 50 MB) use `zpad-text`
+  mmap in a GPUI `uniform_list`
+  instead of building a `TextModel` rope. `LineIndex::line_ranges` resolves a
+  visible screen with one block lookup; the old per-row `line_text` path
+  would have rescanned up to 4 MB for every row.
+- The background index task validates UTF-8 before installing the index, so
+  an invalid large file shows an error rather than malformed rows.

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=ZPad
+GenericName=Text Editor
+Comment=A fast, lightweight text and code editor
+Exec=zpad %F
+TryExec=zpad
+Icon=zpad
+Terminal=false
+Categories=Utility;TextEditor;Development;
+Keywords=text;editor;code;source;markdown;json;xml;yaml;ini;toml;
+MimeType=text/plain;text/markdown;application/json;application/xml;text/xml;application/x-ini;application/toml;application/x-yaml;application/yaml;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-python;text/x-shellscript;text/x-java;text/javascript;text/css;text/html;text/x-sql;application/sql;application/x-php;application/x-ruby;application/x-perl;text/x-go;text/rust;
+StartupNotify=false
+StartupWMClass=zpad

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <server host="127.0.0.1" port="8080">
+    <tls enabled="true"/>
+    <paths>
+      <data>
+        /var/lib/zpad
+      </data>
+      <logs>
+        /var/log/zpad
+      </logs>sa
+    </paths>
+    <!-- keep this comment -->
+  </server>
+  <list>
+    <item id="1">
+      one
+    </item>
+    <item id="2">
+      two
+    </item>
+  </list>
+</config>

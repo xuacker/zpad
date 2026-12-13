@@ -1,0 +1,71 @@
+[workspace]
+members = [
+    "crates/zpad-app",
+    "crates/zpad-binary",
+    "crates/zpad-core",
+    "crates/zpad-search",
+    "crates/zpad-text",
+    "crates/zpad-theme",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/helloxz/zpad"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+notify = "8"
+# GTK3 dialogs are reliable under both X11 and Wayland on this Linux target;
+# the default xdg-portal backend can block when no portal service is present.
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+
+# GPUI is pinned to the snapshot gpui-monaco 0.2.0 targets. Keeping every
+# GPUI crate on the same exact version is required: they are snapshots of
+# Zed and do not follow semver across releases.
+gpui = { package = "gpui-pre", version = "=0.3.8", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "wayland", "x11"] }
+gpui-monaco = "=0.2.0"
+gpui-monaco-languages = "=0.2.0"
+
+# Official tree-sitter grammars for the high-frequency languages ZPad used to
+# tokenize with Monarch only. They are ABI-compatible with the tree-sitter
+# version gpui-monaco-syntax links (tree-sitter-language 0.1).
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-bash = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-php = "0.25"
+tree-sitter-xml = "0.7"
+tree-sitter-ini = "1.4"
+# The SQL grammar maintained at DerekStride/tree-sitter-sql (the grammar
+# Helix and other editors ship) is published under the crate name
+# `tree-sitter-sequel`; the `tree-sitter-sql` crate is an incompatible 0.19
+# binding.
+tree-sitter-sequel = "0.3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+# Whole-program LTO keeps the binary (and its resident code pages) smaller.
+lto = "fat"
+codegen-units = 16
+panic = "abort"
+strip = "symbols"
+
+[patch.crates-io]
+gpui-monaco = { path = "vendor/gpui-monaco" }
+gpui-monaco-text = { path = "vendor/gpui-monaco-text" }

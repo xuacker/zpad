@@ -1,0 +1,488 @@
+# M0 engine decision record
+
+Date: 2026-12-12
+Status: accepted for M0; revisit when gpui-monaco targets a newer GPUI.
+
+## Question
+
+Can ZPad be rebuilt in Rust on GPUI with a reused code-editor engine, and
+which versions are safe to build the rewrite on?
+
+## Environment
+
+- Ubuntu 24.04, Hyprland 0.56 (Wayland) with Xwayland, NVIDIA RTX 2060 +
+  AMD iGPU, Vulkan 1.3.
+- Rust 1.99.1 (2024 edition), cargo registry through the `rsproxy.cn`
+  sparse mirror.
+- GTK3, fontconfig, freetype, xkbcommon, Wayland, X11, Vulkan development
+  packages installed.
+
+## Candidates
+
+| Candidate | Verdict |
+| --- | --- |
+| `gpui 0.3.0` (standalone, 2026-12-09) | New and clean, but no editor, folding, find, or diff. The GPUI ecosystem is still pinned to `gpui-pre` snapshots. |
+| `gpui-monaco 0.2.0` + `gpui-pre 0.3.8` | Chosen. Monaco-like `TextModel`/`CodeEditor`/`DiffEditor`, rope, tree-sitter, multi-cursor, folding, find/replace, IME, large-file path. MIT. |
+| `twrite 0.21` | Good hook/Vim story, weaker on multi-cursor/folding/large files/diff. Kept as fallback. |
+| Custom editor core | Most control, but 3-5 months before the rest of ZPad can be built. Not chosen for the rewrite. |
+
+## Pinned versions
+
+```toml
+gpui = { package = "gpui-pre", version = "=0.3.8", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "wayland", "x11"] }
+gpui-monaco = "=0.2.0"
+gpui-monaco-languages = "=0.2.0"
+```
+
+Every `gpui-pre*` crate is a snapshot and must stay on the same exact
+version. `gpui-monaco` aliases the packages to the names `gpui`,
+`gpui_platform` and `sum_tree`, so the resolved graph has one GPUI.
+
+## M0 evidence
+
+- `cargo build -p zpad-app` succeeds on Linux (first build ~5m15s, warm
+  rebuild ~3-5s).
+- A window opens and renders text on both backends:
+  - Wayland: `target/debug/zpad` with `WAYLAND_DISPLAY=wayland-1`.
+  - X11/Xwayland: `env -u WAYLAND_DISPLAY DISPLAY=:1 target/debug/zpad`.
+  - X11 logs `XIMClientError: Can't read xim message: Invalid Data ErrorCode: 0`;
+    rendering still works, but real IME testing on X11 is still open.
+- `cargo test -p zpad-app --test m0_editor` passes 6/6:
+  typing/undo/redo, multi-cursor, folding/unfolding, IME composition at two
+  cursors, diff computation, find count and scrolling.
+- Screenshots: `screenshots/m0-editor.png` (Wayland),
+  `screenshots/m0-editor-x11.png` (X11), `screenshots/m0-large.png`
+  (500k lines / 31 MB).
+- A 500,000-line, 31 MB file opens and renders; the debug build used about
+  330 MB RSS in the first seconds (transient GPU allocations included).
+  Startup in the debug build was 0.69 s on Wayland and 4.97 s on X11; the
+  first GPUI/wgpu initialization dominates.
+- Release (`thin` LTO, stripped, 44 MB binary), measured on the same
+  machine: 543 ms warm startup on Wayland and 559 ms on X11 with a small
+  file; 905 ms with the 500k-line/31 MB file. RSS was ~199 MB with the
+  small file and ~275 MB with the large one. Startup is above the 300 ms
+  target and memory is above the 150 MB target; both need engine/feature
+  tuning before the performance claim is accepted.
+
+## M1 shell evidence
+
+- The shell lives in `crates/zpad-app/src/main.rs`; the domain layer is
+  `crates/zpad-core` (settings, atomic files, encoding, file open/save).
+- `cargo test --workspace`: 22 tests pass (6 engine, 16 core).
+- Manual X11 checks with `xdotool`: Ctrl+N creates `untitled-1.txt`, typing
+  inserts text, Ctrl+S writes the file atomically, Ctrl+B toggles the
+  sidebar. Key interception (`App::intercept_keystrokes`) runs before
+  gpui-monaco's Ctrl+N binding, which is necessary because Monaco otherwise
+  takes that key.
+- Independent settings/data: `~/.config/zpad-rs/settings.json`, 0600, with
+  `schemaVersion: 1`.
+
+## M2/M3 slices landed
+
+- `crates/zpad-theme`: all 20 palettes (2 defaults + 18 named) ported from
+  the Go seed colours, with the same mix/alpha/contrast derivation and a
+  VS Code theme JSON generator for gpui-monaco. The settings overlay lists
+  them; One Dark and GitHub Light were rendered and checked.
+- `zpad-core::session`: `session.json` stores the workspace root, sidebar,
+  saved tabs, scroll positions and active tab; the app restores them at
+  launch and saves after tab/open/close/sidebar actions.
+- `zpad-core::draft` plus app wiring: unsaved text is written one second
+  after the last edit, at most five seconds into continuous typing, under
+  `<data>/drafts`; stale copies are removed, saved/closed documents drop
+  their copy, and saved-file/untitled drafts restore on launch.
+- Editor options now map tab size, spaces/tabs, indent detection, guides,
+  auto-close, whitespace, line numbers, soft wrap and large-file
+  degradation to gpui-monaco.
+- Vim mode is explicitly excluded by the user's latest scope. No Vim
+  state machine or input hook will be added.
+- M3 completion slices: external-change polling (2 s, reload/keep),
+  window file/folder drop, Linux single-instance Unix socket forwarding,
+  workspace right-click New File/New Folder/Rename/Delete with an
+  in-window name prompt, and text tools (JSON, Base64, MD5, line numbers).
+- `zpad-core::files`: a lazy workspace tree with the Go ordering rules
+  (directories first, natural numeric names, hidden/noise filtering); the
+  sidebar renders it and opens files/expands folders.
+- Release measurements with themes/session/drafts/tree: warm start 748 ms,
+  RSS ~193 MB; still above the 300 ms / 150 MB targets.
+- `crates/zpad-app/src/languages.rs`: 24 ZPad languages added as Monarch
+  tokenizers on top of gpui-monaco-languages' nine tree-sitter grammars,
+  covering the remaining file associations (Go, Python, C/C++, JVM, Swift,
+  Dart, C#, Ruby, Lua, PHP, shell, SQL, R, Protobuf, GraphQL, HCL, Nix,
+  Zig, Dockerfile, Makefile). Go highlighting was screenshotted.
+
+## Performance passes (M5)
+
+- **Language registry**: the nine bundled tree-sitter grammars compile their
+  queries in ~300 ms. The window now opens on a Monarch-only startup
+  registry; the full registry is built in a background thread and installed
+  with `set_language_registry` (which re-resolves all models) only when a
+  bundled-language file is opened. Go/plain-text sessions never pay for it.
+- **GPU driver scope**: wgpu enumerated every Vulkan ICD and EGL vendor at
+  startup, mapping the software rasterizer, both laptop GPUs and their
+  compilers (over 100 MB). Startup now restricts `VK_ICD_FILENAMES` to the
+  GPU with a connected DRM output and skips EGL vendor enumeration.
+  `ZPAD_NO_GPU_RESTRICT=1` restores the stock behaviour.
+- **Rope chunks**: `gpui-monaco-text` is vendored with `CHUNK_MAX` raised
+  from 256 B to 4 KiB, cutting per-chunk and sum-tree overhead for a 20 MB
+  document. `malloc_trim` runs after large opens and after the background
+  registry lands, returning transient decode buffers to the OS.
+- **Search**: scans text snapshots on the background executor, groups rows
+  by document, caps at 200/file and 2000 total, and cancels via an atomic
+  flag plus a generation check.
+- The full measurements and remaining gaps are in
+  [`benchmarks.md`](benchmarks.md).
+
+## Large-file engine: P0 audit and P1 foundation
+
+P0 against the vendored `gpui-monaco 0.2.0` / `gpui-monaco-text 0.2.0`:
+
+- `TextModel` holds a concrete `Buffer`, whose `Rope` copies the whole text
+  into 4 KiB chunks. `TextModel::new(&str)` therefore needs the complete
+  string before the model exists.
+- About 400 `CodeEditor`/model call sites use `Rope` directly (chunks,
+  summaries, points, anchors), so a high-level document trait cannot replace
+  the buffer without changing the editor's hot paths.
+- Undo records keep `old_text: String` and `new_text: String` per edit; a
+  large replace would duplicate the replaced range until the undo stack is
+  piece-aware.
+- The actual public API has `text()` (full copy) but no `line_content`,
+  `lines_content`, `find_matches` or model-level `line_count`; the rope's
+  line count is `u32`.
+- Tokenization is already disabled above 20M characters or 300k lines, so
+  large files must rely on visible-block lexing, not a full tree-sitter tree.
+- The app's open path is still `read_to_end -> decode String -> Rope`, with a
+  200 MB/500k-line hard limit, so 1 GiB cannot use it as-is.
+
+P1 is the new `crates/zpad-text` crate: a read-only, UTF-8/BOM mmap document
+plus a two-level line index. It is deliberately independent of GPUI so the
+1 GiB numbers can be measured before touching `TextModel`/`CodeEditor`.
+See `docs/benchmarks.md`: 1 GiB opens in 0.03–0.04 ms, the first 100 lines
+need no index, a background full index takes 148–157 ms with a 6 KiB
+checkpoint table, random line jumps are 0.44–0.46 ms p95, and peak RSS is one
+file size (~1.0 GiB of file-backed mmap, not multiple heap copies).
+
+P2 adds `crates/zpad-search`: literal `memmem`, Aho-Corasick for multiple
+literals, and `regex-automata` for regex, all over the mmap snapshot. Results
+carry byte offsets and the snapshot version; `is_current` rejects stale
+worker results. Literal/multi scans cancel between 8 MiB chunks (about
+10.5 ms latency); regex cancels between matches. On 1 GiB: ~85 ms literal
+full scan, 270–283 ms for 100 patterns, 67–90 ms regex, and 0.1 ms for a
+2000-hit capped scan, with no text copies.
+
+## Large-file virtual view decision
+
+The proposed P3 (`Rope` storage enum + Piece Table + piece-aware undo +
+`TextModel` adapter) was rejected as too invasive. About 400 editor call
+sites, anchors/summaries, token snapshots and the current `String`-based undo
+records would all have to change, and the normal editing path would pay for
+a backend it does not need.
+
+The accepted trade-off is a read-only virtual view for files at or above
+the configured threshold (default 50 MB, range 1–200 MB):
+
+- The existing `TextModel`/`Rope` path remains byte-for-byte the normal
+  editing path. There is no storage enum, no Piece Table and no extra
+  dispatch in its hot loops.
+- A large tab uses `zpad-text`'s mmap + background `LineIndex` and a GPUI
+  `uniform_list` that renders only the visible rows. `zpad-search` scans the
+  same snapshot, so search adds no text copy.
+- Tabs, status bar, session scroll, external reload and search results are
+  integrated at the app layer. The document backend is an enum only at that
+  boundary; the editor never sees it.
+- Editing, undo, text tools, Diff and Markdown preview are explicitly
+  refused for the virtual view. If large-file editing becomes mandatory, it
+  should be a separate Piece Table backend with its own benchmarks, not a
+  rewrite of the normal rope.
+- Evidence: 1 GiB opens to a warm first frame in 165–200 ms (115–199 MB RSS
+  while the index starts), the background index validates UTF-8 and finishes
+  in 398–460 ms, and 40 visible rows cost 0.45 ms p95. End and a search hit
+  near line 16.5M were verified in the running app. The first-frame number is
+  below the 300 ms target without touching the editor path.
+
+### Large encoded files
+
+- The mmap path is UTF-8-only, so a large GBK/GB18030/BIG5/UTF-16 file is
+  first streamed through `encoding_rs` into a UTF-8 file with fixed 64 KiB
+  input and 256 KiB output buffers. Memory therefore does not grow with the
+  file size, and the result feeds the same mmap view, search index and line
+  index as a native UTF-8 file.
+- The conversion cache is `<data>/cache/large-utf8`. Its key hashes the
+  canonical path, file length, mtime and encoding; names have a length
+  suffix so a hash collision cannot reuse another version. Writes go to a
+  temp file and rename into place, and startup prunes the directory
+  oldest-first to 2 GiB.
+- Detection reads a 1 MiB head for BOM/UTF-16 clues. Files up to the 200 MB
+  decoder cap are then validated as UTF-8 in full (streaming, bounded
+  carry); invalid files use a non-UTF-8 window for the GB18030/BIG5 script
+  tie-break. Files over 200 MB use head/middle/tail samples for speed.
+  Inputs over 1 GiB are rejected before conversion.
+- The document keeps the original path, encoding, byte size and mtime for
+  the tab, status bar, session and external-change polling; only the
+  read-only snapshot points at the converted file. Reload revalidates the
+  cache key and reconverts when mtime or size changed.
+
+## File workflows and command surface
+
+- `rfd` now uses its GTK3 backend instead of the default xdg-desktop-portal
+  backend. The portal backend can block on this Linux/X11 setup when no
+  portal service is present; GTK3 dialogs work under both X11 and Wayland.
+- Recent files and the 20-entry search history are stored in the independent
+  `settings.json`. They are deliberately not in the session file, so they
+  survive when session restore is disabled.
+- Save As is a first-class command (`Ctrl+Shift+S`) that always asks for a
+  path, preserves the document's encoding, updates session/recent files and
+  leaves the old file untouched.
+- Workspace search reuses the `zpad-search` engine and the workspace tree's
+  hidden/noise rules. Files up to 200 MB use the normal decoder (so GBK and
+  BIG5 work); larger UTF-8 files use `zpad-text` mmap and a per-file line
+  index. Binary, oversized non-UTF-8 and unreadable files are counted as
+  skipped.
+- ZPad now has one command registry backing `Ctrl+Shift+P`, an application
+  menu and the editor actions. Line sort/duplicate/join/trim/move/copy/delete,
+  case transforms and go-to-line call gpui-monaco's existing default actions
+  rather than reimplementing cursor semantics.
+- BIG5 is a seventh encoding. Detection keeps GB18030 as the default for the
+  overlapping byte space and only switches to BIG5 when its decoded text has
+  a clear traditional-script signal; ambiguous files can be reopened manually.
+
+Non-UTF-8 large files remain in the encoding phase; files below the old
+200 MB cap can still fall back to the existing decoder.
+
+## Auto-save, replace and large-view interaction
+
+- Auto-save is opt-in. The edit subscription starts a 1200 ms timer and
+  still writes draft recovery data; the save worker rechecks the document
+  id, generation, saved model version, path, read-only/large flags and size
+  limits before writing. A metadata change on disk pauses auto-save for
+  that document (`autosave_conflict`) until a manual save or reload, so a
+  background timer never overwrites an external edit. Writes use the same
+  atomic `file::save` path, encoding and permissions as manual saves.
+- Workspace replace is preview-first. The preview is built off the UI
+  thread with the workspace skip rules, a 64 MiB per-file cap, and skips
+  documents with unsaved edits. Applying revalidates size and mtime,
+  decodes with the file's original encoding, rejects a file that changed,
+  and atomically replaces it. The search panel keeps its own preview
+  overlay; Enter applies and Escape cancels.
+- The large-file virtual view stays read-only but is no longer passive:
+  line selection (Shift extends), Ctrl+C (8 MiB cap), Shift+wheel
+  horizontal translation, and a debounced find bar over the same
+  `zpad-search` snapshot/index. Find caps at 5000 matching lines and
+  highlights/reveals the active hit. None of this touches the editable
+  `TextModel`/`Rope` path.
+
+## Tabs, fullscreen and shortcut overrides
+
+- The workspace tree opens a single preview slot per pane; double-clicking
+  the tab (or its tree row) pins it, middle-click closes, and dragging
+  reorders with a live insertion marker. The strip uses GPUI's horizontal
+  overflow scrolling and tracks the active tab, so restored sessions and
+  narrow windows keep the active tab visible.
+- `F11` calls `Window::toggle_fullscreen`; it is a normal command, so it is
+  available in the menu/palette and can be rebound.
+- Shortcut overrides are stored in `settings.shortcuts` as canonical
+  lowercase accelerators (`ctrl-alt-r`). Recording requires Ctrl/Alt/Cmd,
+  checks every other command's effective accelerator, supports Backspace
+  to disable and Reset to restore the default, and is saved atomically.
+  Reserved global bindings (palette, go-to-line, find, workspace find) now
+  consult the same matcher, so disabling or remapping them works. The
+  palette, application menu, settings list and status bar display a
+  normalized label (`Ctrl+Alt+R`) instead of the stored form.
+
+## Rainbow indent guides
+
+- The editor already cycles `editorIndentGuide.background1..6` by nesting
+  level, but ZPad themes only defined level 1, so every guide rendered in
+  one color. Theme JSON now emits six hues per dark/light palette
+  (red, yellow, green, cyan, blue, magenta) with a brighter active variant.
+  The inactive alpha is 0.62 and the active alpha 0.92 so lines stay subtle
+  without losing adjacent-level separation.
+- The toolbar `⇥` button and `Ctrl+Alt+I` flip `showGuides` and update every
+  open editor's `GuideOptions::indentation`; the same setting remains in
+  Settings. The choice is persisted in `settings.json`.
+- Applying unrelated editor settings must preserve the model's detected
+  `indent_size`. Resetting it to the settings tab size (4) collapsed a
+  2-space file from six guide levels to three; `apply_model_settings` now
+  keeps the detected width and only updates tab size/spaces/detection.
+  A regression test creates a 2-space nested model, applies settings, and
+  asserts the indent size stays 2.
+
+## Split view, snippets and EOL
+
+- Split right/down uses one shared tab list with two active indexes: the
+  focused `active` tab and a `secondary` tab. Both panes render their own
+  tab strip and editor; clicking a tab in either pane swaps it into the
+  focused slot. This gives side-by-side editing and per-pane active files
+  without duplicating the document/tab model. The divider ratio is
+  draggable between 20% and 80% and stored in `session.json`; independent
+  tab sets per pane and cross-pane drag remain future work.
+- Snippets live in an independent `snippets.json` (schema 1) with repair,
+  0600 atomic writes and 100 groups / 50 per group / 8 KB bodies. The app
+  seeds a small starter set, offers a searchable overlay, a four-field
+  create/edit form, delete actions and indentation-aligned insertion at
+  every cursor as one undo step. Input is append/backspace based rather than
+  caret-based, and new snippets go to the first group; group management is
+  still open.
+- EOL handling now includes CR. `Buffer` detects CR-only text, exports it
+  with lone `\r`, and the status bar exposes LF/CRLF/CR. Changing EOL is a
+  normal model version change, so the tab becomes dirty and saves with the
+  selected ending. `file::line_count` counts CR, LF and CRLF correctly.
+
+## Markdown image cache
+
+- Local raster images are prepared by `crates/zpad-app/src/image_cache.rs`
+  before the Markdown renderer sees them. Images whose longest side is at
+  most 1512 px keep their original path; larger images within 24 MP are
+  decoded once, resized with Lanczos3 and written to
+  `<data>/images/cache` as PNG. Cache names hash the canonical path, file
+  length and mtime, so replacing an image produces a new entry.
+- The cache is pruned oldest-first to 64 MB after writes and again at
+  startup. Files over 10 MB or images over 24 MP still keep their alt text
+  instead of being loaded. SVG and unknown/corrupt formats are left to the
+  renderer. Decoding is synchronous on the preview path, which is bounded
+  by the 24 MP cap.
+- Remote `http(s)` images are downloaded by ZPad itself instead of letting
+  the renderer fetch a URL. The GPUI snapshot has no HTTP client, so a
+  dedicated thread runs a blocking `ureq` request with a 10 s overall
+  deadline, a five-redirect cap, an `image/*` content-type check and a
+  10 MB body cap (Content-Length and streaming reads are both enforced).
+  Accepted bodies are decoded off the UI thread, limited to 24 MP,
+  normalized to at most 1512 px and stored as PNG under `remote-<hash>.png`
+  in the same 64 MB cache. Until the download finishes, the preview shows
+  the alt text; failed downloads never reach the renderer's URL loader.
+  Cache keys are URL-based, so a changed remote payload at the same URL is
+  reused until the entry is pruned or the cache is cleared.
+
+## Basic hex editor
+
+- Binary files bypass the text decoder with `file::open_binary`, which caps
+  the buffer at 64 MB and rejects directories before reading. The bytes live
+  in `Arc<Vec<u8>>` in a `HexDocument`; the tab renders a GPUI
+  `uniform_list` of 16-byte rows with offset and ASCII columns, so only the
+  visible rows are built.
+- A byte is selected by clicking or arrow/Home/End navigation. Hex digits
+  replace the selected byte directly (two nibbles, with the first shown as
+  `A_`), and Enter/double-click opens the existing prompt for a 1–2 digit
+  hex value. Edits mark the tab dirty; Save uses `file::save_bytes` and the
+  same atomic 0644 path as text saves. No insert/delete or byte search is
+  implemented in this basic version.
+- Hex documents are deliberately excluded from text find, Diff, Markdown
+  preview, text tools and drafts/auto-save; external-change reloads reread
+  the raw bytes. Session restore reopens binary paths through the same
+  detection path.
+- The toolbar `0x` button and `Ctrl+Shift+H` convert the active tab in place.
+  Text-to-hex encodes the current buffer with the document encoding (so
+  unsaved text edits are visible as bytes); hex-to-text runs encoding
+  detection and keeps hex mode if decoding fails. The document slot, path,
+  dirty state and tab position are preserved, and the text model/editor are
+  recreated on the way back. Large files above the 64 MB hex cap cannot be
+  converted.
+
+## Gaps to close
+
+- The language registry now has official tree-sitter grammars for the
+  highest-frequency languages (Go, Python, C, C++, Bash, SQL, Java, PHP) on
+  top of gpui-monaco-languages' nine; the remaining ZPad associations still
+  use Monarch tokenizers. Go, Python, C, C++, Java and PHP attach their
+  upstream `tags.scm`; Shell has a local function-definition tags query.
+  These drive both the Funcs sidebar and the code-outline popup, and are
+  covered by `testdata/functions/`.
+- ZPad's 20 editor themes are mapped to `gpui_monaco::theme` token rules.
+- Markdown preview, cross-file search/replace, auto-save, text tools, Diff,
+  image paste, large-view selection/copy/find, custom shortcuts, tabs,
+  independent split panes with cross-pane tab drag, snippets with group
+  management, basic hex editing, Markdown image cache, fullscreen,
+  drafts/session/settings and the app shell are implemented. Full i18n
+  (explicitly out of scope), the ImgURL uploader, cross-platform chrome,
+  updates/stats and rpm remain. Vim mode is intentionally out of scope.
+- The minimap is Monaco-default and must stay off (ZPad has none).
+- Startup meets the warm target (182–350 ms); 20 MB steady RSS is 137 MB and
+  500k-line steady RSS is 146–147 MB, both under the 150 MB target. The
+  500k-line engine-ready benchmark is 74 ms after aligning the benchmark
+  with the app's large-file options.
+
+## Library selection review
+
+The editor core is not replaced with Ropey or a second text stack:
+
+- `gpui-monaco-text`'s Rope is already a sum-tree rope with 4 KiB chunks,
+  versioned snapshots/patches, anchors and `TextSummary`. Syntax, folding,
+  decorations, markers and undo use those features; Ropey would require
+  rewriting that layer without addressing a measured bottleneck.
+- GPUI's wgpu backend already uses cosmic-text for fontdb and shaping, and
+  `gpui-pre`'s TextSystem owns layout/caching. Adding cosmic-text directly
+  (a second version) or Parley would duplicate or replace that stack.
+- tree-sitter is already integrated, with official Go/Python/C/C++/Bash/SQL/
+  Java/PHP grammars plus Monarch for the remaining associations. Syntect is
+  not added: it is a third highlighter with extra theme/grammar and startup
+  cost.
+- `zpad-search` already uses memchr, aho-corasick and regex-automata over
+  mmap snapshots; `zpad-text` uses memmap2/memchr. No search core is added.
+- unicode-segmentation is already used by gpui-monaco for grapheme-aware
+  editing. unicode-width is not used for rendering because GPUI shapes real
+  glyphs and uses their measured advances.
+- `notify` and the independent mmap/index large-file path are already in
+  place. Tokio, crossbeam-channel and parking_lot are not added: GPUI has its
+  own executor, file work uses dedicated/background threads, and snapshots
+  avoid shared mutable hot state.
+- GTK4/egui/Slint/Iced are not adopted: switching GUI would discard the
+  working GPUI + gpui-monaco editor, IME and virtualized rendering for no
+  measured gain.
+
+Additional small, focused dependencies were adopted:
+
+- `rayon` parallelizes workspace search and replace preview in bounded
+  64-file batches, merging in sorted path order. Decoded files above 4 MB
+  are serialized so peak memory does not scale with the thread count.
+  Release benchmark: 3,000 files / 1,200 hits, 11.1 ms parallel vs 27.5 ms
+  sequential.
+- `chardetng` is a tie-break only when GB18030 and BIG5 both decode and the
+  script bias is neutral; its answer is restricted to the encodings ZPad can
+  save. BOM/UTF-16 detection and the traditional-script preference remain
+  custom, and manual Reopen is still the final override.
+- `serde_yaml` and `toml` parse and re-emit YAML/TOML for the text tools;
+  `trash` moves deleted workspace-tree entries to the desktop recycle bin.
+- `qem` 1.1.1 is an opt-in second engine for huge files, not a replacement
+  for TextModel or gpui-monaco. Normal documents keep the existing
+  patch/anchor/decorations/Monaco stack. Qem owns a single-threaded
+  `DocumentSession` (Send, not Sync) behind a viewport/cursor adapter; it is
+  selected at 256 MB by default with a settings override and falls back to
+  the read-only mmap view on open failure. Qem is young (1.0 on 2026-11-19),
+  so its engine is isolated and its sidecars/snapshot behavior are treated as
+  a cache, not a stable data format. Qem snapshots are redirected to the app
+  cache with `QEM_TMP_DIR`; hidden `.qem.lineidx`/`.qem.editlog` files may
+  remain beside the source.
+- `ignore` replaces the hand-written workspace-search directory walk. It
+  provides `.gitignore`/`.ignore`, hidden-file and symlink safety plus
+  cancellation; the existing include/exclude glob filters and rayon pipeline
+  still run afterward.
+- `simdutf8` is the fast path for whole-buffer UTF-8 validation in
+  `zpad-text` and the large-file sampler/chunk validator. On error or an
+  incomplete chunk tail, the code falls back to `std::str::from_utf8` for the
+  exact boundary/error behavior.
+- Hex inspection keeps the existing byte buffer and 64 MB cap. A new
+  dependency-free `zpad-binary` crate provides entropy, fixed-offset magic
+  signatures and byte-distribution analysis; `hex_tools` in the app owns
+  data-inspector conversion, row decoding and the analysis panel state.
+  Analysis runs on GPUI's background executor and is invalidated by edits;
+  the inspector follows the cursor and can switch endianness without touching
+  the bytes.
+- The vendored `gpui-monaco` DiffEditor gained an `ignore_case` option that
+  folds only the comparison copy (UTF-16 length preserved), leaving the
+  displayed text and character ranges unchanged. No diff engine was added.
+- `merman` 0.12.3 renders Markdown `mermaid` fences headlessly. It lives in
+  `zpad-app`, not the vendored Markdown engine: the engine exposes a generic
+  code-block callback instead. Only the 13 common families and dagre/
+  cytoscape layouts are enabled; ELK (and its EPL-2.0 components) is
+  omitted. Merman uses `SvgPipeline::resvg_safe()` (ordinary Mermaid SVG
+  still contains `<foreignObject>` in flowcharts), and GPUI's existing
+  usvg/resvg 0.46 + tiny-skia stack rasterizes the SVG. A second resvg/
+  tiny-skia dependency was deliberately avoided; Merman's PNG export remains
+  the fallback if a future SVG feature is not supported by GPUI's usvg.
+
+## Decision
+
+Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
+when a patch is needed. Do not use Go ZPad data formats; the rewrite owns its
+schema and data directory. Linux first; macOS and Windows follow behind a
+platform abstraction.

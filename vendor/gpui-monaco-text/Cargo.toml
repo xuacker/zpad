@@ -1,0 +1,15 @@
+[package]
+name = "gpui-monaco-text"
+version = "0.2.0"
+edition = "2024"
+description = "Rope, coordinates, anchors and undo history for gpui-monaco (vendored: larger rope chunks)."
+license = "MIT"
+repository = "https://github.com/ty-ler/gpui-monaco"
+
+[lib]
+name = "text"
+path = "src/lib.rs"
+
+[dependencies]
+arrayvec = "0.7"
+sum_tree = { version = "=0.3.8", package = "gpui-pre-sum-tree" }

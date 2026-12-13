@@ -1,0 +1,37 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ZPad
+Source: https://github.com/helloxz/zpad
+
+Files: *
+Copyright: 2026 ZPad contributors
+License: AGPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU Affero General Public License as published by
+ the Free Software Foundation, version 3 of the License only.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
+ General Public License for more details.
+ .
+ On Debian systems the complete text of the GNU Affero General Public
+ License version 3 is installed in /usr/share/common-licenses/AGPL-3.
+ .
+ The bundled GPUI dependency is licensed under Apache-2.0 and the patched
+ gpui-monaco sources under MIT; see the upstream source tree for their
+ notices.
+ .
+ The toolbar icons are from Lucide (https://lucide.dev) and are used under
+ the ISC license. The full license text is in
+ crates/zpad-app/assets/lucide/LICENSE in the upstream source tree.
+ .
+ Mermaid preview rendering uses Merman (https://github.com/Latias94/merman),
+ dual-licensed MIT OR Apache-2.0. ZPad enables its SVG target and dagre/
+ cytoscape layouts; the optional ELK layout (EPL-2.0) is not enabled.
+ .
+ The Qem huge-file engine (https://github.com/mrhanty42/Qem) is MIT OR
+ Apache-2.0. The `ignore` workspace walker is MIT OR Unlicense, and
+ `simdutf8` is MIT OR Apache-2.0.
+ .
+ The bundled and official tree-sitter grammars, including tree-sitter-php,
+ are MIT licensed.

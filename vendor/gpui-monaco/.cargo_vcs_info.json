@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "6eb58188eeec7d09deb7fafdcd401d236b8cd6c6"
+  },
+  "path_in_vcs": "crates/gpui-monaco"
+}

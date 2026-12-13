@@ -1,0 +1,1537 @@
+//! The ZPad language registry. gpui-monaco ships nine tree-sitter
+//! grammars; ZPad associates many more extensions. The languages that
+//! matter most (Go, Python, C, C++, Shell, SQL and Java) get official
+//! tree-sitter grammars once the full registry is built in the background;
+//! the rest get compact Monarch tokenizers so they still highlight
+//! keywords, strings, comments and numbers. [`startup_registry`] never
+//! builds a tree-sitter grammar, so opening a window stays cheap.
+
+use std::sync::Arc;
+
+use gpui_monaco::syntax::tree_sitter::Language as TsLanguage;
+use gpui_monaco::syntax::{Grammar, Language, LanguageConfiguration, LanguageRegistry};
+use serde_json::json;
+
+struct LangSpec {
+    id: &'static str,
+    name: &'static str,
+    extensions: &'static [&'static str],
+    file_names: &'static [&'static str],
+    line_comment: &'static str,
+    block_comment: Option<(&'static str, &'static str)>,
+    keywords: &'static [&'static str],
+    types: &'static [&'static str],
+}
+
+const SPECS: &[LangSpec] = &[
+    LangSpec {
+        id: "go",
+        name: "Go",
+        extensions: &["go"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "break",
+            "case",
+            "chan",
+            "const",
+            "continue",
+            "default",
+            "defer",
+            "else",
+            "fallthrough",
+            "for",
+            "func",
+            "go",
+            "goto",
+            "if",
+            "import",
+            "interface",
+            "map",
+            "package",
+            "range",
+            "return",
+            "select",
+            "struct",
+            "switch",
+            "type",
+            "var",
+            "nil",
+            "true",
+            "false",
+            "iota",
+        ],
+        types: &[
+            "bool",
+            "byte",
+            "complex64",
+            "complex128",
+            "error",
+            "float32",
+            "float64",
+            "int",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "rune",
+            "string",
+            "uint",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "uintptr",
+            "any",
+        ],
+    },
+    LangSpec {
+        id: "python",
+        name: "Python",
+        extensions: &["py", "pyi", "pyw"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+            "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+            "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+            "with", "yield", "True", "False", "None",
+        ],
+        types: &[
+            "int",
+            "str",
+            "float",
+            "bool",
+            "bytes",
+            "bytearray",
+            "list",
+            "dict",
+            "set",
+            "tuple",
+            "object",
+            "Exception",
+            "type",
+        ],
+    },
+    LangSpec {
+        id: "c",
+        name: "C",
+        extensions: &["c", "h"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "auto", "break", "case", "const", "continue", "default", "do", "else", "enum",
+            "extern", "for", "goto", "if", "inline", "register", "restrict", "return", "sizeof",
+            "static", "struct", "switch", "typedef", "union", "volatile", "while",
+        ],
+        types: &[
+            "char", "double", "float", "int", "long", "short", "signed", "unsigned", "void",
+            "_Bool", "size_t", "ssize_t",
+        ],
+    },
+    LangSpec {
+        id: "cpp",
+        name: "C++",
+        extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "alignas",
+            "alignof",
+            "auto",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "constexpr",
+            "continue",
+            "decltype",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "enum",
+            "explicit",
+            "export",
+            "extern",
+            "for",
+            "friend",
+            "goto",
+            "if",
+            "inline",
+            "mutable",
+            "namespace",
+            "new",
+            "noexcept",
+            "operator",
+            "private",
+            "protected",
+            "public",
+            "return",
+            "sizeof",
+            "static",
+            "struct",
+            "switch",
+            "template",
+            "this",
+            "throw",
+            "try",
+            "typedef",
+            "typename",
+            "union",
+            "using",
+            "virtual",
+            "volatile",
+            "while",
+            "nullptr",
+            "override",
+            "final",
+            "true",
+            "false",
+        ],
+        types: &[
+            "bool", "char", "double", "float", "int", "long", "short", "signed", "unsigned",
+            "void", "wchar_t", "size_t", "string", "vector", "map", "set",
+        ],
+    },
+    LangSpec {
+        id: "java",
+        name: "Java",
+        extensions: &["java"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "abstract",
+            "assert",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "continue",
+            "default",
+            "do",
+            "else",
+            "enum",
+            "extends",
+            "final",
+            "finally",
+            "for",
+            "if",
+            "implements",
+            "import",
+            "instanceof",
+            "interface",
+            "native",
+            "new",
+            "package",
+            "private",
+            "protected",
+            "public",
+            "return",
+            "static",
+            "strictfp",
+            "super",
+            "switch",
+            "synchronized",
+            "this",
+            "throw",
+            "throws",
+            "transient",
+            "try",
+            "volatile",
+            "while",
+            "true",
+            "false",
+            "null",
+            "var",
+            "record",
+            "sealed",
+            "permits",
+        ],
+        types: &[
+            "boolean", "byte", "char", "double", "float", "int", "long", "short", "void", "String",
+            "Object", "List", "Map", "Set",
+        ],
+    },
+    LangSpec {
+        id: "kotlin",
+        name: "Kotlin",
+        extensions: &["kt", "kts"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "as",
+            "break",
+            "by",
+            "catch",
+            "class",
+            "companion",
+            "constructor",
+            "continue",
+            "data",
+            "do",
+            "else",
+            "enum",
+            "for",
+            "fun",
+            "if",
+            "in",
+            "interface",
+            "is",
+            "object",
+            "open",
+            "override",
+            "package",
+            "private",
+            "protected",
+            "public",
+            "return",
+            "sealed",
+            "super",
+            "this",
+            "throw",
+            "try",
+            "typealias",
+            "val",
+            "var",
+            "when",
+            "while",
+            "true",
+            "false",
+            "null",
+            "lateinit",
+            "init",
+        ],
+        types: &[
+            "Any", "Boolean", "Byte", "Char", "Double", "Float", "Int", "Long", "Short", "String",
+            "Unit", "List", "Map", "Set",
+        ],
+    },
+    LangSpec {
+        id: "swift",
+        name: "Swift",
+        extensions: &["swift"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "associatedtype",
+            "class",
+            "deinit",
+            "enum",
+            "extension",
+            "fileprivate",
+            "func",
+            "import",
+            "init",
+            "inout",
+            "internal",
+            "let",
+            "open",
+            "operator",
+            "private",
+            "protocol",
+            "public",
+            "rethrows",
+            "static",
+            "struct",
+            "subscript",
+            "typealias",
+            "var",
+            "break",
+            "case",
+            "continue",
+            "default",
+            "defer",
+            "do",
+            "else",
+            "fallthrough",
+            "for",
+            "guard",
+            "if",
+            "in",
+            "repeat",
+            "return",
+            "switch",
+            "throw",
+            "where",
+            "while",
+            "as",
+            "catch",
+            "false",
+            "is",
+            "nil",
+            "super",
+            "self",
+            "self",
+            "throw",
+            "throws",
+            "true",
+            "try",
+            "await",
+            "async",
+        ],
+        types: &[
+            "Int",
+            "Double",
+            "Float",
+            "String",
+            "Bool",
+            "Character",
+            "Array",
+            "Dictionary",
+            "Set",
+            "Any",
+            "AnyObject",
+            "Void",
+        ],
+    },
+    LangSpec {
+        id: "dart",
+        name: "Dart",
+        extensions: &["dart"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "abstract",
+            "as",
+            "assert",
+            "async",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "deferred",
+            "do",
+            "dynamic",
+            "else",
+            "enum",
+            "export",
+            "extends",
+            "extension",
+            "external",
+            "factory",
+            "false",
+            "final",
+            "finally",
+            "for",
+            "Function",
+            "get",
+            "hide",
+            "if",
+            "implements",
+            "import",
+            "in",
+            "interface",
+            "is",
+            "late",
+            "library",
+            "mixin",
+            "new",
+            "null",
+            "on",
+            "operator",
+            "part",
+            "required",
+            "rethrow",
+            "return",
+            "set",
+            "show",
+            "static",
+            "super",
+            "switch",
+            "sync",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typedef",
+            "var",
+            "void",
+            "while",
+            "with",
+            "yield",
+        ],
+        types: &[
+            "int", "double", "num", "String", "bool", "List", "Map", "Set", "Object",
+        ],
+    },
+    LangSpec {
+        id: "csharp",
+        name: "C#",
+        extensions: &["cs"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "abstract",
+            "as",
+            "base",
+            "break",
+            "case",
+            "catch",
+            "checked",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "delegate",
+            "do",
+            "else",
+            "enum",
+            "event",
+            "explicit",
+            "extern",
+            "finally",
+            "fixed",
+            "for",
+            "foreach",
+            "goto",
+            "if",
+            "implicit",
+            "in",
+            "interface",
+            "internal",
+            "is",
+            "lock",
+            "namespace",
+            "new",
+            "operator",
+            "out",
+            "override",
+            "params",
+            "private",
+            "protected",
+            "public",
+            "readonly",
+            "ref",
+            "return",
+            "sealed",
+            "sizeof",
+            "stackalloc",
+            "static",
+            "struct",
+            "switch",
+            "this",
+            "throw",
+            "try",
+            "typeof",
+            "unchecked",
+            "unsafe",
+            "using",
+            "virtual",
+            "volatile",
+            "while",
+            "var",
+            "async",
+            "await",
+            "record",
+            "init",
+            "true",
+            "false",
+            "null",
+        ],
+        types: &[
+            "bool", "byte", "char", "decimal", "double", "float", "int", "long", "object", "sbyte",
+            "short", "string", "uint", "ulong", "ushort", "void",
+        ],
+    },
+    LangSpec {
+        id: "ruby",
+        name: "Ruby",
+        extensions: &["rb", "rake"],
+        file_names: &["Rakefile", "Gemfile"],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "BEGIN",
+            "END",
+            "alias",
+            "and",
+            "begin",
+            "break",
+            "case",
+            "class",
+            "def",
+            "defined?",
+            "do",
+            "else",
+            "elsif",
+            "end",
+            "ensure",
+            "false",
+            "for",
+            "if",
+            "in",
+            "module",
+            "next",
+            "nil",
+            "not",
+            "or",
+            "redo",
+            "rescue",
+            "retry",
+            "return",
+            "self",
+            "super",
+            "then",
+            "true",
+            "undef",
+            "unless",
+            "until",
+            "when",
+            "while",
+            "yield",
+            "require",
+            "require_relative",
+        ],
+        types: &[
+            "Array",
+            "Hash",
+            "String",
+            "Symbol",
+            "Integer",
+            "Float",
+            "TrueClass",
+            "FalseClass",
+            "NilClass",
+        ],
+    },
+    LangSpec {
+        id: "lua",
+        name: "Lua",
+        extensions: &["lua"],
+        file_names: &[],
+        line_comment: "--",
+        block_comment: Some(("--[[", "]]")),
+        keywords: &[
+            "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto",
+            "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until",
+            "while",
+        ],
+        types: &["string", "table", "math", "io", "os", "coroutine", "debug"],
+    },
+    LangSpec {
+        id: "xml",
+        name: "XML",
+        extensions: &["xml", "xsd", "xsl", "xslt", "svg"],
+        file_names: &[],
+        line_comment: "",
+        block_comment: Some(("<!--", "-->")),
+        keywords: &[],
+        types: &[],
+    },
+    LangSpec {
+        id: "ini",
+        name: "INI",
+        extensions: &["ini", "cfg", "conf", "properties"],
+        file_names: &[".editorconfig"],
+        line_comment: ";",
+        block_comment: None,
+        keywords: &[],
+        types: &[],
+    },
+    LangSpec {
+        id: "php",
+        name: "PHP",
+        extensions: &["php"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "abstract",
+            "and",
+            "array",
+            "as",
+            "break",
+            "callable",
+            "case",
+            "catch",
+            "class",
+            "clone",
+            "const",
+            "continue",
+            "declare",
+            "default",
+            "do",
+            "echo",
+            "else",
+            "elseif",
+            "empty",
+            "enddeclare",
+            "endfor",
+            "endforeach",
+            "endif",
+            "endswitch",
+            "endwhile",
+            "eval",
+            "exit",
+            "extends",
+            "final",
+            "finally",
+            "fn",
+            "for",
+            "foreach",
+            "function",
+            "global",
+            "goto",
+            "if",
+            "implements",
+            "include",
+            "include_once",
+            "instanceof",
+            "insteadof",
+            "interface",
+            "isset",
+            "list",
+            "match",
+            "namespace",
+            "new",
+            "or",
+            "print",
+            "private",
+            "protected",
+            "public",
+            "readonly",
+            "require",
+            "require_once",
+            "return",
+            "static",
+            "switch",
+            "throw",
+            "trait",
+            "try",
+            "unset",
+            "use",
+            "var",
+            "while",
+            "yield",
+            "true",
+            "false",
+            "null",
+        ],
+        types: &[
+            "bool", "int", "float", "string", "array", "object", "mixed", "void", "never",
+        ],
+    },
+    LangSpec {
+        id: "shell",
+        name: "Shell",
+        extensions: &["sh", "bash", "zsh", "fish", "ksh"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+            "esac", "function", "in", "select", "time", "coproc", "return", "local", "export",
+            "readonly", "declare", "typeset", "unset", "shift", "source", "alias", "unalias",
+            "set", "trap", "wait", "exec", "eval", "exit",
+        ],
+        types: &[],
+    },
+    LangSpec {
+        id: "sql",
+        name: "SQL",
+        extensions: &["sql"],
+        file_names: &[],
+        line_comment: "--",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "ADD",
+            "ALL",
+            "ALTER",
+            "AND",
+            "AS",
+            "ASC",
+            "BEGIN",
+            "BETWEEN",
+            "BY",
+            "CASE",
+            "CHECK",
+            "COLUMN",
+            "COMMIT",
+            "CONSTRAINT",
+            "CREATE",
+            "DATABASE",
+            "DEFAULT",
+            "DELETE",
+            "DESC",
+            "DISTINCT",
+            "DROP",
+            "ELSE",
+            "END",
+            "EXISTS",
+            "FOREIGN",
+            "FROM",
+            "FULL",
+            "GROUP",
+            "HAVING",
+            "IN",
+            "INDEX",
+            "INNER",
+            "INSERT",
+            "INTO",
+            "IS",
+            "JOIN",
+            "KEY",
+            "LEFT",
+            "LIKE",
+            "LIMIT",
+            "NOT",
+            "NULL",
+            "OFFSET",
+            "ON",
+            "OR",
+            "ORDER",
+            "OUTER",
+            "PRIMARY",
+            "REFERENCES",
+            "RIGHT",
+            "ROLLBACK",
+            "SELECT",
+            "SET",
+            "TABLE",
+            "THEN",
+            "UNION",
+            "UNIQUE",
+            "UPDATE",
+            "VALUES",
+            "VIEW",
+            "WHEN",
+            "WHERE",
+            "WITH",
+        ],
+        types: &[
+            "INT",
+            "INTEGER",
+            "BIGINT",
+            "TEXT",
+            "VARCHAR",
+            "CHAR",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+            "DECIMAL",
+            "FLOAT",
+            "DOUBLE",
+            "BLOB",
+        ],
+    },
+    LangSpec {
+        id: "r",
+        name: "R",
+        extensions: &["r"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "if", "else", "repeat", "while", "function", "for", "in", "next", "break", "TRUE",
+            "FALSE", "NULL", "Inf", "NaN", "NA", "library", "require", "return",
+        ],
+        types: &[
+            "numeric",
+            "character",
+            "logical",
+            "integer",
+            "complex",
+            "list",
+            "data.frame",
+            "matrix",
+        ],
+    },
+    LangSpec {
+        id: "protobuf",
+        name: "Protocol Buffers",
+        extensions: &["proto"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "syntax",
+            "package",
+            "import",
+            "option",
+            "message",
+            "enum",
+            "service",
+            "rpc",
+            "returns",
+            "repeated",
+            "optional",
+            "required",
+            "oneof",
+            "map",
+            "reserved",
+            "extend",
+            "extensions",
+            "group",
+            "stream",
+            "true",
+            "false",
+        ],
+        types: &[
+            "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32",
+            "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes",
+        ],
+    },
+    LangSpec {
+        id: "graphql",
+        name: "GraphQL",
+        extensions: &["graphql", "gql", "graphqls"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "query",
+            "mutation",
+            "subscription",
+            "fragment",
+            "on",
+            "type",
+            "interface",
+            "union",
+            "enum",
+            "input",
+            "scalar",
+            "schema",
+            "extend",
+            "directive",
+            "implements",
+            "true",
+            "false",
+            "null",
+        ],
+        types: &["Int", "Float", "String", "Boolean", "ID"],
+    },
+    LangSpec {
+        id: "hcl",
+        name: "HCL",
+        extensions: &["tf", "tfvars", "hcl"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "resource",
+            "data",
+            "variable",
+            "output",
+            "module",
+            "provider",
+            "terraform",
+            "locals",
+            "for",
+            "in",
+            "if",
+            "true",
+            "false",
+            "null",
+        ],
+        types: &[
+            "string", "number", "bool", "list", "map", "set", "object", "tuple",
+        ],
+    },
+    LangSpec {
+        id: "nix",
+        name: "Nix",
+        extensions: &["nix"],
+        file_names: &[],
+        line_comment: "#",
+        block_comment: Some(("/*", "*/")),
+        keywords: &[
+            "let", "in", "with", "if", "then", "else", "assert", "rec", "inherit", "or", "true",
+            "false", "null",
+        ],
+        types: &["string", "int", "float", "bool", "path", "list", "attrs"],
+    },
+    LangSpec {
+        id: "zig",
+        name: "Zig",
+        extensions: &["zig"],
+        file_names: &[],
+        line_comment: "//",
+        block_comment: None,
+        keywords: &[
+            "const",
+            "var",
+            "fn",
+            "pub",
+            "return",
+            "if",
+            "else",
+            "while",
+            "for",
+            "switch",
+            "break",
+            "continue",
+            "defer",
+            "errdefer",
+            "try",
+            "catch",
+            "orelse",
+            "unreachable",
+            "struct",
+            "enum",
+            "union",
+            "error",
+            "test",
+            "comptime",
+            "inline",
+            "export",
+            "extern",
+            "async",
+            "await",
+            "resume",
+            "suspend",
+            "usingnamespace",
+            "true",
+            "false",
+            "null",
+            "undefined",
+        ],
+        types: &[
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64", "bool",
+            "void", "usize", "isize", "anyerror", "anytype",
+        ],
+    },
+    LangSpec {
+        id: "dockerfile",
+        name: "Dockerfile",
+        extensions: &[],
+        file_names: &["Dockerfile", "Containerfile"],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "FROM",
+            "RUN",
+            "CMD",
+            "LABEL",
+            "MAINTAINER",
+            "EXPOSE",
+            "ENV",
+            "ADD",
+            "COPY",
+            "ENTRYPOINT",
+            "VOLUME",
+            "USER",
+            "WORKDIR",
+            "ARG",
+            "ONBUILD",
+            "STOPSIGNAL",
+            "HEALTHCHECK",
+            "SHELL",
+            "AS",
+        ],
+        types: &[],
+    },
+    LangSpec {
+        id: "makefile",
+        name: "Makefile",
+        extensions: &["mk", "mak"],
+        file_names: &["Makefile", "makefile", "GNUmakefile"],
+        line_comment: "#",
+        block_comment: None,
+        keywords: &[
+            "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "define", "endef",
+            "export", "unexport", "override", "private", "vpath",
+        ],
+        types: &[],
+    },
+];
+
+/// The registry available while the window opens: ZPad's Monarch languages,
+/// which cost a few milliseconds to build. The bundled tree-sitter languages
+/// take several hundred milliseconds, so they are registered from
+/// [`registry`] on a background thread and swapped in when ready.
+pub fn startup_registry() -> Arc<LanguageRegistry> {
+    let registry = Arc::new(LanguageRegistry::new());
+    register_zpad(&registry, false);
+    registry
+}
+
+/// The bundled tree-sitter registry plus ZPad's languages: the full
+/// registry, once its construction has finished in the background. Languages
+/// with an official grammar (see [`tree_sitter_grammar`]) are registered as
+/// tree-sitter languages instead of their Monarch tokenizer; the rest keep
+/// the tokenizer from [`startup_registry`].
+pub fn registry() -> Arc<LanguageRegistry> {
+    let started = std::time::Instant::now();
+    let registry = gpui_monaco_languages::registry();
+    tracing::info!(
+        ms = started.elapsed().as_secs_f64() * 1000.0,
+        "bundled languages registered"
+    );
+    register_zpad(&registry, true);
+    tracing::info!(
+        ms = started.elapsed().as_secs_f64() * 1000.0,
+        "zpad languages registered"
+    );
+    registry
+}
+
+/// Whether `path` is handled by one of the bundled tree-sitter languages
+/// rather than a language without a grammar or plain text. Those grammars
+/// are built on demand, so opening a plain-text file never pays for them.
+pub fn needs_bundled_language(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == "Cargo.lock" || name == "jakefile" {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "rs" | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "tsx"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "md"
+            | "markdown"
+            | "mdown"
+            | "mkd"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "css"
+            | "xml"
+            | "xsd"
+            | "xsl"
+            | "xslt"
+            | "svg"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            // Languages with a tree-sitter grammar in `tree_sitter_grammar`.
+            | "go"
+            | "py"
+            | "pyi"
+            | "pyw"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "sql"
+            | "java"
+            | "php"
+    )
+}
+
+/// Registers every ZPad language. With `tree_sitter` set, languages that have
+/// an official grammar are registered as tree-sitter languages (no Monarch
+/// highlighter, which would take precedence over the grammar); otherwise they
+/// all get their Monarch tokenizer. A grammar that can't be built falls back
+/// to the tokenizer, so a broken query never removes a language.
+fn register_zpad(registry: &LanguageRegistry, tree_sitter: bool) {
+    let mut grammars: Vec<&'static str> = Vec::new();
+    for spec in SPECS {
+        if let Some(language) = build(spec, tree_sitter) {
+            if language.grammar.is_some() {
+                grammars.push(spec.id);
+            }
+            registry.register(language);
+        }
+    }
+    if tree_sitter {
+        tracing::info!(
+            languages = %grammars.join(", "),
+            "zpad tree-sitter languages registered"
+        );
+    }
+}
+
+/// Bash has no upstream `tags.scm`; function definitions are its useful
+/// outline entries.
+const SHELL_TAGS_QUERY: &str = r#"
+(function_definition
+  name: (word) @name) @definition.function
+"#;
+
+/// The official tree-sitter grammar for a ZPad language id, with its
+/// highlights and document-symbol tags. The grammar crates export the queries
+/// as constants, so they are compiled here against the tree-sitter version
+/// gpui-monaco links. A query the linked tree-sitter rejects logs a warning
+/// and returns `None`; the caller then keeps the Monarch tokenizer instead of
+/// panicking while the registry is built on the background thread.
+fn tree_sitter_grammar(id: &str) -> Option<Grammar> {
+    let (language, highlights, tags): (TsLanguage, &str, Option<&str>) = match id {
+        "go" => (
+            tree_sitter_go::LANGUAGE.into(),
+            tree_sitter_go::HIGHLIGHTS_QUERY,
+            Some(tree_sitter_go::TAGS_QUERY),
+        ),
+        "python" => (
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+            Some(tree_sitter_python::TAGS_QUERY),
+        ),
+        "c" => (
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+            Some(tree_sitter_c::TAGS_QUERY),
+        ),
+        "cpp" => (
+            tree_sitter_cpp::LANGUAGE.into(),
+            tree_sitter_cpp::HIGHLIGHT_QUERY,
+            Some(tree_sitter_cpp::TAGS_QUERY),
+        ),
+        "shell" => (
+            tree_sitter_bash::LANGUAGE.into(),
+            tree_sitter_bash::HIGHLIGHT_QUERY,
+            Some(SHELL_TAGS_QUERY),
+        ),
+        "sql" => (
+            tree_sitter_sequel::LANGUAGE.into(),
+            tree_sitter_sequel::HIGHLIGHTS_QUERY,
+            None,
+        ),
+        "java" => (
+            tree_sitter_java::LANGUAGE.into(),
+            tree_sitter_java::HIGHLIGHTS_QUERY,
+            Some(tree_sitter_java::TAGS_QUERY),
+        ),
+        "php" => (
+            tree_sitter_php::LANGUAGE_PHP.into(),
+            tree_sitter_php::HIGHLIGHTS_QUERY,
+            Some(tree_sitter_php::TAGS_QUERY),
+        ),
+        "xml" => (
+            tree_sitter_xml::LANGUAGE_XML.into(),
+            tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+            None,
+        ),
+        "ini" => (
+            tree_sitter_ini::LANGUAGE.into(),
+            tree_sitter_ini::HIGHLIGHTS_QUERY,
+            None,
+        ),
+        _ => return None,
+    };
+    let grammar = match Grammar::new(language).with_highlights_query(highlights) {
+        Ok(grammar) => grammar,
+        Err(error) => {
+            tracing::warn!(
+                language = id,
+                %error,
+                "tree-sitter highlights query failed; keeping Monarch tokenizer"
+            );
+            return None;
+        }
+    };
+    let Some(tags) = tags else {
+        return Some(grammar);
+    };
+    match grammar.with_tags_query(tags) {
+        Ok(grammar) => Some(grammar),
+        Err(error) => {
+            tracing::warn!(
+                language = id,
+                %error,
+                "tree-sitter tags query failed; keeping Monarch tokenizer"
+            );
+            None
+        }
+    }
+}
+
+fn build(spec: &LangSpec, tree_sitter: bool) -> Option<Language> {
+    let config = json!({
+        "comments": {
+            "lineComment": spec.line_comment,
+            "blockComment": spec.block_comment.map(|(open, close)| [open, close]),
+        },
+        "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
+        "autoClosingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["'", "'"]],
+        "surroundingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["'", "'"]],
+    });
+    let config = LanguageConfiguration::from_json(&config.to_string()).ok()?;
+    let language = Language::new(spec.id, spec.name)
+        .with_extensions(spec.extensions)
+        .with_file_names(spec.file_names)
+        .with_config(config);
+    if tree_sitter && let Some(grammar) = tree_sitter_grammar(spec.id) {
+        return Some(language.with_grammar(grammar));
+    }
+
+    let mut root: Vec<serde_json::Value> = Vec::new();
+
+    if !spec.line_comment.is_empty() {
+        let line_re = format!(r"{}.*$", regex_escape(spec.line_comment));
+        root.push(json!([line_re, "comment"]));
+    }
+    if let Some((open, _close)) = spec.block_comment {
+        root.push(json!([regex_escape(open), "comment", "@block"]));
+    }
+    root.push(json!([r#""(?:\\.|[^"\\])*""#, "string"]));
+    root.push(json!([r"'(?:\\.|[^'\\])*'", "string"]));
+    root.push(json!([r"\b\d+(?:\.\d+)?\b", "number"]));
+    root.push(json!([
+        "[A-Za-z_][A-Za-z0-9_]*",
+        { "cases": { "@keywords": "keyword", "@types": "type", "@default": "identifier" } }
+    ]));
+    root.push(json!([r"[=+\-*/%<>!&|^~?:]+", "operator"]));
+    root.push(json!([r"[{}()\[\];,.]", "@brackets"]));
+
+    let mut tokenizer = json!({ "root": root });
+    if let Some((_, close)) = spec.block_comment {
+        tokenizer["block"] = json!([[regex_escape(close), "comment", "@pop"], [".*$", "comment"]]);
+    }
+
+    let keywords: Vec<&str> = spec.keywords.to_vec();
+    let types: Vec<&str> = spec.types.to_vec();
+    let grammar = json!({
+        "tokenizer": tokenizer,
+        "keywords": keywords,
+        "types": types,
+    });
+
+    language.with_monarch_grammar(&grammar).ok()
+}
+
+fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn registry_covers_zpad_extensions() {
+        let registry = super::registry();
+        for (name, id) in [
+            ("main.go", "go"),
+            ("script.py", "python"),
+            ("lib.rs", "rust"),
+            ("index.ts", "typescript"),
+            ("style.css", "css"),
+            ("Dockerfile", "dockerfile"),
+            ("query.sql", "sql"),
+            ("script.php", "php"),
+            ("layout.xml", "xml"),
+            ("settings.ini", "ini"),
+        ] {
+            let language = registry.language_for_path(std::path::Path::new(name));
+            assert_eq!(
+                language.map(|l| l.id.to_string()).as_deref(),
+                Some(id),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn common_function_list_languages_request_the_bundled_registry() {
+        for name in [
+            "main.c",
+            "sample.cpp",
+            "main.go",
+            "lib.rs",
+            "script.py",
+            "Main.java",
+            "script.php",
+            "script.sh",
+            "layout.xml",
+            "settings.ini",
+        ] {
+            assert!(
+                super::needs_bundled_language(std::path::Path::new(name)),
+                "{name} would open before the tree-sitter registry is built"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_uses_tree_sitter_for_common_languages() {
+        let registry = super::registry();
+        for id in [
+            "go", "python", "c", "cpp", "shell", "sql", "java", "php", "xml", "ini",
+        ] {
+            let language = registry
+                .language_for_id(id)
+                .unwrap_or_else(|| panic!("{id} is not registered"));
+            assert!(
+                language.grammar.is_some(),
+                "{id} did not get a tree-sitter grammar"
+            );
+            // A Monarch highlighter would win over the grammar.
+            assert!(
+                language.highlighter.is_none(),
+                "{id} still has a Monarch highlighter"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_registry_keeps_monarch_tokenizers() {
+        let registry = super::startup_registry();
+        for id in [
+            "go", "python", "c", "cpp", "shell", "sql", "java", "php", "xml", "ini",
+        ] {
+            let language = registry
+                .language_for_id(id)
+                .unwrap_or_else(|| panic!("{id} is not registered"));
+            assert!(
+                language.grammar.is_none(),
+                "{id} built a tree-sitter grammar at startup"
+            );
+            assert!(
+                language.highlighter.is_some(),
+                "{id} lost its Monarch tokenizer"
+            );
+        }
+    }
+
+    /// Runs the language's `tags.scm` directly against a fixture. This is the
+    /// same query `CodeEditor::document_symbols` uses for the Function List;
+    /// checking names here catches a grammar that highlights but has no tags.
+    fn tag_names(language: &gpui_monaco::syntax::Language, text: &str) -> Vec<String> {
+        use gpui_monaco::syntax::tree_sitter::{Parser, QueryCursor, StreamingIterator};
+
+        let grammar = language
+            .grammar
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} has no grammar", language.id));
+        let query = grammar
+            .tags_query()
+            .unwrap_or_else(|| panic!("{} has no tags query", language.id));
+        let mut parser = Parser::new();
+        parser
+            .set_language(grammar.ts_language())
+            .unwrap_or_else(|error| panic!("{} failed to load grammar: {error}", language.id));
+        let tree = parser
+            .parse(text, None)
+            .unwrap_or_else(|| panic!("{} failed to parse fixture", language.id));
+        let capture_names = query.capture_names();
+        let mut cursor = QueryCursor::new();
+        let mut names = Vec::new();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        while let Some(matched) = matches.next() {
+            let mut is_definition = false;
+            let mut name = None;
+            for capture in matched.captures() {
+                let capture_name = capture_names[capture.index as usize];
+                if capture_name.starts_with("definition.") {
+                    is_definition = true;
+                } else if capture_name == "name"
+                    && let Ok(value) = capture.node.utf8_text(text.as_bytes())
+                {
+                    name = Some(value.to_string());
+                }
+            }
+            if is_definition && let Some(name) = name {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn function_list_extracts_common_language_symbols() {
+        let registry = super::registry();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/functions");
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("sample.c", "c", &["Point", "Color", "add", "reset", "main"]),
+            ("sample.cpp", "cpp", &["Point", "Greeter", "greet", "add"]),
+            ("sample.go", "go", &["Area", "add", "main"]),
+            (
+                "sample.rs",
+                "rust",
+                &["Point", "Shape", "area", "add", "main"],
+            ),
+            (
+                "sample.py",
+                "python",
+                &[
+                    "Shape",
+                    "Rectangle",
+                    "__init__",
+                    "area",
+                    "VERSION",
+                    "add",
+                    "main",
+                ],
+            ),
+            (
+                "Sample.java",
+                "java",
+                &["Shape", "Point", "area", "main", "Greeter", "greet"],
+            ),
+            (
+                "sample.php",
+                "php",
+                &[
+                    "Demo",
+                    "Shape",
+                    "Point",
+                    "__construct",
+                    "area",
+                    "make",
+                    "add",
+                ],
+            ),
+            ("sample.sh", "shell", &["greet", "add", "main"]),
+        ];
+        for (file, id, expected) in cases {
+            let language = registry
+                .language_for_path(std::path::Path::new(file))
+                .unwrap_or_else(|| panic!("{file} has no language"));
+            assert_eq!(language.id.as_ref(), *id, "{file}");
+            let text = std::fs::read_to_string(fixtures.join(file))
+                .unwrap_or_else(|error| panic!("read {file}: {error}"));
+            let names = tag_names(&language, &text);
+            for symbol in *expected {
+                assert!(
+                    names.iter().any(|name| name == symbol),
+                    "{file} ({id}) missing {symbol:?}; got {names:?}"
+                );
+            }
+        }
+    }
+}

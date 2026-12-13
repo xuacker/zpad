@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">ZPad</title>
+  <desc id="desc">An original ZPad mark: a white notepad with an amber clip and a bold letter Z.</desc>
+
+  <!-- Rounded application tile -->
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="#172554"/>
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="#1D4ED8"/>
+
+  <!-- Notepad shadow and sheet -->
+  <rect x="64" y="46" width="136" height="172" rx="16" fill="#0B1220" opacity="0.28"/>
+  <rect x="60" y="42" width="136" height="172" rx="16" fill="#FAFAFF"/>
+
+  <!-- Binder clip -->
+  <rect x="78" y="30" width="100" height="26" rx="13" fill="#F59E0B"/>
+  <rect x="104" y="39" width="48" height="8" rx="4" fill="#B45309" opacity="0.55"/>
+
+  <!-- Bold Z glyph -->
+  <path d="M86 86 H170 V108 L126 164 H170 V186 H86 V164 L130 108 H86 Z" fill="#1E3A8A"/>
+</svg>

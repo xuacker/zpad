@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Shared-mime-info data installed as /usr/share/mime/packages/zpad.xml.
+
+  Desktop applications advertise the MIME types they open in their .desktop
+  file (see zpad.desktop), and update-desktop-database records the handler.
+  This file makes the same standard MIME names known through the MIME
+  database as well.  It deliberately declares no globs: file-extension
+  detection for these types is already provided by the upstream
+  shared-mime-info package, so ZPad does not override or broaden any glob.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/plain">
+    <comment>Plain text document</comment>
+  </mime-type>
+  <mime-type type="text/markdown">
+    <comment>Markdown document</comment>
+  </mime-type>
+  <mime-type type="application/json">
+    <comment>JSON document</comment>
+  </mime-type>
+  <mime-type type="application/xml">
+    <comment>XML document</comment>
+  </mime-type>
+  <mime-type type="text/xml">
+    <comment>XML document (text)</comment>
+  </mime-type>
+  <mime-type type="application/x-ini">
+    <comment>INI configuration file</comment>
+  </mime-type>
+  <mime-type type="application/toml">
+    <comment>TOML document</comment>
+  </mime-type>
+  <mime-type type="application/x-yaml">
+    <comment>YAML document</comment>
+  </mime-type>
+  <mime-type type="application/yaml">
+    <comment>YAML document</comment>
+  </mime-type>
+  <mime-type type="text/x-csrc">
+    <comment>C source file</comment>
+  </mime-type>
+  <mime-type type="text/x-chdr">
+    <comment>C header file</comment>
+  </mime-type>
+  <mime-type type="text/x-c++src">
+    <comment>C++ source file</comment>
+  </mime-type>
+  <mime-type type="text/x-c++hdr">
+    <comment>C++ header file</comment>
+  </mime-type>
+  <mime-type type="text/x-python">
+    <comment>Python script</comment>
+  </mime-type>
+  <mime-type type="text/x-shellscript">
+    <comment>Shell script</comment>
+  </mime-type>
+  <mime-type type="text/x-java">
+    <comment>Java source file</comment>
+  </mime-type>
+  <mime-type type="text/javascript">
+    <comment>JavaScript source file</comment>
+  </mime-type>
+  <mime-type type="text/css">
+    <comment>CSS stylesheet</comment>
+  </mime-type>
+  <mime-type type="text/html">
+    <comment>HTML document</comment>
+  </mime-type>
+  <mime-type type="text/x-sql">
+    <comment>SQL source file</comment>
+  </mime-type>
+  <mime-type type="application/sql">
+    <comment>SQL source file</comment>
+  </mime-type>
+  <mime-type type="application/x-php">
+    <comment>PHP script</comment>
+  </mime-type>
+  <mime-type type="application/x-ruby">
+    <comment>Ruby script</comment>
+  </mime-type>
+  <mime-type type="application/x-perl">
+    <comment>Perl script</comment>
+  </mime-type>
+  <mime-type type="text/x-go">
+    <comment>Go source file</comment>
+  </mime-type>
+  <mime-type type="text/rust">
+    <comment>Rust source file</comment>
+  </mime-type>
+</mime-info>

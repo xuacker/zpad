@@ -1,0 +1,91 @@
+[package]
+name = "gpui-monaco"
+description = "A Monaco-like code editor component for GPUI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["word-segmenter", "minimap-font"]
+# Monaco's `wordSegmenterLocales`: ICU4X word segmentation (with its compiled
+# data) for word navigation, deletion and selection in languages like
+# Japanese, Chinese and Thai. Without it the option has no effect.
+word-segmenter = ["dep:icu_segmenter", "dep:icu_locale_core"]
+# Microsoft's codicon font (the `gpui-monaco-codicons` crate, CC-BY-4.0, so
+# apps that enable it must ship its attribution), registered with GPUI so
+# the widgets draw Monaco's icons. Without it they draw Unicode stand-ins.
+codicons = ["dep:gpui-monaco-codicons"]
+# Monaco samples the editor font for minimap glyphs at scales above 2
+# (`createSampleData`). GPUI can't rasterize into a buffer, so this finds the
+# font among the system's (`fontdb`) and rasterizes it with `swash`, in the
+# background. Without it those scales enlarge the scale-2 glyphs.
+minimap-font = ["dep:fontdb", "dep:swash"]
+
+[dependencies]
+# `Instant` that works in browsers (std's on other targets).
+web-time = "1"
+anyhow.workspace = true
+# `Shared` futures (an inlay hint resolves once for every caller).
+futures = { version = "0.3", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iana-time-zone = "0.1"
+pulldown-cmark = { version = "0.13", default-features = false }
+gpui.workspace = true
+# The minimap's image (the version gpui uses).
+image = { version = "0.25", default-features = false }
+gpui-monaco-text.workspace = true
+gpui-monaco-syntax.workspace = true
+log = "0.4"
+similar = "2"
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+uuid = { version = "1", features = ["v4"] }
+icu_segmenter = { version = "2.3", optional = true }
+icu_locale_core = { version = "2.3", optional = true, default-features = false }
+# Sort Lines orders lines as the default `Intl.Collator` Monaco uses: the
+# Unicode root collation (CLDR). `unstable` is for `new_root`, which links
+# only the root data, not every locale's tailoring; hence the `~` pin.
+icu_collator = { version = "~2.3", features = ["unstable"] }
+gpui-monaco-codicons = { workspace = true, optional = true }
+
+# HTML on the system clipboard (`copyWithSyntaxHighlighting`, paste
+# providers' `text/html`), which GPUI's clipboard doesn't hold. The versions
+# GPUI uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The versions GPUI's Linux text system (cosmic-text) uses.
+fontdb = { version = "0.23", optional = true }
+swash = { version = "0.2.10", optional = true }
+
+[dev-dependencies]
+async-channel = "2"
+criterion.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+gpui-monaco-languages.workspace = true
+
+[[bench]]
+name = "large_file"
+harness = false

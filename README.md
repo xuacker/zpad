@@ -1,0 +1,292 @@
+# ZPad (Rust + GPUI rewrite)
+
+A Linux-first rewrite of [ZPad](https://zpad.xphub.dev) in Rust on
+[GPUI](https://gpui.rs), reusing [`gpui-monaco`](https://github.com/ty-ler/gpui-monaco)
+as the code editor engine.
+
+The Go/MyGo implementation in `../zpad-0.9.0` is the behavioural reference.
+This rewrite has its own data directory and schema; it does not read or write
+the Go version's settings, session, drafts, or snippets.
+
+## Status
+
+The app opens on Wayland and X11, embeds a syntax-highlighted editor, and
+passes the engine tests (typing/undo, multi-cursor, folding, IME composition,
+diff, find, scrolling). Vim mode is intentionally excluded by request.
+
+The current shell has:
+
+- An independent data directory (`~/.config/zpad-rs`) with settings,
+  session restore and unsaved-text drafts.
+- Quick Open (`Ctrl+P`) fuzzy-finds workspace files, open tabs and recent
+  files with keyboard navigation.
+- EOL switching from the status bar (LF, CRLF and CR); CR-only files now
+  keep their original line endings on save.
+- A resizable sidebar (180–360 px, persisted) with refresh, show-hidden,
+  reveal-active and close-workspace controls. The sidebar has Files,
+  Workspace, Funcs (a persistent tree-sitter Function List with click-to-jump)
+  and Home tabs. Open Files lists the focused pane's tabs first, then the
+  other pane's. The workspace tree is watched
+  with inotify (180 ms debounce), supports Ctrl/Shift multi-selection,
+  batch move/delete (Delete goes to the desktop trash), inline rename,
+  double-click pinning, and the context menu adds Copy Path (all selected
+  paths) and Reveal in File Manager. External file drags highlight the
+  drop target.
+- 20 themes ported from the Go seed colours. Monaco token themes are
+  generated from the same seeds.
+- Toolbar, tab bar, sidebar with Open Files/Workspace/Home, status bar,
+  empty state, theme picker, soft wrap, Lucide line icons on the toolbar,
+  hover tooltips on every toolbar
+  icon, and new/open/save/save-as/undo/redo/find.
+- Editor font settings: installed font family, size 10–28, line height
+  1.2–2.0, weight, ligatures, live apply/persist, Ctrl + wheel zoom, and
+  Ctrl/Cmd + `=`, `-`, `0` zoom shortcuts. Settings also expose line
+  numbers, tab size/spaces, indent detection/guides, whitespace, auto-close,
+  default line ending, hidden files, preview tabs, session restore, drafts,
+  sticky scroll, word autocomplete, Tab completion, Ctrl/Cmd-click
+  multi-cursor (or Alt-click), column selection mode, minimap and close
+  confirmation. The settings panel has a search box
+  that filters settings and shortcut rows as you type, and a Reset defaults
+  action keeps recent files and the search/replacement histories.
+- Indent guides have a toolbar toggle (`⇥`, `Ctrl+Alt+I`) and six distinct
+  rainbow colors by nesting level, so adjacent levels are easy to tell
+  apart; the cursor block's active guide is brighter.
+- Atomic writes; UTF-8/BOM/UTF-16/UTF-32/ISO-8859-1/GBK/GB18030/BIG5/
+  Shift-JIS/EUC-JP/EUC-KR/Windows-1251/Windows-1252 save encodings;
+  automatic detection (UTF-8, UTF-16/32 with or without BOM, isolated-accent
+  Latin-1/Windows-1252, GB18030 with a traditional-script BIG5 tie-break and
+  a chardetng fallback for neutral GB18030/BIG5 data) and a manual Reopen
+  With Encoding path; UTF-8 validation uses the optional `simdutf8` fast path
+  with a standard-library fallback for chunk boundaries and diagnostics; the
+  status-bar encoding button offers Save With Encoding, Reopen With Encoding
+  and UTF-8 BOM add/remove; mixed line endings warn on open and normalize to
+  the status-bar EOL choice; saving previews unmappable characters and can
+  substitute `?` or switch to UTF-8; 200 MB / 500k-line / binary limits;
+  large-file degradation; read-only handling. Read-only saves and permission
+  failures offer an explicit Save As retry.
+- Large GBK/GB18030/BIG5/UTF-16 files are streamed with bounded buffers
+  into a cached UTF-8 copy (`<data>/cache/large-utf8`, keyed by
+  path+length+mtime+encoding, pruned to 2 GiB), then use the same mmap
+  virtual view and search as large UTF-8 files. Files up to 1 GiB are
+  accepted; the status bar keeps the original encoding, size and path.
+- Session restore for saved tabs, scroll positions and active tab, plus
+  named session Save As/Load from the File menu or command palette. Draft
+  recovery covers saved, untitled and binary/hex documents (1 s idle /
+  5 s max); a startup dialog lists leftover drafts with Recover/Discard,
+  Recover All and Later. Qem restores its unsaved huge-file edits from the
+  engine edit log on open. A persistent recent-files list (20 entries), a
+  recent-folders list (10 entries) and search/replacement histories are kept
+  independently in `settings.json`.
+- Optional auto-save after 1.2 s of idle editing. It skips read-only, large
+  and untitled documents, pauses on external metadata conflicts and writes
+  atomically through the same path as manual saves.
+- A lazy workspace tree (with a filename filter that keeps matching files and
+  their ancestor folders) and 33 language associations: the bundled
+  tree-sitter grammars plus official tree-sitter grammars for Go, Python,
+  C, C++, Bash, SQL, Java, PHP, XML and INI, with Monarch tokenizers for the
+  rest.
+  C, C++, Go, Rust, Python, Java, PHP and Shell expose Function List symbols
+  through tree-sitter tags, with fixtures in `testdata/functions/`.
+- Files at or above the configurable large-file threshold (default
+  50 MB, 1–200 MB) open in a read-only mmap virtual view: only the
+  visible rows are rendered, the full line index is built in the background,
+  and grouped search scans the snapshot without copying it. Non-UTF-8 files
+  are converted once into the cached UTF-8 form first (see above). The view
+  supports line/range selection and Ctrl+C, Shift+wheel horizontal
+  scrolling, and a debounced find-in-file bar with match navigation.
+- At or above the configurable Qem threshold (default 256 MB, 16–65536 MB),
+  ZPad first tries Qem as an isolated editable huge-file engine. Qem's
+  mmap/piece-table viewport supports line numbers, cursor/selection, typing,
+  Backspace/Delete/Enter/Tab, arrows/Home/End/PageUp/PageDown, Ctrl+Z/Y,
+  Ctrl+C/X/V, literal Ctrl+F/F3 search, Ctrl+G and save/save-as while keeping
+  the source encoding. Qem snapshots are written to
+  `~/.config/zpad-rs/cache/qem`; its hidden line-index/edit-log sidecars may
+  remain beside the source (engine cache/recovery). If Qem cannot open the
+  file, the existing read-only mmap view is used. Normal documents never
+  enter the Qem path.
+  Editable files continue to use the existing `TextModel`/`Rope` path
+  unchanged; at Monaco's 20 MiB / 300k-line thresholds the editor disables
+  whole-document scans and syntax features, keeping 500k-line files ready
+  in well under a second.
+- Binary files up to 64 MB open in a hex view: 16 bytes per row with offset,
+  editable hex and ASCII columns, click/drag or Shift+arrow selection,
+  `Ctrl+A` select-all, `Ctrl+C` copy as hex, `Ctrl+Shift+C` copy as decoded
+  text, and `Ctrl+Shift+X` save the selection as a new file. Direct hex-digit
+  entry, Enter/double-click byte editing, Insert/Delete and atomic saves keep
+  the existing byte-preserving behavior; Ctrl+Z/Y undo/redo, Ctrl+F searches
+  hex bytes or ASCII text (F3/Shift+F3 step hits) and Ctrl+G jumps to an
+  offset. The toolbar `0x` button or `Ctrl+Shift+H` switches text and hex.
+- The hex data inspector (`Ctrl+I`) reads the cursor as i8–i64, u8–u64,
+  f32/f64, with a little/big-endian toggle (`Ctrl+E`).
+- Binary analysis (`Ctrl+Shift+A`) runs in the background over the whole file
+  or the current selection and shows Shannon entropy/classification, 38 magic
+  signatures, printable/null/high-byte ratios and the most frequent bytes.
+  The ASCII column can display ASCII, Latin-1, UTF-8, GBK, GB18030, BIG5,
+  Shift-JIS, EUC-JP, UTF-16LE/BE and UTF-32LE/BE (`Ctrl+Shift+E`).
+- The toolbar `◫` button toggles a split view with independent tab sets.
+- External-change reload/keep, window drag-and-drop, Linux single-instance
+  forwarding, and workspace right-click New File/New Folder/Rename/Delete.
+- Text tools: JSON format/minify, INI formatting, XML pretty-printing, HTML
+  format/minify, YAML/TOML formatting, YAML/TOML to JSON, recursive JSON key
+  sorting, URL encode/decode, Unicode escape/unescape, Unix timestamp
+  conversion, Base64, hex encode/decode, MD5 (32/16 lower and upper) and
+  numbered lines, grouped as Format/Convert in the Tools panel.
+  JSON/INI/XML/YAML/TOML format the whole document when no text is selected
+  and the language or extension matches; cursors and selections are mapped
+  through the replacement. Document Statistics reports
+  lines/words/characters/non-whitespace/bytes and the current selection;
+  the Character Panel inserts common symbols or any Unicode code point at
+  every cursor.
+- Markdown preview with GFM rendering, local/remote/data images, local
+  links and `#heading` anchors (including GitHub-style `-1`/`-2` fragments
+  for duplicate headings), plus an outline that opens on hover (250 ms
+  close delay) and can be pinned by clicking Outline. Opening the preview
+  starts at the editor's relative scroll position and returning restores
+  the editor; each code block has a Copy button. `mermaid`/`mmd` fences
+  render natively through Merman (flowchart, sequence, class, state, ER, gantt,
+  pie, mindmap, journey, gitGraph, quadrant, xychart and timeline) without
+  a browser: Merman emits a resvg-safe themed SVG, GPUI's own resvg/tiny-skia
+  rasterizes it at 2x, and a bounded LRU plus off-thread render queue keeps
+  preview scrolling responsive. Pending/error diagrams fall back to the source with
+  a Copy source action. Remote images are
+  fetched by ZPad with a 10 s deadline, five redirects, an `image/*`
+  content-type check and a 10 MB body cap; accepted images are normalized
+  to PNG with a 1512 px longest side and cached. Local images over 1512 px
+  are downscaled into the same app-managed cache capped at 64 MB
+  (oldest-first eviction); local files over 10 MB or images over 24 MP are
+  not loaded.
+- Search from one panel across the current file, open tabs or the entire
+  workspace, grouped by file, with case/word/regex options and an automatic
+  hex/wildcard interpreter (`48 8B ?? ?? 89`). Current text, large-file, Qem
+  and hex documents all show a Find All list; multiline queries work via
+  Ctrl+Enter or paste, and the same Replace action covers text, Qem and hex
+  bytes. Off-thread scanning, cancellation, recent-query history and
+  200/file + 2000 total caps. Workspace walking uses the
+  `ignore` crate, so `.gitignore`/`.ignore` rules, hidden/symlink safety and
+  cancellation apply before filtering. Workspace searches accept
+  include/exclude glob filters (for example `*.rs *.toml` and an Exclude
+  field such as `target/* *.bak`). Results collapse per file, can be
+  filtered to one file, and have Collapse/Expand all. Workspace search and
+  replace preview scan files in bounded rayon batches (64 files; decoded
+  files over 4 MB are serialized to cap peak memory), then merge in sorted
+  path order so caps and row order stay deterministic. The replace preview
+  records a manageable replacement history and has per-file checkboxes, so
+  only selected files are replaced. Workspace replace also revalidates each
+  file's size/mtime, preserves its encoding and writes atomically.
+- A Diff modal with A/B document pickers, 1 MB/20k-line side limits,
+  changed-line and word-level highlighting, Ignore whitespace/Ignore case
+  switches, hunk navigation, an identical-text shortcut, and Copy/Export
+  unified patch.
+- Clipboard-image paste to the local images folder.
+- Tabs support a scrunched preview slot (single-click in the workspace),
+  double-click pinning, middle-click close, drag reorder and horizontal
+  overflow scrolling. Tabs can also be pinned; Close All keeps them and the
+  pin state survives session restore. `F11` toggles fullscreen.
+- Split view right/down with independent tab sets. Splitting duplicates the
+  active tab into the new pane (sharing its document/model but owning its
+  editor view); afterwards each pane opens, closes, reorders and restores
+  its own tabs. Tabs can be dragged within a pane or across panes, including
+  onto an empty tab strip. Each pane keeps its own active tab in the
+  session, and closing a pane closes its tabs.
+- Snippets: grouped starters persisted in the independent `snippets.json`,
+  a searchable insert panel (name/prefix/description/body) with group
+  filtering, create/rename/delete group actions, create/edit/delete forms,
+  caret-based field editing (arrows/Home/End/Delete), insertion at every
+  cursor as one undo step with indentation alignment, and a bounded CRUD
+  data layer (100 groups, 50 per group, 8 KB bodies).
+- Command palette (`Ctrl+Shift+P`) and an application menu expose Save As,
+  Save All/Close All/Reopen Closed/Duplicate, quick open, recent files,
+  workspace search/replace, go-to-line, split view, snippets, line
+  sorting/duplicate removal, join/trim, line move/copy/delete,
+  upper/lower/title case, occurrence/cursor actions, line/block comment,
+  indent/outdent/reindent, sticky scroll and code outline through the
+  engine's default actions. Every
+  registry command has a recorded custom accelerator (Set/Reset, conflict
+  checks, disabled state), persisted in the independent settings file and
+  reflected in the palette, menu, settings and status bar.
+- Linux file dialogs use the GTK3 rfd backend so they work under both X11
+  and Wayland without an xdg-desktop-portal service.
+- Linux packaging includes an original SVG/PNG icon, a `.desktop` menu
+  entry, shared-mime-info associations, and reproducible `deb` + `tar.gz`
+  scripts/artifacts under `packaging/` and `dist/`.
+
+The remaining parity work is tracked in
+[`docs/parity.md`](docs/parity.md): full i18n, the ImgURL uploader,
+cross-platform chrome, Qem production hardening/sidecar UX and the
+remaining performance targets.
+
+See:
+
+- [`docs/decisions.md`](docs/decisions.md) — engine and version decisions.
+- [`docs/parity.md`](docs/parity.md) — the full feature checklist.
+- [`docs/benchmarks.md`](docs/benchmarks.md) — startup, memory and engine benchmarks.
+
+## Build and run
+
+```sh
+cargo build -p zpad-app
+./target/debug/zpad                 # Wayland (or X11 when WAYLAND_DISPLAY is unset)
+./target/debug/zpad path/to/file
+```
+
+For X11/Xwayland:
+
+```sh
+env -u WAYLAND_DISPLAY DISPLAY=:1 ./target/debug/zpad
+```
+
+On Linux, startup limits Vulkan to the ICD of the GPU driving a connected
+display and skips EGL vendor enumeration, so wgpu does not map every GPU
+driver and shader compiler in the process. Set `ZPAD_NO_GPU_RESTRICT=1` to
+keep the stock driver selection if your system needs it.
+
+## Tests
+
+```sh
+cargo test --workspace
+cargo test -p zpad-app mermaid -- --nocapture
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`m0_editor` covers the engine (typing/undo, multi-cursor, folding, IME
+composition, diff, find). The binary tests cover Markdown heading anchors and
+image paths, open-tab and workspace/cancellable search, recent/search
+history normalization, BIG5 detection, and the language registry. The large
+fixtures are behind `--ignored`:
+
+```sh
+cargo test -p zpad-app --test perf_bench --release -- --ignored --nocapture
+scripts/bench-startup.sh all
+scripts/bench-search.sh
+scripts/bench-1gb.sh
+scripts/bench-1gb-search.sh
+scripts/bench-1gb-view.sh
+```
+
+## Layout
+
+```
+crates/zpad-app/       binary, shell, preview, search, diff, tools
+crates/zpad-core/      files, encoding, settings, session, drafts, search
+crates/zpad-text/      P1 read-only mmap document + block line index
+crates/zpad-search/    P2 literal/Aho-Corasick/regex search over snapshots
+crates/zpad-theme/     20 themes and Monaco token JSON
+vendor/                patched gpui-monaco + rope chunk size
+docs/                  decision record, parity checklist, benchmarks
+scripts/               startup/RSS, search and 1 GiB engine benchmarks
+testdata/              fixtures (generated large files are git-ignored)
+```
+
+`zpad-text` is the large-file storage layer: read-only mmap, UTF-8/BOM,
+two-level line checkpoints, and 1 GiB benchmarks. `zpad-search` adds literal,
+Aho-Corasick and regex search over immutable snapshots with cancellation and
+version checks. The app routes files at or above the configurable threshold
+(default 50 MB) to a read-only virtual view in
+`crates/zpad-app/src/large_file.rs`; normal files never enter that path. Piece Table editing of large files is not part of this phase; the
+trade-off is recorded in `docs/decisions.md`.
+
+## License
+
+AGPL-3.0-only, matching ZPad. `gpui-monaco` is MIT and GPUI is Apache-2.0.
+Toolbar icons are from [Lucide](https://lucide.dev) and used under the ISC
+license; the license text is in `crates/zpad-app/assets/lucide/LICENSE`.

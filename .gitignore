@@ -1,0 +1,6 @@
+/target
+/testdata/large-*.txt
+/screenshots/*.png
+
+/dist/
+/.zcode/

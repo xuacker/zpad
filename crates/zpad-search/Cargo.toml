@@ -1,0 +1,16 @@
+[package]
+name = "zpad-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aho-corasick = "1"
+memchr = "2"
+regex-automata = "0.4"
+zpad-text = { path = "../zpad-text" }
+
+[dev-dependencies]
+tempfile = "3"

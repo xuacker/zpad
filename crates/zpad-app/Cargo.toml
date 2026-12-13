@@ -1,0 +1,73 @@
+[package]
+name = "zpad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "zpad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+notify.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-monaco.workspace = true
+gpui-monaco-languages.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-bash.workspace = true
+tree-sitter-java.workspace = true
+tree-sitter-php.workspace = true
+tree-sitter-xml.workspace = true
+tree-sitter-ini.workspace = true
+tree-sitter-sequel.workspace = true
+encoding_rs = "0.8"
+zpad-core = { path = "../zpad-core" }
+zpad-binary = { path = "../zpad-binary" }
+zpad-search = { path = "../zpad-search" }
+zpad-text = { path = "../zpad-text" }
+zpad-theme = { path = "../zpad-theme" }
+rfd.workspace = true
+async-channel = "2"
+rayon = "1"
+ureq = "2"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+chrono = "0.4"
+urlencoding = "2"
+open = "5"
+trash = "5"
+regex = "1"
+merman = { version = "=0.12.3", default-features = false, features = [
+    "svg",
+    "layout-dagre",
+    "layout-cytoscape",
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-class",
+    "diagram-state",
+    "diagram-er",
+    "diagram-gantt",
+    "diagram-pie",
+    "diagram-mindmap",
+    "diagram-journey",
+    "diagram-git-graph",
+    "diagram-quadrant-chart",
+    "diagram-xychart",
+    "diagram-timeline",
+] }
+
+ignore = "0.4"
+simdutf8 = "0.1"
+qem = "=1.1.1"
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
