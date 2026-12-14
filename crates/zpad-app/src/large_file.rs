@@ -15,6 +15,9 @@ use gpui::{FocusHandle, ScrollStrategy, UniformListScrollHandle};
 use zpad_text::{DEFAULT_BLOCK_SIZE, DocumentSnapshot, LineIndex, MmapDocument};
 
 const FIRST_LINES: usize = 128;
+/// Bytes read per first-screen row. `zpad-text` scans no further than this,
+/// so a multi-gigabyte single line does not stall the open path.
+const FIRST_LINE_BYTES: usize = 4096;
 
 /// Immutable data the virtual renderer and search workers share. Replacing
 /// the index (after a background build) replaces this value atomically from
@@ -29,12 +32,14 @@ pub struct LargeSource {
 
 impl LargeSource {
     fn new(snapshot: DocumentSnapshot, index: Option<Arc<LineIndex>>) -> Result<Self> {
-        let first = snapshot
-            .first_lines(FIRST_LINES)
-            .context("read the first lines")?;
         // A malformed file can have a multi-gigabyte first line. The first
-        // screen only needs a fragment; the full line stays in the mmap.
-        let first_lines = Arc::new(first.into_iter().map(|line| clip(line, 4096)).collect());
+        // screen only needs a bounded fragment; the full line stays in the
+        // mmap and the background index resolves its real extent.
+        let first_lines = Arc::new(
+            snapshot
+                .first_lines(FIRST_LINES, FIRST_LINE_BYTES)
+                .context("read the first lines")?,
+        );
         let eol = detect_eol(snapshot.bytes());
         Ok(Self {
             snapshot,
@@ -332,9 +337,10 @@ fn read_sample(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Validates a whole file as UTF-8 with bounded memory. Used for files up to
-/// the 200 MB decoder cap, where the ~50 ms scan is cheap and avoids any
-/// sampling false negative; huge files use [`invalid_utf8_sample`] instead.
+/// Validates a whole file as UTF-8 with bounded memory. Kept for diagnostics
+/// and tests; the open path samples instead because the background index
+/// validates the mapped bytes anyway.
+#[allow(dead_code)]
 pub fn file_is_utf8(path: &Path) -> std::io::Result<bool> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)?;
@@ -392,10 +398,11 @@ fn sample_is_utf8(bytes: &[u8], skip_partial: bool) -> bool {
 /// repaint would stall the UI even though only a fragment is visible.
 fn line_fragment(snapshot: &MmapDocument, range: Range<u64>, max_bytes: usize) -> String {
     let end = range.start.saturating_add(max_bytes as u64).min(range.end);
+    let truncated = end < range.end;
     let Ok(bytes) = snapshot.read(range.start..end) else {
         return String::new();
     };
-    match std::str::from_utf8(bytes) {
+    let mut text = match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
         // The fragment ends in the middle of a code point. The bytes before
         // that point are valid; dropping the partial code point is correct.
@@ -403,21 +410,11 @@ fn line_fragment(snapshot: &MmapDocument, range: Range<u64>, max_bytes: usize) -
             .unwrap_or("")
             .to_string(),
         Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    if truncated {
+        text.push('…');
     }
-}
-
-fn clip(line: &str, max_bytes: usize) -> String {
-    if line.len() <= max_bytes {
-        return line.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = String::with_capacity(end + 4);
-    out.push_str(&line[..end]);
-    out.push('…');
-    out
+    text
 }
 
 fn detect_eol(bytes: &[u8]) -> &'static str {
@@ -485,7 +482,7 @@ mod tests {
         let index = Arc::new(LineIndex::build(snapshot.bytes(), 4));
         let source = LargeSource::new(snapshot, Some(index)).unwrap();
         let line = source.lines(0, 1).pop().unwrap();
-        assert_eq!(line.len(), 4096);
+        assert_eq!(line, format!("{}…", "a".repeat(4096)));
         assert!(line.is_char_boundary(line.len()));
         let _ = std::fs::remove_file(path);
     }

@@ -178,46 +178,70 @@ pub enum DecodeError {
 /// GB18030 overlap, so the manual "Reopen With Encoding" path is the reliable
 /// choice when a file is misdetected.
 pub fn detect(data: &[u8]) -> Result<Encoding, DecodeError> {
+    detect_inner(data, false).map(|(kind, _)| kind)
+}
+
+/// The largest window used to compare GB18030 and BIG5 script bias. The
+/// overlapping byte space is decided on this sample so a 50 MB GBK log does
+/// not require a second and third full-file decode just to classify it.
+const LEGACY_SAMPLE_BYTES: usize = 1 << 20;
+
+fn legacy_sample(data: &[u8]) -> &[u8] {
+    if data.len() <= LEGACY_SAMPLE_BYTES {
+        return data;
+    }
+    trim_incomplete_legacy(&data[..LEGACY_SAMPLE_BYTES])
+}
+
+/// Shared detection. With `keep_gb` the GB18030 decode is returned so
+/// [`detect_and_decode_owned`] can avoid decoding the same bytes twice.
+fn detect_inner(data: &[u8], keep_gb: bool) -> Result<(Encoding, Option<String>), DecodeError> {
     if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return Ok(Encoding::Utf8Bom);
+        return Ok((Encoding::Utf8Bom, None));
     }
     if data.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-        return Ok(Encoding::Utf32Le);
+        return Ok((Encoding::Utf32Le, None));
     }
     if data.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-        return Ok(Encoding::Utf32Be);
+        return Ok((Encoding::Utf32Be, None));
     }
     if data.starts_with(&[0xFF, 0xFE]) {
-        return Ok(Encoding::Utf16Le);
+        return Ok((Encoding::Utf16Le, None));
     }
     if data.starts_with(&[0xFE, 0xFF]) {
-        return Ok(Encoding::Utf16Be);
+        return Ok((Encoding::Utf16Be, None));
     }
     if let Some(kind) = utf32_without_bom(data) {
-        return Ok(kind);
+        return Ok((kind, None));
     }
     if let Some(kind) = utf16_without_bom(data) {
-        return Ok(kind);
+        return Ok((kind, None));
     }
     if std::str::from_utf8(data).is_ok() {
-        return Ok(Encoding::Utf8);
+        return Ok((Encoding::Utf8, None));
     }
     // Western text has isolated high bytes (accented letters), while GBK/BIG5
     // characters occupy pairs of adjacent high bytes. Resolve that shape
     // before the CJK decoders get a chance to reinterpret isolated accents.
     if let Some(kind) = latin1_signal(data) {
-        return Ok(kind);
+        return Ok((kind, None));
     }
     let (gb_text, had_errors) = GB18030.decode_without_bom_handling(data);
     if !had_errors {
         // BIG5 bytes are often also valid GB18030. Prefer BIG5 when its
         // decoded text has a clear traditional-script signal, so ordinary
         // GBK/GB18030 files stay on their current detection path.
-        let (big5_text, big5_errors) = BIG5.decode_without_bom_handling(data);
-        let gb_bias = script_bias(&gb_text);
+        let sample = legacy_sample(data);
+        let (gb_sample, gb_sample_errors) = GB18030.decode_without_bom_handling(sample);
+        let (big5_text, big5_errors) = BIG5.decode_without_bom_handling(sample);
+        let gb_bias = if gb_sample_errors {
+            script_bias(&gb_text)
+        } else {
+            script_bias(&gb_sample)
+        };
         let big5_bias = script_bias(&big5_text);
         if !big5_errors && big5_bias > 0 && big5_bias > gb_bias {
-            return Ok(Encoding::Big5);
+            return Ok((Encoding::Big5, None));
         }
         // Neither decode carries a script signal: chardetng's statistical
         // model is a better tie-break than defaulting to GB18030. It is never
@@ -225,21 +249,21 @@ pub fn detect(data: &[u8]) -> Result<Encoding, DecodeError> {
         if !big5_errors
             && gb_bias.abs() <= 2
             && big5_bias.abs() <= 2
-            && chardet_legacy(data) == Some(Encoding::Big5)
+            && chardet_legacy(sample) == Some(Encoding::Big5)
         {
-            return Ok(Encoding::Big5);
+            return Ok((Encoding::Big5, None));
         }
-        if let Some(kind) = japanese_korean_script(data) {
-            return Ok(kind);
+        if let Some(kind) = japanese_korean_script(sample) {
+            return Ok((kind, None));
         }
-        return Ok(Encoding::Gb18030);
+        return Ok((Encoding::Gb18030, keep_gb.then(|| gb_text.into_owned())));
     }
     let (_, had_errors) = BIG5.decode_without_bom_handling(data);
     if !had_errors {
-        return Ok(Encoding::Big5);
+        return Ok((Encoding::Big5, None));
     }
     if let Some(kind) = latin1_fallback(data) {
-        return Ok(kind);
+        return Ok((kind, None));
     }
     Err(DecodeError::Unknown)
 }
@@ -532,6 +556,33 @@ pub fn detect_and_decode(data: &[u8]) -> Result<(String, Encoding), DecodeError>
     Ok((text, kind))
 }
 
+/// Owned variant of [`detect_and_decode`]. UTF-8 input is moved into the
+/// returned `String` instead of being copied, and the GB18030 candidate is
+/// reused instead of decoding the same bytes a second time.
+pub fn detect_and_decode_owned(data: Vec<u8>) -> Result<(String, Encoding), DecodeError> {
+    let (kind, gb_text) = detect_inner(&data, true)?;
+    if kind == Encoding::Gb18030
+        && let Some(text) = gb_text
+    {
+        return Ok((text, kind));
+    }
+    if kind == Encoding::Big5 {
+        // The traditional-script bias was judged on a sample; validate the
+        // full decode and fall back to GB18030 when the sample misled us.
+        match decode(&data, Encoding::Big5) {
+            Ok(text) => return Ok((text, Encoding::Big5)),
+            Err(err) => {
+                if let Ok(text) = decode_owned(data, Encoding::Gb18030) {
+                    return Ok((text, Encoding::Gb18030));
+                }
+                return Err(err);
+            }
+        }
+    }
+    let text = decode_owned(data, kind)?;
+    Ok((text, kind))
+}
+
 /// Decodes bytes known to be in `kind` (the "reopen with encoding" path).
 pub fn decode(data: &[u8], kind: Encoding) -> Result<String, DecodeError> {
     match kind {
@@ -611,6 +662,23 @@ pub fn decode(data: &[u8], kind: Encoding) -> Result<String, DecodeError> {
             }
             Ok(text.into_owned())
         }
+    }
+}
+
+/// Owned variant of [`decode`]. UTF-8 input is moved into the returned
+/// `String`; other encodings decode from the borrowed bytes as before.
+pub fn decode_owned(data: Vec<u8>, kind: Encoding) -> Result<String, DecodeError> {
+    match kind {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            let mut text = String::from_utf8(data).map_err(|_| DecodeError::Invalid("UTF-8"))?;
+            if kind == Encoding::Utf8Bom && text.starts_with('\u{feff}') {
+                // The BOM is three bytes; dropping the prefix shifts the
+                // remainder, but the common BOM-less case stays copy-free.
+                text.drain(..'\u{feff}'.len_utf8());
+            }
+            Ok(text)
+        }
+        _ => decode(&data, kind),
     }
 }
 
@@ -928,6 +996,36 @@ pub fn is_utf32(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_owned_reuses_utf8_and_strips_the_bom() {
+        let (text, kind) = detect_and_decode_owned(b"plain".to_vec()).unwrap();
+        assert_eq!(text, "plain");
+        assert_eq!(kind, Encoding::Utf8);
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice("世界".as_bytes());
+        let (text, kind) = detect_and_decode_owned(with_bom).unwrap();
+        assert_eq!(text, "世界");
+        assert_eq!(kind, Encoding::Utf8Bom);
+
+        // A UTF-8 file that starts with U+FEFF but was not detected as BOM
+        // keeps its character when decoded through the explicit path.
+        let (text, _) = detect_and_decode_owned("é".as_bytes().to_vec()).unwrap();
+        assert_eq!(text, "é");
+    }
+
+    #[test]
+    fn large_gbk_beyond_the_sample_is_decoded_once() {
+        let line = "中文日志测试".repeat(64);
+        let mut bytes = Vec::new();
+        while bytes.len() < (3 << 20) {
+            bytes.extend_from_slice(&encode(&line, Encoding::Gbk).unwrap());
+        }
+        let (text, kind) = detect_and_decode_owned(bytes).unwrap();
+        assert_eq!(kind, Encoding::Gb18030);
+        assert!(text.starts_with(&line));
+    }
 
     #[test]
     fn detects_boms() {

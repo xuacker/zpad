@@ -71,14 +71,14 @@ fn large_file_p1() {
     );
 
     let started = Instant::now();
-    let first = doc.first_lines(100).expect("first 100 lines");
+    let first = doc.first_lines(100, 4096).expect("first 100 lines");
     let first_screen = started.elapsed();
     assert_eq!(first.len(), 100);
     println!(
         "first 100 lines: {:.2} ms; first={:?} last={:?} rss={}",
         first_screen.as_secs_f64() * 1000.0,
-        first.first().copied().unwrap_or(""),
-        first.last().copied().unwrap_or(""),
+        first.first().map(String::as_str).unwrap_or(""),
+        first.last().map(String::as_str).unwrap_or(""),
         mb(proc_status_kb("VmRSS:")),
     );
 

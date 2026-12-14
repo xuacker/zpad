@@ -53,6 +53,11 @@ impl Store {
         &self.entries
     }
 
+    /// Directory holding this store's index and draft bodies.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn text(&self, id: &str) -> Result<String> {
         let path = self.dir.join(id);
         fs::read_to_string(&path).with_context(|| format!("read draft {}", path.display()))
@@ -110,23 +115,77 @@ impl Store {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
-        self.entries.retain(|entry| entry.id != id);
-        let _ = fs::remove_file(self.dir.join(id));
-        self.write_index()
+        let entries = self.stage_remove(id);
+        remove_body(&self.dir, id);
+        write_index(&self.dir, &entries)
     }
 
     pub fn purge(&mut self) -> Result<()> {
-        for entry in std::mem::take(&mut self.entries) {
-            let _ = fs::remove_file(self.dir.join(entry.id));
+        let ids = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        for id in &ids {
+            remove_body(&self.dir, id);
         }
-        self.write_index()
+        write_index(&self.dir, &[])
+    }
+
+    /// Records `entry` in the in-memory index and returns the index snapshot
+    /// a background writer should persist. Performs no I/O, so callers can
+    /// keep draft bookkeeping on the UI thread and move the write elsewhere.
+    pub fn stage(&mut self, mut entry: Entry) -> Vec<Entry> {
+        if !valid_id(&entry.id) {
+            return self.entries.clone();
+        }
+        if entry.saved_at == 0 {
+            entry.saved_at = now_nanos();
+        }
+        self.entries.retain(|existing| existing.id != entry.id);
+        self.entries.push(entry);
+        self.entries
+            .sort_by_key(|entry| (entry.saved_at, entry.id.clone()));
+        self.entries.clone()
+    }
+
+    /// Drops `id` from the in-memory index and returns the index snapshot
+    /// for the background writer.
+    pub fn stage_remove(&mut self, id: &str) -> Vec<Entry> {
+        self.entries.retain(|entry| entry.id != id);
+        self.entries.clone()
+    }
+
+    /// Clears the in-memory index and returns the (empty) index snapshot for
+    /// the background writer.
+    pub fn stage_purge(&mut self) -> Vec<Entry> {
+        self.entries.clear();
+        self.entries.clone()
     }
 
     fn write_index(&self) -> Result<()> {
-        let mut data = serde_json::to_vec_pretty(&self.entries).context("serialize drafts")?;
-        data.push(b'\n');
-        write_atomic(&self.dir.join(INDEX), &data, 0o600)
+        write_index(&self.dir, &self.entries)
     }
+}
+
+/// Writes one draft body. Background writers call this off the UI thread.
+pub fn write_body(dir: &Path, id: &str, data: &[u8]) -> Result<()> {
+    if !valid_id(id) {
+        anyhow::bail!("invalid draft id");
+    }
+    write_atomic(&dir.join(id), data, 0o600)
+}
+
+/// Writes `entries` as the store's index. Background writers call this off
+/// the UI thread.
+pub fn write_index(dir: &Path, entries: &[Entry]) -> Result<()> {
+    let mut data = serde_json::to_vec_pretty(entries).context("serialize drafts")?;
+    data.push(b'\n');
+    write_atomic(&dir.join(INDEX), &data, 0o600)
+}
+
+/// Removes one draft body. A missing file is not an error.
+pub fn remove_body(dir: &Path, id: &str) {
+    let _ = fs::remove_file(dir.join(id));
 }
 
 fn valid_id(id: &str) -> bool {

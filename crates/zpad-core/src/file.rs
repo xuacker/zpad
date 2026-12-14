@@ -56,8 +56,9 @@ pub enum OpenError {
 /// rejected without loading it.
 pub fn open(path: &Path, large_file_mb: u32) -> Result<OpenedFile, OpenError> {
     let (path, data, meta) = read_checked(path)?;
-    let (text, encoding) = encoding::detect_and_decode(&data).map_err(decode_error)?;
-    Ok(finish_open(path, data, text, encoding, meta, large_file_mb))
+    let size = data.len() as u64;
+    let (text, encoding) = encoding::detect_and_decode_owned(data).map_err(decode_error)?;
+    Ok(finish_open(path, size, text, encoding, meta, large_file_mb))
 }
 
 /// Opens a file with an encoding chosen by the user ("Reopen with
@@ -68,8 +69,9 @@ pub fn open_with(
     large_file_mb: u32,
 ) -> Result<OpenedFile, OpenError> {
     let (path, data, meta) = read_checked(path)?;
-    let text = encoding::decode(&data, encoding).map_err(decode_error)?;
-    Ok(finish_open(path, data, text, encoding, meta, large_file_mb))
+    let size = data.len() as u64;
+    let text = encoding::decode_owned(data, encoding).map_err(decode_error)?;
+    Ok(finish_open(path, size, text, encoding, meta, large_file_mb))
 }
 
 fn read_checked(path: &Path) -> Result<(PathBuf, Vec<u8>, fs::Metadata), OpenError> {
@@ -110,7 +112,7 @@ fn decode_error(err: encoding::DecodeError) -> OpenError {
 
 fn finish_open(
     path: PathBuf,
-    data: Vec<u8>,
+    size: u64,
     text: String,
     encoding: Encoding,
     meta: fs::Metadata,
@@ -122,7 +124,7 @@ fn finish_open(
         path,
         text,
         encoding,
-        size: data.len() as u64,
+        size,
         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         read_only,
         line_count,

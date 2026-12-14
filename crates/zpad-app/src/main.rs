@@ -17,7 +17,8 @@ use gpui::{
 use gpui_monaco::cursor::Selection;
 use gpui_monaco::cursor::{AutoClosingEditStrategy, AutoClosingStrategy};
 use gpui_monaco::markdown::{
-    CodeBlockRenderer, MarkdownStyle, render_markdown_with_outline_and_code,
+    CodeBlockRenderer, MarkdownAst, MarkdownStyle, parse_markdown,
+    render_markdown_ast_with_outline_and_code,
 };
 use gpui_monaco::options::{
     EditorOptions, FontLigatures, GuideOptions, InlayHintsMode, LineNumbers, MinimapOptions,
@@ -40,15 +41,15 @@ mod image_cache;
 mod languages;
 mod large_file;
 mod mermaid;
+mod persist;
 mod qem_engine;
 mod single_instance;
 use hex_tools::{
     HexAnalysis, HexDisplayEncoding, HexEndian, HexPanel, InspectorValues, decode_row, decode_text,
     to_hex_string,
 };
-use large_file::{
-    LargeFileState, build_large_index, file_is_utf8, invalid_utf8_sample, utf8_prefix_ok,
-};
+use large_file::{LargeFileState, build_large_index, invalid_utf8_sample, utf8_prefix_ok};
+use persist::Persist;
 use qem_engine::{CursorMove, QemState, SharedQem};
 use zpad_theme::Theme;
 
@@ -362,12 +363,12 @@ struct SearchRow {
     count: usize,
 }
 
-/// Search work is either an editable `String` or an mmap snapshot. The
-/// worker never touches a GPUI model or an Entity.
+/// Search work is either an editable model snapshot or an mmap snapshot.
+/// The worker never touches a GPUI model or an Entity.
 enum SearchInput {
-    Text {
+    Snapshot {
         target: SearchTarget,
-        text: String,
+        snapshot: gpui_monaco::text::BufferSnapshot,
     },
     Mmap {
         target: SearchTarget,
@@ -1156,6 +1157,79 @@ enum RemoteImage {
     Failed,
 }
 
+/// A background open that has not installed its backend yet. The generation
+/// rejects a result whose tab was replaced, and `cancel` lets closing the tab
+/// skip the remaining phases.
+struct PendingOpen {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Everything the open worker needs. Only owned data crosses the thread
+/// boundary; the UI keeps the document shell and its tab.
+struct OpenJob {
+    path: PathBuf,
+    large_file_mb: u32,
+    huge_bytes: u64,
+    large_view_bytes: u64,
+    data_dir: PathBuf,
+    drafts_dir: Option<PathBuf>,
+    draft_entries: Vec<draft::Entry>,
+    cancel: Arc<AtomicBool>,
+    /// Skip the Qem branch; set when Qem already declined this file.
+    force_large: bool,
+}
+
+/// What the worker decided about a recovery copy for this open.
+enum DraftUse {
+    None,
+    Applied(String),
+    /// The file already matches the draft; the stale copy can be dropped.
+    Retire(String),
+}
+
+struct HexDraft {
+    id: String,
+    bytes: Vec<u8>,
+    retire: bool,
+}
+
+/// A decoded document whose rope was built on the open worker.
+struct PreparedText {
+    path: PathBuf,
+    buffer: gpui_monaco::text::Buffer,
+    encoding: Encoding,
+    size: u64,
+    modified: SystemTime,
+    read_only: bool,
+    line_count: usize,
+    mixed_eol: Option<&'static str>,
+    draft: DraftUse,
+}
+
+enum OpenOutcome {
+    Text {
+        prepared: PreparedText,
+    },
+    Large {
+        path: PathBuf,
+        source_path: PathBuf,
+        encoding: Encoding,
+        size: u64,
+        modified: SystemTime,
+    },
+    Hex {
+        opened: file::OpenedBinary,
+        draft: Option<HexDraft>,
+    },
+    Qem {
+        path: PathBuf,
+        size: u64,
+        encoding: Encoding,
+    },
+    Failed(String),
+}
+
 struct DocumentState {
     id: u64,
     /// The index this document currently has in `ZPad::docs`, shared with
@@ -1167,13 +1241,20 @@ struct DocumentState {
     /// `None` for a large-file virtual document.
     model: Option<Entity<TextModel>>,
     /// Large files keep their mapped snapshot and line index here instead of
-    /// a rope. Exactly one of `model`/`large`/`qem` is set.
+    /// a rope. Exactly one of `model`/`large`/`qem`/`hex` is set once the
+    /// document is ready.
     large: Option<LargeFileState>,
     /// Qem-backed editable huge-file engine; shares no Rope with TextModel.
     qem: Option<SharedQem>,
     /// Raw bytes for the basic hex editor. Exactly one of
-    /// `model`/`large`/`hex` is set.
+    /// `model`/`large`/`qem`/`hex` is set once the document is ready.
     hex: Option<HexDocument>,
+    /// `Some` while the open executor is reading, detecting, decoding or
+    /// transcoding this document off the UI thread.
+    pending: Option<PendingOpen>,
+    /// Restored from the session but not read yet; the first activation
+    /// starts the background open. Keeps startup independent of tab count.
+    deferred: bool,
     encoding: Encoding,
     read_only: bool,
     size: u64,
@@ -1189,6 +1270,14 @@ struct DocumentState {
 }
 
 impl DocumentState {
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
     fn is_large(&self) -> bool {
         self.large.is_some()
     }
@@ -1238,6 +1327,67 @@ struct DocumentStats {
     selection: Option<String>,
 }
 
+/// Counting result for one document version. The statistics panel is open
+/// across frames and typing invalidates it, so the counts are computed on a
+/// worker and reused until the model version changes.
+struct StatsCache {
+    doc_id: u64,
+    version: usize,
+    lines: usize,
+    words: usize,
+    chars: usize,
+    non_whitespace: usize,
+    bytes: u64,
+}
+
+/// One parsed Markdown preview. The source clone, image localization and
+/// pulldown-cmark pass only run when the document version, theme or remote
+/// image state changes; scrolling reuses the AST.
+struct PreviewCache {
+    tab_id: u64,
+    doc_id: u64,
+    version: usize,
+    theme_id: String,
+    remote_revision: u64,
+    markdown: MarkdownString,
+    ast: MarkdownAst,
+}
+
+/// Counts lines/words/chars over rope chunks without building a full `String`.
+fn snapshot_counts(
+    snapshot: gpui_monaco::text::BufferSnapshot,
+) -> (usize, usize, usize, usize, u64) {
+    let mut lines = 1usize;
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    let mut non_whitespace = 0usize;
+    let mut in_word = false;
+    for chunk in snapshot.rope().chunks() {
+        for ch in chunk.chars() {
+            chars += 1;
+            if ch == '\n' {
+                lines += 1;
+            }
+            if ch.is_whitespace() {
+                in_word = false;
+            } else {
+                non_whitespace += 1;
+                if !in_word {
+                    words += 1;
+                    in_word = true;
+                }
+            }
+        }
+    }
+    (
+        lines,
+        words,
+        chars,
+        non_whitespace,
+        snapshot.rope().len() as u64,
+    )
+}
+
 struct Tab {
     id: u64,
     doc: usize,
@@ -1260,6 +1410,9 @@ struct Tab {
     code_outline: Vec<gpui_monaco::providers::DocumentSymbol>,
     /// A source/preview scroll ratio waiting for the preview layout.
     preview_sync: Option<f32>,
+    /// Scroll position restored from the session while the document is still
+    /// opening; applied once the backend is installed.
+    pending_scroll: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -1408,8 +1561,12 @@ struct ZPad {
     next_doc: u64,
     next_tab: u64,
     next_untitled: u32,
+    /// Generation counter for background opens.
+    next_open: u64,
     settings: Settings,
     data_dir: PathBuf,
+    /// Serializes settings/session/draft/autosave writes on a worker thread.
+    persist: Arc<Persist>,
     dark: bool,
     sidebar_open: bool,
     sidebar_width: f32,
@@ -1525,6 +1682,24 @@ struct ZPad {
     diff_ignore_case: bool,
     status: String,
     startup_ms: f64,
+    /// One-shot maintenance (cache pruning, starter snippets) deferred past
+    /// the first frame so startup is not waiting on readdir/stat/fsync.
+    startup_maintenance: bool,
+    snippet_needs_save: bool,
+    /// Recent render durations in milliseconds, logged as p50/p95/max every
+    /// few hundred frames.
+    frame_times: VecDeque<f32>,
+    frame_count: u64,
+    /// Least-recent document statistics computation for the open panel.
+    stats_cache: Option<StatsCache>,
+    stats_pending: Option<(u64, usize)>,
+    stats_generation: u64,
+    preview_cache: Option<PreviewCache>,
+    /// Bumped when a remote image download finishes, so the cached preview
+    /// picks up the local path.
+    remote_image_revision: u64,
+    /// A tab that asked to close after its asynchronous save finishes.
+    close_after_save: Option<(u64, u64)>,
     drafts: Option<draft::Store>,
     draft_by_path: HashMap<String, String>,
     instance_rx: Option<Receiver<Vec<String>>>,
@@ -1534,9 +1709,11 @@ struct ZPad {
 }
 
 impl ZPad {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         settings: Settings,
         data_dir: PathBuf,
+        persist: Arc<Persist>,
         restored: session::Session,
         initial: Option<PathBuf>,
         instance_rx: Option<Receiver<Vec<String>>>,
@@ -1584,17 +1761,12 @@ impl ZPad {
         .clamp(180.0, 360.0);
         let mut snippet_store =
             snippets::Store::open(&data_dir).unwrap_or_else(|_| snippets::Store::empty(&data_dir));
-        image_cache::prune(
-            &data_dir.join("images").join("cache"),
-            image_cache::MAX_CACHE_BYTES,
-        );
-        image_cache::prune(
-            &data_dir.join("cache").join("large-utf8"),
-            LARGE_UTF8_CACHE_BYTES,
-        );
-        if snippet_store.groups().is_empty() {
+        // Cache pruning walks directory trees and stats every entry; the
+        // starter snippet write is an fsync. Both are deferred past the first
+        // frame in `render` so startup never waits for them.
+        let snippet_needs_save = snippet_store.groups().is_empty();
+        if snippet_needs_save {
             *snippet_store.groups_mut() = snippets::default_store().groups;
-            let _ = snippet_store.save();
         }
         let mut this = Self {
             docs: Vec::new(),
@@ -1610,8 +1782,10 @@ impl ZPad {
             next_doc: 1,
             next_tab: 1,
             next_untitled: 1,
+            next_open: 1,
             settings,
             data_dir,
+            persist,
             dark,
             sidebar_open,
             sidebar_width,
@@ -1739,6 +1913,16 @@ impl ZPad {
             diff_ignore_case: false,
             status: String::new(),
             startup_ms: START.elapsed().as_secs_f64() * 1000.0,
+            startup_maintenance: true,
+            snippet_needs_save,
+            frame_times: VecDeque::with_capacity(240),
+            frame_count: 0,
+            stats_cache: None,
+            stats_pending: None,
+            stats_generation: 0,
+            preview_cache: None,
+            remote_image_revision: 0,
+            close_after_save: None,
             drafts,
             draft_by_path,
             instance_rx,
@@ -1755,7 +1939,8 @@ impl ZPad {
             let mut missing = 0usize;
             this.focused_pane = PaneKind::Primary;
             let mut left_indices = Vec::new();
-            for tab in &restored.left.tabs {
+            let active_left = usize::try_from(restored.left.active).unwrap_or(0);
+            for (position, tab) in restored.left.tabs.iter().enumerate() {
                 let Some(path) = tab.path.as_ref() else {
                     continue;
                 };
@@ -1764,8 +1949,17 @@ impl ZPad {
                     missing += 1;
                     continue;
                 }
-                this.open_path(path.clone(), window, cx);
-                if let Some(index) = this.focused_index() {
+                // The active tab and documents with an unsaved draft load
+                // immediately; the rest stay deferred until first activation.
+                let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
+                let index = if position == active_left || has_draft {
+                    this.open_path(path.clone(), window, cx);
+                    this.focused_index()
+                } else {
+                    this.push_deferred_document(path.clone(), PaneKind::Primary, cx);
+                    Some(this.tabs.len() - 1)
+                };
+                if let Some(index) = index {
                     this.tabs[index].pinned = tab.pinned;
                     this.restore_tab_scroll(index, tab.scroll_y, cx);
                     left_indices.push(index);
@@ -1790,7 +1984,8 @@ impl ZPad {
                 this.split = axis.or(Some(SplitAxis::Horizontal));
                 this.focused_pane = PaneKind::Secondary;
                 let mut right_indices = Vec::new();
-                for tab in &restored.right.tabs {
+                let active_right = usize::try_from(restored.right.active).unwrap_or(0);
+                for (position, tab) in restored.right.tabs.iter().enumerate() {
                     let Some(path) = tab.path.as_ref() else {
                         continue;
                     };
@@ -1799,8 +1994,15 @@ impl ZPad {
                         missing += 1;
                         continue;
                     }
-                    this.open_path(path.clone(), window, cx);
-                    if let Some(index) = this.focused_index() {
+                    let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
+                    let index = if position == active_right || has_draft {
+                        this.open_path(path.clone(), window, cx);
+                        this.focused_index()
+                    } else {
+                        this.push_deferred_document(path.clone(), PaneKind::Secondary, cx);
+                        Some(this.tabs.len() - 1)
+                    };
+                    if let Some(index) = index {
                         this.tabs[index].pinned = tab.pinned;
                         this.restore_tab_scroll(index, tab.scroll_y, cx);
                         right_indices.push(index);
@@ -1882,6 +2084,30 @@ impl ZPad {
         zpad_theme::resolve(&self.settings.theme, self.dark)
     }
 
+    /// Records one render duration and logs p50/p95/max every 300 frames.
+    /// This is the measurement the optimization work is judged against.
+    fn note_frame(&mut self, elapsed: Duration) {
+        self.frame_count += 1;
+        if self.frame_times.len() >= 240 {
+            self.frame_times.pop_front();
+        }
+        self.frame_times.push_back(elapsed.as_secs_f32() * 1000.0);
+        if self.frame_count.is_multiple_of(300) && !self.frame_times.is_empty() {
+            let mut sorted: Vec<f32> = self.frame_times.iter().copied().collect();
+            sorted.sort_by(f32::total_cmp);
+            let p50 = sorted[sorted.len() / 2];
+            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+            let max = *sorted.last().unwrap_or(&0.0);
+            tracing::info!(
+                frames = sorted.len(),
+                p50_ms = p50,
+                p95_ms = p95,
+                max_ms = max,
+                "render frame time"
+            );
+        }
+    }
+
     fn focused_index(&self) -> Option<usize> {
         match self.focused_pane {
             PaneKind::Primary => self
@@ -1943,6 +2169,24 @@ impl ZPad {
         let Some(doc) = self.active_doc() else {
             return "ZPad".into();
         };
+        if doc.is_pending() {
+            return format!(
+                "{} · opening…",
+                doc.path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| self.doc_name(doc))
+            );
+        }
+        if doc.is_deferred() {
+            return format!(
+                "{} · not loaded yet",
+                doc.path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| self.doc_name(doc))
+            );
+        }
         if let Some(large) = doc.large() {
             let lines = large
                 .source
@@ -2091,6 +2335,96 @@ impl ZPad {
             .position(|doc| doc.path.as_ref() == Some(path))
     }
 
+    /// Creates a document and tab with no backend yet. The synchronous
+    /// `add_document` path fills it immediately; the background open
+    /// executor fills it when its worker finishes, so the tab (name, pane,
+    /// position) exists before any disk I/O starts.
+    fn push_document_shell(
+        &mut self,
+        path: Option<PathBuf>,
+        transient: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let pane = self.focused_pane;
+        let doc = self.push_document_shell_in_pane(path, transient, pane, cx);
+        self.set_pane_active(pane, self.tabs.len() - 1);
+        doc
+    }
+
+    fn push_document_shell_in_pane(
+        &mut self,
+        path: Option<PathBuf>,
+        transient: bool,
+        pane: PaneKind,
+        _cx: &mut Context<Self>,
+    ) -> usize {
+        let id = self.next_doc;
+        self.next_doc += 1;
+        let doc_slot = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+        self.docs.push(DocumentState {
+            id,
+            slot: doc_slot.clone(),
+            _subscription: None,
+            path,
+            model: None,
+            large: None,
+            qem: None,
+            hex: None,
+            pending: None,
+            deferred: false,
+            encoding: Encoding::Utf8,
+            read_only: false,
+            size: 0,
+            line_count: 0,
+            saved_version: 0,
+            modified: SystemTime::UNIX_EPOCH,
+            draft_id: None,
+            draft_dirty: false,
+            draft_gen: 0,
+            draft_since: None,
+            suppress_edit_events: false,
+            autosave_conflict: false,
+        });
+        let doc = self.docs.len() - 1;
+        doc_slot.set(doc);
+        let tab_id = self.next_tab;
+        self.next_tab += 1;
+        self.tabs.push(Tab {
+            id: tab_id,
+            doc,
+            pane,
+            editor: None,
+            transient,
+            pinned: false,
+            preview: false,
+            preview_scroll: gpui::ScrollHandle::new(),
+            show_outline: false,
+            outline: Vec::new(),
+            outline_anchors: Vec::new(),
+            large_search_line: None,
+            show_code_outline: false,
+            code_outline: Vec::new(),
+            preview_sync: None,
+            pending_scroll: None,
+        });
+        doc
+    }
+
+    /// Creates a tab whose file is only read when the tab is first
+    /// activated. Session restore uses this for every non-active tab, so
+    /// startup cost no longer grows with the number of restored files.
+    fn push_deferred_document(
+        &mut self,
+        path: PathBuf,
+        pane: PaneKind,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let doc = self.push_document_shell_in_pane(Some(path), false, pane, cx);
+        self.docs[doc].deferred = true;
+        self.set_pane_active(pane, self.tabs.len() - 1);
+        doc
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_document(
         &mut self,
@@ -2102,12 +2436,38 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let doc = self.push_document_shell(path.clone(), false, cx);
+        let buffer = gpui_monaco::text::Buffer::new(&text);
+        self.install_text_document(
+            doc, path, buffer, encoding, read_only, line_count, window, cx,
+        );
+        doc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_text_document(
+        &mut self,
+        doc_index: usize,
+        path: Option<PathBuf>,
+        buffer: gpui_monaco::text::Buffer,
+        encoding: Encoding,
+        read_only: bool,
+        line_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let size = buffer.len() as u64;
         let uri = path
             .as_ref()
             .map(|path| format!("file://{}", path.display()))
-            .unwrap_or_else(|| format!("file:///untitled-{}.txt", self.next_doc));
+            .unwrap_or_else(|| {
+                format!(
+                    "file:///untitled-{}.txt",
+                    self.docs.get(doc_index).map(|doc| doc.id).unwrap_or(0)
+                )
+            });
         let settings = self.settings.clone();
-        let degrade = read_only || text.len() as u64 > DEGRADE_BYTES || line_count > DEGRADE_LINES;
+        let degrade = read_only || size > DEGRADE_BYTES || line_count > DEGRADE_LINES;
         let model_options = ModelOptions {
             tab_size: settings.tab_size,
             indent_size: settings.tab_size,
@@ -2121,7 +2481,7 @@ impl ZPad {
             ..Default::default()
         };
         let model = cx.new(|_| {
-            TextModel::new(&text)
+            TextModel::from_buffer(buffer)
                 .with_options(model_options)
                 .with_uri(&uri)
         });
@@ -2131,9 +2491,12 @@ impl ZPad {
         let editor = cx.new(|cx| CodeEditor::new(model.clone(), window, cx));
         let options = editor_options_for(&settings, read_only, degrade);
         editor.update(cx, |editor, cx| editor.update_options(options, cx));
-        window.focus(&editor.focus_handle(cx), cx);
 
-        let doc_slot = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+        let doc_slot = self
+            .docs
+            .get(doc_index)
+            .map(|doc| doc.slot.clone())
+            .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(usize::MAX)));
         let slot = doc_slot.clone();
         let subscription = cx.subscribe(
             &model,
@@ -2196,56 +2559,39 @@ impl ZPad {
                 cx.notify();
             },
         );
-        let id = self.next_doc;
-        self.next_doc += 1;
         let saved_version = model.read(cx).version();
-        self.docs.push(DocumentState {
-            id,
-            slot: doc_slot.clone(),
-            _subscription: Some(subscription),
-            path,
-            model: Some(model),
-            large: None,
-            qem: None,
-            hex: None,
-            encoding,
-            read_only,
-            size: text.len() as u64,
-            line_count,
-            saved_version,
-            modified: SystemTime::UNIX_EPOCH,
-            draft_id: None,
-            draft_dirty: false,
-            draft_gen: 0,
-            draft_since: None,
-            suppress_edit_events: false,
-            autosave_conflict: false,
-        });
-        let doc = self.docs.len() - 1;
-        doc_slot.set(doc);
-        let pane = self.focused_pane;
-        let tab_id = self.next_tab;
-        self.next_tab += 1;
-        self.tabs.push(Tab {
-            id: tab_id,
-            doc,
-            pane,
-            editor: Some(editor),
-            transient: false,
-            pinned: false,
-            preview: false,
-            preview_scroll: gpui::ScrollHandle::new(),
-            show_outline: false,
-            outline: Vec::new(),
-            outline_anchors: Vec::new(),
-            large_search_line: None,
-            show_code_outline: false,
-            code_outline: Vec::new(),
-            preview_sync: None,
-        });
-        let tab_index = self.tabs.len() - 1;
-        self.set_pane_active(pane, tab_index);
-        doc
+        {
+            let doc = &mut self.docs[doc_index];
+            doc._subscription = Some(subscription);
+            doc.path = path;
+            doc.model = Some(model.clone());
+            doc.large = None;
+            doc.qem = None;
+            doc.hex = None;
+            doc.pending = None;
+            doc.deferred = false;
+            doc.encoding = encoding;
+            doc.read_only = read_only;
+            doc.size = size;
+            doc.line_count = line_count;
+            doc.saved_version = saved_version;
+            doc.modified = SystemTime::UNIX_EPOCH;
+            doc.draft_dirty = false;
+            doc.autosave_conflict = false;
+        }
+        for tab in &mut self.tabs {
+            if tab.doc == doc_index {
+                tab.editor = Some(editor.clone());
+            }
+        }
+        let active_is_doc = self
+            .focused_index()
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.doc == doc_index);
+        if active_is_doc {
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+        cx.notify();
     }
 
     fn schedule_draft(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2367,27 +2713,90 @@ impl ZPad {
             cx.notify();
             return;
         }
-        let text = model.read(cx).text();
-        match file::save(&path, &text, encoding) {
-            Ok(size) => {
-                let doc = &mut self.docs[index];
-                doc.size = size;
-                doc.line_count = file::line_count(&text);
-                doc.saved_version = model.read(cx).version();
-                doc.modified = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                doc.draft_dirty = false;
-                doc.autosave_conflict = false;
-                self.remove_draft(index, cx);
-                self.status = format!("Auto-saved {}", path.display());
-                cx.notify();
+        let snapshot = model.read(cx).buffer().snapshot();
+        let version = model.read(cx).version();
+        let (tx, rx) = async_channel::bounded(1);
+        self.persist.autosave(
+            path.clone(),
+            encoding,
+            snapshot,
+            expected_size,
+            expected_modified,
+            tx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.finish_autosave(doc_id, version, result, cx)
+                });
             }
-            Err(err) => {
+        })
+        .detach();
+    }
+
+    /// Applies the worker's auto-save outcome. `version` is the model
+    /// version captured when the snapshot was taken, so edits made while the
+    /// write was in flight keep the document dirty and keep their draft.
+    fn finish_autosave(
+        &mut self,
+        doc_id: u64,
+        version: usize,
+        outcome: persist::AutosaveOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+            return;
+        };
+        let current_version = self.docs[index]
+            .model()
+            .map(|model| model.read(cx).version());
+        let clean = current_version.is_some_and(|current| current <= version);
+        match outcome {
+            persist::AutosaveOutcome::Written {
+                written,
+                modified,
+                line_count,
+            } => {
+                {
+                    let doc = &mut self.docs[index];
+                    doc.size = written;
+                    doc.line_count = line_count;
+                    doc.saved_version = doc.saved_version.max(version);
+                    doc.modified = modified;
+                    doc.autosave_conflict = false;
+                    if clean {
+                        doc.draft_dirty = false;
+                    }
+                }
+                if clean {
+                    self.remove_draft(index, cx);
+                }
+                let path = self.docs[index]
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                self.status = if clean {
+                    format!("Auto-saved {path}")
+                } else {
+                    format!("Auto-saved {path} (newer edits pending)")
+                };
+            }
+            persist::AutosaveOutcome::Conflict => {
+                self.docs[index].autosave_conflict = true;
+                let path = self.docs[index]
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                self.status =
+                    format!("Auto-save paused: {path} changed on disk; save manually to resolve");
+            }
+            persist::AutosaveOutcome::Failed(err) => {
                 self.status = format!("Auto-save failed: {err}");
-                cx.notify();
             }
         }
+        cx.notify();
     }
 
     fn write_draft(&mut self, index: usize, generation: u64, doc_id: u64, cx: &mut Context<Self>) {
@@ -2397,7 +2806,7 @@ impl ZPad {
         if doc.id != doc_id {
             return;
         }
-        if doc.draft_gen != generation || doc.read_only {
+        if doc.draft_gen != generation || doc.read_only || !doc.draft_dirty {
             return;
         }
         if let Some(hex) = doc.hex() {
@@ -2417,17 +2826,14 @@ impl ZPad {
                 binary: true,
             };
             let bytes = hex.bytes.clone();
-            if let Some(store) = self.drafts.as_mut() {
-                match store.save_bytes(entry, &bytes, || true) {
-                    Ok(true) => {
-                        self.docs[index].draft_id = Some(id.clone());
-                        if let Some(path) = self.docs[index].path.as_ref() {
-                            self.draft_by_path.insert(path.display().to_string(), id);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(err) => tracing::warn!(%err, "write hex draft"),
-                }
+            let entries = match self.drafts.as_mut() {
+                Some(store) => store.stage(entry),
+                None => return,
+            };
+            self.persist.draft_bytes(&id, entries, bytes);
+            self.docs[index].draft_id = Some(id.clone());
+            if let Some(path) = self.docs[index].path.as_ref() {
+                self.draft_by_path.insert(path.display().to_string(), id);
             }
             return;
         }
@@ -2437,8 +2843,8 @@ impl ZPad {
         let Some(model) = doc.model() else {
             return;
         };
-        let text = model.read(cx).text();
-        if doc.path.is_none() && text.is_empty() {
+        let snapshot = model.read(cx).buffer().snapshot();
+        if doc.path.is_none() && snapshot.is_empty() {
             return;
         }
         let id = doc
@@ -2453,17 +2859,14 @@ impl ZPad {
             saved_at: 0,
             binary: false,
         };
-        if let Some(store) = self.drafts.as_mut() {
-            match store.save(entry, &text, || true) {
-                Ok(true) => {
-                    self.docs[index].draft_id = Some(id.clone());
-                    if let Some(path) = self.docs[index].path.as_ref() {
-                        self.draft_by_path.insert(path.display().to_string(), id);
-                    }
-                }
-                Ok(false) => {}
-                Err(err) => tracing::warn!(%err, "write draft"),
-            }
+        let entries = match self.drafts.as_mut() {
+            Some(store) => store.stage(entry),
+            None => return,
+        };
+        self.persist.draft_text(&id, entries, snapshot);
+        self.docs[index].draft_id = Some(id.clone());
+        if let Some(path) = self.docs[index].path.as_ref() {
+            self.draft_by_path.insert(path.display().to_string(), id);
         }
     }
 
@@ -2474,10 +2877,8 @@ impl ZPad {
         let id = doc.draft_id.take();
         doc.draft_dirty = false;
         if let Some(id) = id {
-            if let Some(store) = self.drafts.as_mut()
-                && let Err(err) = store.remove(&id)
-            {
-                tracing::warn!(%err, "remove draft");
+            if let Some(entries) = self.drafts.as_mut().map(|store| store.stage_remove(&id)) {
+                self.persist.draft_remove(&id, entries);
             }
             self.draft_by_path.retain(|_, value| value != &id);
         }
@@ -2587,10 +2988,8 @@ impl ZPad {
     }
 
     fn discard_recovery(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(store) = self.drafts.as_mut()
-            && let Err(err) = store.remove(id)
-        {
-            tracing::warn!(%err, "discard recovery");
+        if let Some(entries) = self.drafts.as_mut().map(|store| store.stage_remove(id)) {
+            self.persist.draft_remove(id, entries);
         }
         self.refresh_recovery_rows();
         self.show_recovery = !self.recovery_rows.is_empty();
@@ -2603,12 +3002,14 @@ impl ZPad {
             .iter()
             .map(|row| row.entry.id.clone())
             .collect();
-        if let Some(store) = self.drafts.as_mut() {
-            for id in ids {
-                if let Err(err) = store.remove(&id) {
-                    tracing::warn!(%err, "discard recovery");
-                }
+        if let Some(entries) = self.drafts.as_mut().and_then(|store| {
+            let mut last = None;
+            for id in &ids {
+                last = Some(store.stage_remove(id));
             }
+            last
+        }) {
+            self.persist.draft_purge(ids, entries);
         }
         self.recovery_rows.clear();
         self.show_recovery = false;
@@ -2687,118 +3088,11 @@ impl ZPad {
         .detach();
     }
 
-    /// Tries the mmap path before the old whole-file reader. UTF-8 files map
-    /// directly. GBK/BIG5/UTF-16 files are streamed into a cached UTF-8
-    /// conversion first, so the virtual view, search and line index all work
-    /// on UTF-8 without ever holding the whole file in memory.
-    fn try_open_large(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let meta = std::fs::metadata(path).ok();
-        let file_len = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        let over_hard_cap = file_len > file::HARD_MAX_BYTES;
-
-        let encoding = match self.large_file_encoding(path, file_len) {
-            Ok(encoding) => encoding,
-            Err(err) => {
-                if over_hard_cap {
-                    self.status = format!("Cannot open large file: {err}");
-                    cx.notify();
-                    return true;
-                }
-                return false;
-            }
-        };
-        let converted;
-        let source_path = if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
-            path
-        } else {
-            if file_len > LARGE_ENCODED_MAX_BYTES {
-                self.status = format!(
-                    "{} files larger than {} MB cannot be converted",
-                    encoding.label(),
-                    LARGE_ENCODED_MAX_BYTES >> 20
-                );
-                cx.notify();
-                return true;
-            }
-            self.status = format!(
-                "Converting {} to UTF-8 for the large-file view…",
-                encoding.label()
-            );
-            cx.notify();
-            match self.converted_large_path(path, encoding, meta.as_ref()) {
-                Ok(converted_path) => {
-                    converted = converted_path;
-                    converted.as_path()
-                }
-                Err(err) => {
-                    self.status = format!("Cannot convert large file: {err}");
-                    cx.notify();
-                    return true;
-                }
-            }
-        };
-
-        let snapshot = match MmapDocument::open(source_path) {
-            Ok(snapshot) => Arc::new(snapshot),
-            Err(err) => {
-                if over_hard_cap {
-                    self.status = format!("Cannot open large file: {err}");
-                    cx.notify();
-                    return true;
-                }
-                return false;
-            }
-        };
-        if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom)
-            && !utf8_prefix_ok(snapshot.bytes())
-        {
-            if over_hard_cap {
-                self.status = "Cannot open large file: invalid UTF-8".into();
-                cx.notify();
-                return true;
-            }
-            return false;
-        }
-        let focus = cx.focus_handle();
-        let scroll = UniformListScrollHandle::new();
-        let large = match LargeFileState::from_snapshot(snapshot, focus, scroll) {
-            Ok(large) => large,
-            Err(err) => {
-                if over_hard_cap {
-                    self.status = format!("Cannot open large file: {err}");
-                    cx.notify();
-                    return true;
-                }
-                return false;
-            }
-        };
-        let size = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
-        let modified = meta
-            .as_ref()
-            .and_then(|meta| meta.modified().ok())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        self.add_large_document(
-            path.to_path_buf(),
-            large,
-            encoding,
-            size,
-            modified,
-            window,
-            cx,
-        );
-        self.settings.record_recent(path);
-        let _ = settings::save(&self.data_dir, &self.settings);
-        self.status.clear();
-        self.save_session(cx);
-        cx.notify();
-        true
-    }
-
     /// Picks the source encoding for the large-file path. UTF-16 is detected
     /// from BOM/NUL patterns; otherwise three 1 MiB windows decide whether
     /// the file is UTF-8. Only when a window is invalid do we run the legacy
     /// GB18030/BIG5 detector on that window.
-    fn large_file_encoding(&self, path: &Path, file_len: u64) -> Result<Encoding, String> {
+    fn large_file_encoding(path: &Path, file_len: u64) -> Result<Encoding, String> {
         use std::io::Read as _;
         let mut head = Vec::new();
         std::fs::File::open(path)
@@ -2825,19 +3119,10 @@ impl ZPad {
         if !encoding::is_utf16(&head) && !encoding::is_utf32(&head) && head.contains(&0) {
             return Err(file::OpenError::Binary.to_string());
         }
-        if file_len <= file::HARD_MAX_BYTES {
-            return match file_is_utf8(path).map_err(|err| err.to_string())? {
-                true => Ok(Encoding::Utf8),
-                false => {
-                    // Use a window that actually contains non-UTF-8 bytes:
-                    // an ASCII-only head would decode as any legacy encoding.
-                    let sample = invalid_utf8_sample(path, file_len, LARGE_UTF8_SAMPLE_BYTES)
-                        .map_err(|err| err.to_string())?
-                        .unwrap_or(head);
-                    encoding::detect_sample(&sample).map_err(|err| err.to_string())
-                }
-            };
-        }
+        // Sample the head/middle/tail instead of walking the whole file on
+        // the UI thread. The background line index validates UTF-8 in full
+        // once the mmap is installed, so a sampling false positive surfaces
+        // as an index error rather than the wrong decoder choice.
         match invalid_utf8_sample(path, file_len, LARGE_UTF8_SAMPLE_BYTES) {
             Ok(None) => Ok(Encoding::Utf8),
             Ok(Some(sample)) => encoding::detect_sample(&sample).map_err(|err| err.to_string()),
@@ -2848,7 +3133,7 @@ impl ZPad {
     /// Returns the cached UTF-8 conversion for this file version, creating it
     /// with a streaming transcode when it is missing.
     fn converted_large_path(
-        &self,
+        data_dir: &Path,
         path: &Path,
         encoding: Encoding,
         meta: Option<&std::fs::Metadata>,
@@ -2870,7 +3155,7 @@ impl ZPad {
         modified_nanos.hash(&mut hasher);
         encoding.id().hash(&mut hasher);
         b"zpad-large-utf8-v1".hash(&mut hasher);
-        let cache_dir = self.data_dir.join("cache").join("large-utf8");
+        let cache_dir = data_dir.join("cache").join("large-utf8");
         let cached = cache_dir.join(format!("{:016x}-{:x}.utf8", hasher.finish(), meta.len()));
         if cached
             .metadata()
@@ -2907,8 +3192,10 @@ impl ZPad {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_large_document(
+    #[allow(clippy::too_many_arguments)]
+    fn install_large_document(
         &mut self,
+        doc_index: usize,
         path: PathBuf,
         large: LargeFileState,
         encoding: Encoding,
@@ -2916,124 +3203,46 @@ impl ZPad {
         modified: SystemTime,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let id = self.next_doc;
-        self.next_doc += 1;
+    ) {
         let snapshot = large.source.snapshot().clone();
         let focus = large.focus.clone();
-        let doc_slot = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
-        self.docs.push(DocumentState {
-            id,
-            slot: doc_slot.clone(),
-            _subscription: None,
-            path: Some(path),
-            model: None,
-            large: Some(large),
-            qem: None,
-            hex: None,
-            encoding,
-            read_only: true,
-            size,
-            line_count: 0,
-            saved_version: 0,
-            modified,
-            draft_id: None,
-            draft_dirty: false,
-            draft_gen: 0,
-            draft_since: None,
-            suppress_edit_events: false,
-            autosave_conflict: false,
-        });
-        let doc = self.docs.len() - 1;
-        doc_slot.set(doc);
-        let pane = self.focused_pane;
-        let tab_id = self.next_tab;
-        self.next_tab += 1;
-        self.tabs.push(Tab {
-            id: tab_id,
-            doc,
-            pane,
-            editor: None,
-            transient: false,
-            pinned: false,
-            preview: false,
-            preview_scroll: gpui::ScrollHandle::new(),
-            show_outline: false,
-            outline: Vec::new(),
-            outline_anchors: Vec::new(),
-            large_search_line: None,
-            show_code_outline: false,
-            code_outline: Vec::new(),
-            preview_sync: None,
-        });
-        let tab_index = self.tabs.len() - 1;
-        self.set_pane_active(pane, tab_index);
-        window.focus(&focus, cx);
-        self.spawn_large_index(id, snapshot, cx);
-        doc
-    }
-
-    fn try_open_qem(
-        &mut self,
-        path: &Path,
-        file_len: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let encoding = match self.large_file_encoding(path, file_len) {
-            Ok(encoding) => encoding,
-            Err(err) => {
-                tracing::warn!(%err, path = %path.display(), "qem encoding detection failed");
-                return false;
-            }
-        };
-        // Qem's text encoding set has no UTF-32 codec; the streamed read-only
-        // large view owns this case.
-        if matches!(encoding, Encoding::Utf32Le | Encoding::Utf32Be) {
-            return false;
+        {
+            let doc = &mut self.docs[doc_index];
+            doc.path = Some(path);
+            doc.model = None;
+            doc.large = Some(large);
+            doc.qem = None;
+            doc.hex = None;
+            doc.pending = None;
+            doc.deferred = false;
+            doc.encoding = encoding;
+            doc.read_only = true;
+            doc.size = size;
+            doc.line_count = 0;
+            doc.saved_version = 0;
+            doc.modified = modified;
+            doc.draft_dirty = false;
         }
-        let focus = cx.focus_handle();
-        let scroll = UniformListScrollHandle::new();
-        let qem = match QemState::open(path.to_path_buf(), encoding, focus, scroll) {
-            Ok(qem) => qem,
-            Err(err) => {
-                tracing::warn!(%err, path = %path.display(), "qem open failed; falling back");
-                return false;
+        for tab in &mut self.tabs {
+            if tab.doc == doc_index {
+                tab.editor = None;
             }
-        };
-        let size = std::fs::metadata(path)
-            .map(|meta| meta.len())
-            .unwrap_or(file_len);
-        let modified = std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let restored = qem.is_dirty();
-        self.add_qem_document(
-            path.to_path_buf(),
-            qem,
-            encoding,
-            size,
-            modified,
-            window,
-            cx,
-        );
-        self.settings.record_recent(path);
-        let _ = settings::save(&self.data_dir, &self.settings);
-        // Qem keeps an append-only `.qem.editlog` sidecar; a dirty document
-        // immediately after opening means its unsaved changes were restored.
-        self.status = if restored {
-            "Recovered unsaved Qem edits".into()
-        } else {
-            "Opened with Qem huge-file engine".into()
-        };
-        self.save_session(cx);
-        cx.notify();
-        true
+        }
+        let active_is_doc = self
+            .focused_index()
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.doc == doc_index);
+        if active_is_doc {
+            window.focus(&focus, cx);
+        }
+        let doc_id = self.docs[doc_index].id;
+        self.spawn_large_index(doc_id, snapshot, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_qem_document(
+    fn install_qem_document(
         &mut self,
+        doc_index: usize,
         path: PathBuf,
         qem: QemState,
         encoding: Encoding,
@@ -3041,60 +3250,41 @@ impl ZPad {
         modified: SystemTime,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let id = self.next_doc;
-        self.next_doc += 1;
+    ) {
         let line_count = qem.line_count();
         let focus = qem.focus.clone();
         let qem = Rc::new(RefCell::new(qem));
-        self.docs.push(DocumentState {
-            id,
-            slot: Rc::new(std::cell::Cell::new(usize::MAX)),
-            _subscription: None,
-            path: Some(path),
-            model: None,
-            large: None,
-            qem: Some(qem),
-            hex: None,
-            encoding,
-            read_only: false,
-            size,
-            line_count,
-            saved_version: 0,
-            modified,
-            draft_id: None,
-            draft_dirty: false,
-            draft_gen: 0,
-            draft_since: None,
-            suppress_edit_events: false,
-            autosave_conflict: false,
-        });
-        let doc = self.docs.len() - 1;
-        let pane = self.focused_pane;
-        let tab_id = self.next_tab;
-        self.next_tab += 1;
-        self.tabs.push(Tab {
-            id: tab_id,
-            doc,
-            pane,
-            editor: None,
-            transient: false,
-            pinned: false,
-            preview: false,
-            preview_scroll: gpui::ScrollHandle::new(),
-            show_outline: false,
-            outline: Vec::new(),
-            outline_anchors: Vec::new(),
-            large_search_line: None,
-            show_code_outline: false,
-            code_outline: Vec::new(),
-            preview_sync: None,
-        });
-        let tab_index = self.tabs.len() - 1;
-        self.set_pane_active(pane, tab_index);
-        window.focus(&focus, cx);
-        self.spawn_qem_index_poll(id, cx);
-        doc
+        {
+            let doc = &mut self.docs[doc_index];
+            doc.path = Some(path);
+            doc.model = None;
+            doc.large = None;
+            doc.qem = Some(qem);
+            doc.hex = None;
+            doc.pending = None;
+            doc.deferred = false;
+            doc.encoding = encoding;
+            doc.read_only = false;
+            doc.size = size;
+            doc.line_count = line_count;
+            doc.saved_version = 0;
+            doc.modified = modified;
+            doc.draft_dirty = false;
+        }
+        for tab in &mut self.tabs {
+            if tab.doc == doc_index {
+                tab.editor = None;
+            }
+        }
+        let active_is_doc = self
+            .focused_index()
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.doc == doc_index);
+        if active_is_doc {
+            window.focus(&focus, cx);
+        }
+        let doc_id = self.docs[doc_index].id;
+        self.spawn_qem_index_poll(doc_id, cx);
     }
 
     fn spawn_qem_index_poll(&mut self, doc_id: u64, cx: &mut Context<Self>) {
@@ -3130,76 +3320,24 @@ impl ZPad {
         .detach();
     }
 
-    /// Restores an unsaved raw-byte copy for a binary document. Binary
-    /// drafts live in the same store as text drafts but carry `binary: true`.
-    fn restore_hex_draft(&mut self, doc: usize, path: &std::path::Path) {
-        let key = path.display().to_string();
-        let Some(store) = self.drafts.as_ref() else {
-            return;
-        };
-        let Some(entry) = store
-            .entries()
-            .iter()
-            .rev()
-            .find(|entry| entry.binary && entry.path.as_deref() == Some(key.as_str()))
-            .cloned()
-        else {
-            return;
-        };
-        let Ok(bytes) = store.bytes(&entry.id) else {
-            return;
-        };
-        if self
-            .docs
-            .get(doc)
-            .and_then(DocumentState::hex)
-            .is_some_and(|hex| hex.bytes.as_ref() == &bytes)
-        {
-            // The file was saved successfully before the previous exit; the
-            // stale recovery copy adds nothing to the freshly opened bytes.
-            if let Some(store) = self.drafts.as_mut() {
-                let _ = store.remove(&entry.id);
-            }
-            return;
-        }
-        let Some(hex) = self.docs.get_mut(doc).and_then(DocumentState::hex_mut) else {
-            return;
-        };
-        hex.bytes = Arc::new(bytes);
-        hex.dirty = true;
-        hex.undo.clear();
-        hex.redo.clear();
-        hex.cursor = 0;
-        hex.selected_anchor = None;
-        hex.search_hits.clear();
-        let doc_state = &mut self.docs[doc];
-        doc_state.draft_id = Some(entry.id);
-        doc_state.draft_dirty = true;
-        doc_state.draft_since = Some(Instant::now());
-        self.status = "Recovered unsaved hex edits".into();
-    }
-
-    fn add_hex_document(
+    fn install_hex_document(
         &mut self,
+        doc_index: usize,
         opened: file::OpenedBinary,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let id = self.next_doc;
-        self.next_doc += 1;
+    ) {
         let size = opened.size;
         let modified = opened.modified;
         let path = opened.path;
         let focus = cx.focus_handle();
-        self.docs.push(DocumentState {
-            id,
-            slot: std::rc::Rc::new(std::cell::Cell::new(usize::MAX)),
-            _subscription: None,
-            path: Some(path.clone()),
-            model: None,
-            large: None,
-            qem: None,
-            hex: Some(HexDocument {
+        {
+            let doc = &mut self.docs[doc_index];
+            doc.path = Some(path.clone());
+            doc.model = None;
+            doc.large = None;
+            doc.qem = None;
+            doc.hex = Some(HexDocument {
                 path: Some(path),
                 bytes: Arc::new(opened.bytes),
                 size,
@@ -3221,48 +3359,30 @@ impl ZPad {
                 analysis_gen: 0,
                 scroll: UniformListScrollHandle::new(),
                 focus: focus.clone(),
-            }),
-            encoding: Encoding::Utf8,
-            read_only: false,
-            size,
-            line_count: 0,
-            saved_version: 0,
-            modified,
-            draft_id: None,
-            draft_dirty: false,
-            draft_gen: 0,
-            draft_since: None,
-            suppress_edit_events: false,
-            autosave_conflict: false,
-        });
-        let doc = self.docs.len() - 1;
-        self.docs[doc].slot.set(doc);
-        let pane = self.focused_pane;
-        let tab_id = self.next_tab;
-        self.next_tab += 1;
-        self.tabs.push(Tab {
-            id: tab_id,
-            doc,
-            pane,
-            editor: None,
-            transient: false,
-            pinned: false,
-            preview: false,
-            preview_scroll: gpui::ScrollHandle::new(),
-            show_outline: false,
-            outline: Vec::new(),
-            outline_anchors: Vec::new(),
-            large_search_line: None,
-            show_code_outline: false,
-            code_outline: Vec::new(),
-            preview_sync: None,
-        });
-        let tab_index = self.tabs.len() - 1;
-        self.set_pane_active(pane, tab_index);
-        window.focus(&focus, cx);
-        self.scroll_active_into_view();
-        self.save_session(cx);
-        doc
+            });
+            doc.pending = None;
+            doc.deferred = false;
+            doc.encoding = Encoding::Utf8;
+            doc.read_only = false;
+            doc.size = size;
+            doc.line_count = 0;
+            doc.saved_version = 0;
+            doc.modified = modified;
+            doc.draft_dirty = false;
+        }
+        for tab in &mut self.tabs {
+            if tab.doc == doc_index {
+                tab.editor = None;
+            }
+        }
+        let active_is_doc = self
+            .focused_index()
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.doc == doc_index);
+        if active_is_doc {
+            window.focus(&focus, cx);
+            self.scroll_active_into_view();
+        }
     }
 
     fn spawn_large_index(
@@ -3335,7 +3455,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        // `absolute` normalizes the working directory without touching the
+        // disk; the worker canonicalizes (and resolves symlinks) off-thread.
+        let path = std::path::absolute(&path).unwrap_or(path);
         if languages::needs_bundled_language(&path) {
             self.ensure_bundled_languages(cx);
         }
@@ -3364,117 +3486,452 @@ impl ZPad {
                 self.save_session(cx);
             }
             self.settings.record_recent(&path);
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             return;
         }
         if transient && self.settings.preview_tabs {
             self.evict_preview_tab(cx);
         }
-        let file_len = std::fs::metadata(&path).map(|meta| meta.len()).ok();
-        let huge_min = settings::huge_file_bytes(self.settings.huge_file_mb);
-        if file_len.is_some_and(|len| len >= huge_min)
-            && self.try_open_qem(&path, file_len.unwrap_or(0), window, cx)
-        {
-            if let Some(tab) = self.tabs.last_mut() {
-                tab.transient = transient && self.settings.preview_tabs;
-            }
-            self.scroll_active_into_view();
+        // The tab is created immediately and paints a loading state; the
+        // worker does metadata, encoding detection, decoding, transcoding and
+        // line counting off the UI thread.
+        let preview = transient && self.settings.preview_tabs;
+        let doc = self.push_document_shell(Some(path.clone()), preview, cx);
+        let generation = self.next_open;
+        self.next_open += 1;
+        self.docs[doc].pending = Some(PendingOpen {
+            generation,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.save_session(cx);
+        self.start_open(doc, path, false, window, cx);
+        self.scroll_active_into_view();
+        cx.notify();
+    }
+
+    /// Queues the background open for a pending document. `force_large` skips
+    /// the Qem branch after Qem declined the file.
+    fn start_open(
+        &mut self,
+        doc_index: usize,
+        path: PathBuf,
+        force_large: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self
+            .docs
+            .get(doc_index)
+            .and_then(|doc| doc.pending.as_ref())
+        else {
+            return;
+        };
+        let generation = pending.generation;
+        let cancel = pending.cancel.clone();
+        let job = OpenJob {
+            path,
+            large_file_mb: self.settings.large_file_mb,
+            huge_bytes: settings::huge_file_bytes(self.settings.huge_file_mb),
+            large_view_bytes: settings::large_file_view_bytes(self.settings.large_file_view_mb),
+            data_dir: self.data_dir.clone(),
+            drafts_dir: self.drafts.as_ref().map(|store| store.dir().to_path_buf()),
+            draft_entries: self
+                .drafts
+                .as_ref()
+                .map(|store| store.entries().to_vec())
+                .unwrap_or_default(),
+            cancel,
+            force_large,
+        };
+        let doc_id = self.docs[doc_index].id;
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { open_worker(job) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_open(doc_id, generation, outcome, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open(
+        &mut self,
+        doc_id: u64,
+        generation: u64,
+        outcome: OpenOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+            // The tab was closed (and the document dropped) while opening.
+            return;
+        };
+        let current = self.docs[doc_index]
+            .pending
+            .as_ref()
+            .map(|pending| pending.generation);
+        if current != Some(generation) {
             return;
         }
-        let virtual_min = settings::large_file_view_bytes(self.settings.large_file_view_mb);
-        if file_len.is_some_and(|len| len >= virtual_min) && self.try_open_large(&path, window, cx)
-        {
-            if let Some(tab) = self.tabs.last_mut() {
-                tab.transient = transient && self.settings.preview_tabs;
+        self.docs[doc_index].pending = None;
+        match outcome {
+            OpenOutcome::Failed(err) => {
+                self.status = err;
+                self.remove_document_shell(doc_index);
+                self.save_session(cx);
             }
-            self.scroll_active_into_view();
-            return;
-        }
-        match file::open(&path, self.settings.large_file_mb) {
-            Ok(opened) => {
-                let read_only = opened.read_only;
-                let encoding = opened.encoding;
-                let line_count = opened.line_count;
-                let key = opened.path.display().to_string();
-                let draft_id = self.draft_by_path.get(&key).cloned();
-                let mut text = opened.text;
-                let mut restored = false;
-                if let (Some(store), Some(id)) = (self.drafts.as_ref(), draft_id.as_ref())
-                    && let Ok(draft_text) = store.text(id)
-                {
-                    if draft_text != text {
-                        text = draft_text;
-                        restored = true;
-                    } else if let Some(store) = self.drafts.as_mut() {
-                        let _ = store.remove(id);
-                    }
+            OpenOutcome::Qem {
+                path,
+                size,
+                encoding,
+            } => {
+                if !self.open_qem_into(doc_index, &path, size, encoding, window, cx) {
+                    // Qem is picky about encodings and damaged files; fall
+                    // back to the read-only virtual view on the same tab.
+                    let generation = self.next_open;
+                    self.next_open += 1;
+                    self.docs[doc_index].pending = Some(PendingOpen {
+                        generation,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    });
+                    self.start_open(doc_index, path, true, window, cx);
                 }
-                let mixed_eol = mixed_line_endings(&text);
-                let modified = opened.modified;
-                let disk_size = opened.size;
-                let doc = self.add_document(
-                    Some(opened.path),
-                    text,
+            }
+            OpenOutcome::Text { prepared } => {
+                self.finish_text(doc_index, prepared, window, cx);
+            }
+            OpenOutcome::Large {
+                path,
+                source_path,
+                encoding,
+                size,
+                modified,
+            } => {
+                self.finish_large(
+                    doc_index,
+                    path,
+                    source_path,
                     encoding,
-                    read_only,
-                    line_count,
+                    size,
+                    modified,
                     window,
                     cx,
                 );
-                // `add_document` starts with the decoded UTF-8 length; the
-                // on-disk size differs for GBK/UTF-16 and the external-change
-                // watcher compares this field with metadata.
-                self.docs[doc].size = disk_size;
-                self.docs[doc].modified = modified;
-                if restored {
-                    self.docs[doc].draft_id = draft_id;
-                    self.docs[doc].draft_dirty = true;
-                }
-                if let Some(path) = self.docs[doc].path.clone() {
-                    self.settings.record_recent(&path);
-                    let _ = settings::save(&self.data_dir, &self.settings);
-                }
-                if let Some(tab) = self.tabs.last_mut() {
-                    tab.transient = transient && self.settings.preview_tabs;
-                }
-                self.scroll_active_into_view();
-                if let Some(dominant) = mixed_eol {
-                    self.status =
-                        format!("Mixed line endings detected; saving normalizes to {dominant}");
-                } else {
-                    self.status.clear();
-                }
-                self.save_session(cx);
-                trim_allocator();
             }
-            Err(file::OpenError::Binary) => match file::open_binary(&path) {
-                Ok(opened) => {
-                    let record = opened.path.clone();
-                    let doc = self.add_hex_document(opened, window, cx);
-                    self.restore_hex_draft(doc, &record);
-                    if let Some(tab) = self.tabs.last_mut() {
-                        tab.transient = transient && self.settings.preview_tabs;
-                    }
-                    self.settings.record_recent(&record);
-                    let _ = settings::save(&self.data_dir, &self.settings);
-                    self.status = if self.docs[doc].draft_id.is_some() {
-                        "Recovered unsaved hex edits".into()
-                    } else {
-                        "Binary file opened in hex view".into()
-                    };
-                    self.scroll_active_into_view();
-                    self.save_session(cx);
-                    trim_allocator();
-                }
-                Err(err) => {
-                    self.status = err.to_string();
-                }
-            },
-            Err(err) => {
-                self.status = err.to_string();
+            OpenOutcome::Hex { opened, draft } => {
+                self.finish_hex(doc_index, opened, draft, window, cx);
             }
         }
         cx.notify();
+    }
+
+    fn finish_text(
+        &mut self,
+        doc_index: usize,
+        prepared: PreparedText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PreparedText {
+            path,
+            buffer,
+            encoding,
+            size: disk_size,
+            modified,
+            read_only,
+            line_count,
+            mixed_eol,
+            draft,
+        } = prepared;
+        if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
+            self.activate_doc(existing, window, cx);
+            self.remove_document_shell(doc_index);
+            self.save_session(cx);
+            return;
+        }
+        self.install_text_document(
+            doc_index,
+            Some(path.clone()),
+            buffer,
+            encoding,
+            read_only,
+            line_count,
+            window,
+            cx,
+        );
+        // The virtual view and the external-change watcher compare the
+        // on-disk byte size, which differs from the decoded UTF-8 length for
+        // GBK/UTF-16 files.
+        self.docs[doc_index].size = disk_size;
+        self.docs[doc_index].modified = modified;
+        match draft {
+            DraftUse::Applied(id) => {
+                self.docs[doc_index].draft_id = Some(id.clone());
+                self.docs[doc_index].draft_dirty = true;
+                self.draft_by_path
+                    .insert(path.display().to_string(), id.clone());
+                tracing::info!(path = %path.display(), draft = %id, "restored unsaved draft");
+            }
+            DraftUse::Retire(id) => {
+                if let Some(entries) = self.drafts.as_mut().map(|store| store.stage_remove(&id)) {
+                    self.persist.draft_remove(&id, entries);
+                }
+            }
+            DraftUse::None => {}
+        }
+        self.apply_pending_scroll(doc_index, cx);
+        self.settings.record_recent(&path);
+        self.persist.settings(&self.settings);
+        self.scroll_active_into_view();
+        tracing::info!(
+            path = %path.display(),
+            bytes = disk_size,
+            elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+            "opened text document"
+        );
+        if let Some(dominant) = mixed_eol {
+            self.status = format!("Mixed line endings detected; saving normalizes to {dominant}");
+        } else {
+            self.status.clear();
+        }
+        self.save_session(cx);
+        trim_allocator();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_large(
+        &mut self,
+        doc_index: usize,
+        path: PathBuf,
+        source_path: PathBuf,
+        encoding: Encoding,
+        size: u64,
+        modified: SystemTime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
+            self.activate_doc(existing, window, cx);
+            self.remove_document_shell(doc_index);
+            self.save_session(cx);
+            return;
+        }
+        let snapshot = match MmapDocument::open(&source_path) {
+            Ok(snapshot) => Arc::new(snapshot),
+            Err(err) => {
+                self.status = err.to_string();
+                self.remove_document_shell(doc_index);
+                self.save_session(cx);
+                return;
+            }
+        };
+        if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom)
+            && !utf8_prefix_ok(snapshot.bytes())
+        {
+            self.status = "Cannot open large file: invalid UTF-8".into();
+            self.remove_document_shell(doc_index);
+            self.save_session(cx);
+            return;
+        }
+        let focus = cx.focus_handle();
+        let scroll = UniformListScrollHandle::new();
+        let large = match LargeFileState::from_snapshot(snapshot, focus, scroll) {
+            Ok(large) => large,
+            Err(err) => {
+                self.status = err.to_string();
+                self.remove_document_shell(doc_index);
+                self.save_session(cx);
+                return;
+            }
+        };
+        self.install_large_document(
+            doc_index,
+            path.clone(),
+            large,
+            encoding,
+            size,
+            modified,
+            window,
+            cx,
+        );
+        self.apply_pending_scroll(doc_index, cx);
+        self.settings.record_recent(&path);
+        self.persist.settings(&self.settings);
+        self.status.clear();
+        self.scroll_active_into_view();
+        tracing::info!(
+            path = %path.display(),
+            bytes = size,
+            elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+            "opened large document"
+        );
+        self.save_session(cx);
+        trim_allocator();
+    }
+
+    fn finish_hex(
+        &mut self,
+        doc_index: usize,
+        opened: file::OpenedBinary,
+        draft: Option<HexDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = opened.path.clone();
+        if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
+            self.activate_doc(existing, window, cx);
+            self.remove_document_shell(doc_index);
+            self.save_session(cx);
+            return;
+        }
+        self.install_hex_document(doc_index, opened, window, cx);
+        let mut recovered = false;
+        if let Some(draft) = draft {
+            if draft.retire {
+                if let Some(entries) = self
+                    .drafts
+                    .as_mut()
+                    .map(|store| store.stage_remove(&draft.id))
+                {
+                    self.persist.draft_remove(&draft.id, entries);
+                }
+            } else {
+                if let Some(hex) = self.docs[doc_index].hex_mut() {
+                    hex.bytes = Arc::new(draft.bytes);
+                    hex.dirty = true;
+                    hex.undo.clear();
+                    hex.redo.clear();
+                    hex.cursor = 0;
+                    hex.selected_anchor = None;
+                    hex.search_hits.clear();
+                }
+                self.docs[doc_index].draft_id = Some(draft.id.clone());
+                self.docs[doc_index].draft_dirty = true;
+                self.docs[doc_index].draft_since = Some(Instant::now());
+                self.draft_by_path
+                    .insert(path.display().to_string(), draft.id);
+                recovered = true;
+            }
+        }
+        self.status = if recovered {
+            "Recovered unsaved hex edits".into()
+        } else {
+            "Binary file opened in hex view".into()
+        };
+        self.apply_pending_scroll(doc_index, cx);
+        self.settings.record_recent(&path);
+        self.persist.settings(&self.settings);
+        self.scroll_active_into_view();
+        tracing::info!(
+            path = %path.display(),
+            bytes = self.docs[doc_index].size,
+            elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+            "opened hex document"
+        );
+        self.save_session(cx);
+        trim_allocator();
+    }
+
+    /// Opens a huge file with Qem into an existing (pending) document. Qem
+    /// owns GPUI handles, so construction stays on the UI thread; the size
+    /// and encoding were already decided by the worker.
+    fn open_qem_into(
+        &mut self,
+        doc_index: usize,
+        path: &Path,
+        file_len: u64,
+        encoding: Encoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focus = cx.focus_handle();
+        let scroll = UniformListScrollHandle::new();
+        let qem = match QemState::open(path.to_path_buf(), encoding, focus, scroll) {
+            Ok(qem) => qem,
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "qem open failed; falling back");
+                return false;
+            }
+        };
+        let size = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .unwrap_or(file_len);
+        let modified = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let restored = qem.is_dirty();
+        self.install_qem_document(
+            doc_index,
+            path.to_path_buf(),
+            qem,
+            encoding,
+            size,
+            modified,
+            window,
+            cx,
+        );
+        self.apply_pending_scroll(doc_index, cx);
+        self.settings.record_recent(path);
+        self.persist.settings(&self.settings);
+        // Qem keeps an append-only `.qem.editlog` sidecar; a dirty document
+        // immediately after opening means its unsaved changes were restored.
+        self.status = if restored {
+            "Recovered unsaved Qem edits".into()
+        } else {
+            "Opened with Qem huge-file engine".into()
+        };
+        tracing::info!(
+            path = %path.display(),
+            bytes = size,
+            elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+            "opened qem document"
+        );
+        self.save_session(cx);
+        true
+    }
+
+    fn find_ready_doc(&self, path: &Path, except_id: u64) -> Option<usize> {
+        self.docs.iter().position(|doc| {
+            doc.id != except_id
+                && doc.path.as_deref() == Some(path)
+                && (doc.model.is_some()
+                    || doc.large.is_some()
+                    || doc.hex.is_some()
+                    || doc.qem.is_some())
+        })
+    }
+
+    fn activate_doc(&mut self, doc: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.focused_pane;
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.doc == doc && tab.pane == pane)
+        {
+            self.activate_tab(index, pane, window, cx);
+        } else {
+            self.add_tab_for_doc(doc, pane, false, window, cx);
+        }
+    }
+
+    /// Drops a placeholder tab whose background open failed. The document is
+    /// released by `drop_unused_docs`, which also renumbers the remaining
+    /// document indices.
+    fn remove_document_shell(&mut self, doc_index: usize) {
+        let mut positions: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.doc == doc_index)
+            .map(|(index, _)| index)
+            .collect();
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        for index in positions {
+            let _ = self.remove_tab_at(index);
+        }
+        self.drop_unused_docs();
     }
 
     fn evict_preview_tab(&mut self, cx: &mut Context<Self>) {
@@ -3511,7 +3968,7 @@ impl ZPad {
         self.sidebar_tab = SidebarTab::Workspace;
         self.settings.sidebar_open = true;
         self.settings.record_recent_dir(&path);
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.save_session(cx);
         cx.notify();
     }
@@ -3572,7 +4029,7 @@ impl ZPad {
                 self.remove_draft(doc_index, cx);
                 self.status = format!("{verb} {}", path.display());
                 self.settings.record_recent(&path);
-                let _ = settings::save(&self.data_dir, &self.settings);
+                self.persist.settings(&self.settings);
                 self.save_session(cx);
                 cx.notify();
             }
@@ -3587,6 +4044,11 @@ impl ZPad {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
             return;
         };
+        if self.docs[doc_index].is_pending() || self.docs[doc_index].is_deferred() {
+            self.status = "The file is still opening".into();
+            cx.notify();
+            return;
+        }
         if self.docs[doc_index].is_hex() {
             let path = self.docs[doc_index].path.clone();
             let path = match path {
@@ -3657,6 +4119,11 @@ impl ZPad {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
             return;
         };
+        if self.docs[doc_index].is_pending() || self.docs[doc_index].is_deferred() {
+            self.status = "The file is still opening".into();
+            cx.notify();
+            return;
+        }
         if self.docs[doc_index].is_hex() {
             let default_name = self.docs[doc_index]
                 .path
@@ -3733,36 +4200,129 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(model) = self.docs[doc_index].model().cloned() else {
+        self.start_save(
+            doc_index,
+            path,
+            encoding,
+            false,
+            verb.to_string(),
+            window,
+            cx,
+        );
+    }
+
+    /// Encodes and writes the document on the persistence worker. The UI only
+    /// hands over a cheap model snapshot, so a 20 MB save no longer blocks on
+    /// encoding, the write or `fsync`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_save(
+        &mut self,
+        doc_index: usize,
+        path: PathBuf,
+        encoding: Encoding,
+        substitute: bool,
+        verb: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self
+            .docs
+            .get(doc_index)
+            .and_then(|doc| doc.model())
+            .cloned()
+        else {
             return;
         };
-        let mut text = model.read(cx).text();
-        let mut encoding = encoding;
-        let mut substituted = 0usize;
-        let (unencodable, sample) = encoding::unencodable_chars(&text, encoding);
-        if unencodable > 0 {
-            let sample = sample
-                .iter()
-                .map(|ch| format!("U+{:04X} {ch}", *ch as u32))
-                .collect::<Vec<_>>()
-                .join("  ");
-            let answer = rfd::MessageDialog::new()
-                .set_title("Characters cannot be saved")
-                .set_description(format!(
-                    "{unencodable} characters cannot be represented in {}.\n\nSample: {sample}\n\nYes: save as UTF-8\nNo: replace them with '?'\nCancel: stop",
-                    encoding.label()
-                ))
-                .set_buttons(rfd::MessageButtons::YesNoCancel)
-                .set_level(rfd::MessageLevel::Warning)
-                .show();
-            match answer {
-                rfd::MessageDialogResult::Yes => {
-                    encoding = Encoding::Utf8;
-                    self.docs[doc_index].encoding = Encoding::Utf8;
+        let doc_id = self.docs[doc_index].id;
+        let snapshot = model.read(cx).buffer().snapshot();
+        let version = model.read(cx).version();
+        let (tx, rx) = async_channel::bounded(1);
+        self.persist
+            .save(path.clone(), encoding, snapshot, substitute, tx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_save(
+                    doc_id,
+                    path.clone(),
+                    encoding,
+                    version,
+                    verb.clone(),
+                    outcome,
+                    window,
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    fn take_pending_close(&mut self, doc_id: u64) -> Option<u64> {
+        match self.close_after_save {
+            Some((doc, tab)) if doc == doc_id => {
+                self.close_after_save = None;
+                Some(tab)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_save(
+        &mut self,
+        doc_id: u64,
+        path: PathBuf,
+        encoding: Encoding,
+        version: usize,
+        verb: String,
+        outcome: persist::SaveOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+            return;
+        };
+        match outcome {
+            persist::SaveOutcome::Unencodable { count, sample } => {
+                let answer = rfd::MessageDialog::new()
+                    .set_title("Characters cannot be saved")
+                    .set_description(format!(
+                        "{count} characters cannot be represented in {}.\n\nSample: {sample}\n\nYes: save as UTF-8\nNo: replace them with '?'\nCancel: stop",
+                        encoding.label()
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNoCancel)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show();
+                match answer {
+                    rfd::MessageDialogResult::Yes => {
+                        self.docs[doc_index].encoding = Encoding::Utf8;
+                        self.start_save(doc_index, path, Encoding::Utf8, false, verb, window, cx);
+                    }
+                    rfd::MessageDialogResult::No => {
+                        self.start_save(doc_index, path, encoding, true, verb, window, cx);
+                    }
+                    _ => {
+                        self.close_after_save = None;
+                        self.status = "Save cancelled: unmappable characters".into();
+                        cx.notify();
+                    }
                 }
-                rfd::MessageDialogResult::No => {
-                    substituted = unencodable;
-                    text = text
+            }
+            persist::SaveOutcome::Saved {
+                written,
+                line_count,
+                substituted,
+            } => {
+                let Some(model) = self.docs[doc_index].model().cloned() else {
+                    return;
+                };
+                let clean = model.read(cx).version() <= version;
+                if substituted > 0 {
+                    // Keep the buffer consistent with the substituted bytes.
+                    let current = model.read(cx).text();
+                    let replaced: String = current
                         .chars()
                         .map(|ch| {
                             if encoding.can_encode_char(ch) {
@@ -3772,27 +4332,10 @@ impl ZPad {
                             }
                         })
                         .collect();
-                    let old_len = model.read(cx).text().len();
-                    if model
-                        .update(cx, |model, cx| {
-                            model.edit(vec![(0..old_len, text.clone())], cx)
-                        })
-                        .is_err()
-                    {
-                        self.status = "Save cancelled: could not apply replacement".into();
-                        cx.notify();
-                        return;
-                    }
+                    let old_len = current.len();
+                    let _ =
+                        model.update(cx, |model, cx| model.edit(vec![(0..old_len, replaced)], cx));
                 }
-                _ => {
-                    self.status = "Save cancelled: unmappable characters".into();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        match file::save(&path, &text, encoding) {
-            Ok(size) => {
                 let old_path = self.docs[doc_index].path.replace(path.clone());
                 if old_path.as_ref() != Some(&path)
                     && let Some(old) = old_path
@@ -3803,42 +4346,68 @@ impl ZPad {
                     .language_for_path(&path)
                     .map(|language| gpui::SharedString::from(language.id.to_string()));
                 model.update(cx, |model, cx| model.set_language(language, cx));
-                let doc = &mut self.docs[doc_index];
-                doc.size = size;
-                doc.read_only = false;
-                doc.line_count = file::line_count(&text);
-                doc.saved_version = model.read(cx).version();
-                doc.modified = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                doc.draft_dirty = false;
-                doc.autosave_conflict = false;
-                self.remove_draft(doc_index, cx);
+                // A substitution edit is applied above, so the saved version
+                // is the post-edit one; otherwise the captured version keeps
+                // edits made while the write was in flight dirty.
+                let saved_version = if substituted > 0 && clean {
+                    model.read(cx).version()
+                } else {
+                    version
+                };
+                {
+                    let doc = &mut self.docs[doc_index];
+                    doc.size = written;
+                    doc.read_only = false;
+                    doc.line_count = line_count;
+                    doc.saved_version = doc.saved_version.max(saved_version);
+                    doc.modified = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    if clean {
+                        doc.draft_dirty = false;
+                    }
+                    doc.autosave_conflict = false;
+                }
+                if clean {
+                    self.remove_draft(doc_index, cx);
+                }
                 self.settings.record_recent(&path);
-                let _ = settings::save(&self.data_dir, &self.settings);
+                self.persist.settings(&self.settings);
                 self.status = if substituted > 0 {
                     format!(
                         "{verb} {} · replaced {substituted} unmappable characters",
                         path.display()
                     )
-                } else {
+                } else if clean {
                     format!("{verb} {}", path.display())
+                } else {
+                    format!("{verb} {} · newer edits pending", path.display())
                 };
                 self.save_session(cx);
-                window.set_window_title(&format!(
-                    "{} — ZPad",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "ZPad".into())
-                ));
-                if let Some(index) = self.focused_index()
-                    && let Some(editor) = self.tabs[index].editor.clone()
+                let is_active = self.active_doc().is_some_and(|doc| doc.id == doc_id);
+                if is_active {
+                    window.set_window_title(&format!(
+                        "{} — ZPad",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "ZPad".into())
+                    ));
+                    if let Some(index) = self.focused_index()
+                        && let Some(editor) = self.tabs[index].editor.clone()
+                    {
+                        window.focus(&editor.focus_handle(cx), cx);
+                    }
+                }
+                // A close request from `close_tab_at` waits for this save.
+                if let Some(tab_id) = self.take_pending_close(doc_id)
+                    && let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id)
                 {
-                    window.focus(&editor.focus_handle(cx), cx);
+                    self.finish_close_tab(index, window, cx);
                 }
             }
-            Err(err) => {
-                self.status = err.to_string();
+            persist::SaveOutcome::Failed(err) => {
+                self.close_after_save = None;
+                self.status = err;
                 let answer = rfd::MessageDialog::new()
                     .set_title("Save failed")
                     .set_description(format!("{}\n\nSave a copy instead?", self.status))
@@ -3985,7 +4554,7 @@ impl ZPad {
             let source_path = if matches!(kind, Encoding::Utf8 | Encoding::Utf8Bom) {
                 path.clone()
             } else {
-                match self.converted_large_path(&path, kind, meta.as_ref()) {
+                match Self::converted_large_path(&self.data_dir, &path, kind, meta.as_ref()) {
                     Ok(converted) => converted,
                     Err(err) => {
                         self.status = format!("Reopen failed: {err}");
@@ -4102,7 +4671,6 @@ impl ZPad {
         }
         let pane = self.tabs[index].pane;
         let doc_index = self.tabs[index].doc;
-        let closed_path = self.docs[doc_index].path.clone();
         let dirty = self.doc_is_dirty(&self.docs[doc_index], cx);
         if dirty {
             let answer = rfd::MessageDialog::new()
@@ -4115,12 +4683,37 @@ impl ZPad {
                 rfd::MessageDialogResult::Yes => {
                     self.focused_pane = pane;
                     self.set_pane_active(pane, index);
+                    // A text document with a path saves on the worker; keep
+                    // the tab open until that save lands, then close it in
+                    // `finish_save`. Other document kinds still save
+                    // synchronously enough to close right away.
+                    let deferrable = self.docs[doc_index].path.is_some()
+                        && self.docs[doc_index].model().is_some()
+                        && !self.docs[doc_index].is_hex()
+                        && !self.docs[doc_index].is_qem()
+                        && !self.docs[doc_index].is_large();
+                    if deferrable {
+                        self.close_after_save =
+                            Some((self.docs[doc_index].id, self.tabs[index].id));
+                        self.save_active(window, cx);
+                        return;
+                    }
                     self.save_active(window, cx);
                 }
                 rfd::MessageDialogResult::No => {}
                 _ => return,
             }
         }
+        self.finish_close_tab(index, window, cx);
+    }
+
+    /// Removes a tab after its save (if any) has completed.
+    fn finish_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let doc_index = self.tabs[index].doc;
+        let closed_path = self.docs[doc_index].path.clone();
         self.remove_tab_at(index);
         if let Some(path) = closed_path {
             self.closed_tabs.push(path);
@@ -4343,6 +4936,7 @@ impl ZPad {
             show_code_outline: false,
             code_outline: Vec::new(),
             preview_sync: None,
+            pending_scroll: None,
         };
         self.tabs.insert(index + 1, tab);
         self.set_pane_active(pane, index + 1);
@@ -4396,6 +4990,12 @@ impl ZPad {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if self.docs[tab.doc].is_pending() || self.docs[tab.doc].is_deferred() {
+            // The editor/backend does not exist yet; apply it in
+            // `apply_pending_scroll` when the open worker finishes.
+            self.tabs[index].pending_scroll = Some(scroll_y);
+            return;
+        }
         let row_height = self.large_row_height();
         if let Some(qem) = self.docs[tab.doc].qem().cloned() {
             qem.borrow().restore_scroll_y(scroll_y, row_height);
@@ -4408,6 +5008,22 @@ impl ZPad {
         } else if let Some(large) = self.docs[tab.doc].large.as_mut() {
             let row_height = (self.settings.font_size * self.settings.line_height).max(1.0);
             large.scroll_to_pixel_y(scroll_y, row_height);
+        }
+    }
+
+    /// Applies a session scroll position that arrived while the document was
+    /// still being prepared in the background.
+    fn apply_pending_scroll(&mut self, doc_index: usize, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.doc == doc_index && tab.pane == self.focused_pane)
+            .or_else(|| self.tabs.iter().position(|tab| tab.doc == doc_index))
+        else {
+            return;
+        };
+        if let Some(scroll_y) = self.tabs[index].pending_scroll.take() {
+            self.restore_tab_scroll(index, scroll_y, cx);
         }
     }
 
@@ -4467,6 +5083,9 @@ impl ZPad {
         let old_doc = self.active_tab().map(|tab| tab.doc);
         self.focused_pane = pane;
         self.set_pane_active(pane, index);
+        // A tab restored lazily reads its file on first activation.
+        let doc_index = self.tabs[index].doc;
+        self.ensure_document_loaded(doc_index, window, cx);
         let new_doc = self.tabs[index].doc;
         if old_doc != Some(new_doc) && self.large_find_open {
             self.close_large_find(cx);
@@ -4530,13 +5149,43 @@ impl ZPad {
             show_code_outline: false,
             code_outline: Vec::new(),
             preview_sync: None,
+            pending_scroll: None,
         });
         let index = self.tabs.len() - 1;
         self.focused_pane = pane;
         self.set_pane_active(pane, index);
+        self.ensure_document_loaded(doc_index, window, cx);
         self.focus_tab(index, window, cx);
         self.scroll_active_into_view();
         index
+    }
+
+    /// Starts the background open for a session-restored tab that has not
+    /// been read yet.
+    fn ensure_document_loaded(
+        &mut self,
+        doc_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.docs.get(doc_index) else {
+            return;
+        };
+        if !doc.deferred || doc.pending.is_some() {
+            return;
+        }
+        let Some(path) = doc.path.clone() else {
+            return;
+        };
+        let generation = self.next_open;
+        self.next_open += 1;
+        self.docs[doc_index].deferred = false;
+        self.docs[doc_index].pending = Some(PendingOpen {
+            generation,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.start_open(doc_index, path, false, window, cx);
+        cx.notify();
     }
 
     fn focus_tab(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4598,6 +5247,16 @@ impl ZPad {
     fn remove_tab_at(&mut self, index: usize) -> Option<Tab> {
         if index >= self.tabs.len() {
             return None;
+        }
+        // Closing a tab while its background open is running: stop the
+        // remaining phases and let `finish_open` drop the stale result.
+        if let Some(pending) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| self.docs.get(tab.doc))
+            .and_then(|doc| doc.pending.as_ref())
+        {
+            pending.cancel.store(true, Ordering::Relaxed);
         }
         let primary_id = self.tabs.get(self.active).map(|tab| tab.id);
         let secondary_id = self
@@ -4703,6 +5362,11 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if self.docs[doc_index].is_pending() || self.docs[doc_index].is_deferred() {
+            self.status = "The file is still opening".into();
+            cx.notify();
+            return;
+        }
         if self.docs[doc_index].is_hex() {
             self.hex_to_text(doc_index, window, cx);
         } else {
@@ -4936,7 +5600,7 @@ impl ZPad {
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.settings.sidebar_open = self.sidebar_open;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.save_session(cx);
         cx.notify();
     }
@@ -4952,7 +5616,7 @@ impl ZPad {
 
     fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
         self.sidebar_resizing = false;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.save_session(cx);
         cx.notify();
     }
@@ -4962,7 +5626,7 @@ impl ZPad {
         self.dark = theme.dark;
         self.mermaid_cache.borrow_mut().clear();
         self.settings.theme = id.to_string();
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         define_monaco_theme(cx, theme);
         gpui_monaco::set_theme(cx, &theme.id);
         cx.notify();
@@ -4970,7 +5634,7 @@ impl ZPad {
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.settings.soft_wrap = !self.settings.soft_wrap;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         let value = self.settings.soft_wrap;
         for tab in &self.tabs {
             if let Some(editor) = &tab.editor {
@@ -4989,7 +5653,7 @@ impl ZPad {
 
     fn toggle_auto_save(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_save = !self.settings.auto_save;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         if self.settings.auto_save {
             for index in 0..self.docs.len() {
                 if self.doc_is_dirty(&self.docs[index], cx) {
@@ -5006,7 +5670,7 @@ impl ZPad {
     }
 
     fn editor_preferences_changed(&mut self, cx: &mut Context<Self>) {
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         let settings = self.settings.clone();
         for index in 0..self.docs.len() {
             let Some(model) = self.docs[index].model().cloned() else {
@@ -5183,14 +5847,14 @@ impl ZPad {
         if self.sidebar_open && self.sidebar_tab == SidebarTab::FunctionList {
             self.sidebar_open = false;
             self.settings.sidebar_open = false;
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             cx.notify();
             return;
         }
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::FunctionList;
         self.settings.sidebar_open = true;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.ensure_function_list(cx);
         cx.notify();
     }
@@ -5257,41 +5921,97 @@ impl ZPad {
         false
     }
 
-    fn document_statistics(&self, cx: &App) -> Option<DocumentStats> {
-        let tab = self.active_tab()?;
-        let doc = self.docs.get(tab.doc)?;
-        let name = self.doc_name(doc);
-        let path = doc
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "(untitled)".into());
+    fn document_statistics(&mut self, cx: &mut Context<Self>) -> Option<DocumentStats> {
+        let (doc_index, editor) = {
+            let tab = self.active_tab()?;
+            (tab.doc, tab.editor.clone())
+        };
+        let (name, path, encoding, line_count, size, hex_len, doc_id, model) = {
+            let doc = self.docs.get(doc_index)?;
+            (
+                self.doc_name(doc),
+                doc.path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(untitled)".into()),
+                doc.encoding.label().to_string(),
+                doc.line_count,
+                doc.size,
+                doc.hex().map(|hex| hex.bytes.len()),
+                doc.id,
+                doc.model().cloned(),
+            )
+        };
         let mut stats = DocumentStats {
             name,
             path,
-            encoding: doc.encoding.label().to_string(),
-            lines: doc.line_count.max(1),
+            encoding,
+            lines: line_count.max(1),
             words: None,
             chars: None,
             non_whitespace: None,
-            bytes: doc.size,
+            bytes: size,
             selection: None,
         };
-        if let Some(hex) = doc.hex() {
-            stats.lines = hex.bytes.len().div_ceil(16).max(1);
-            stats.bytes = hex.bytes.len() as u64;
+        if let Some(hex_len) = hex_len {
+            stats.lines = hex_len.div_ceil(16).max(1);
+            stats.bytes = hex_len as u64;
             return Some(stats);
         }
-        let Some(model) = doc.model() else {
+        let Some(model) = model else {
             return Some(stats);
         };
-        let text = model.read(cx).text();
-        stats.lines = text.split('\n').count().max(1);
-        stats.words = Some(text.split_whitespace().count());
-        stats.chars = Some(text.chars().count());
-        stats.non_whitespace = Some(text.chars().filter(|ch| !ch.is_whitespace()).count());
-        stats.bytes = text.len() as u64;
-        if let Some(editor) = tab.editor.as_ref() {
+        let version = model.read(cx).version();
+        if let Some(cache) = self
+            .stats_cache
+            .as_ref()
+            .filter(|cache| cache.doc_id == doc_id && cache.version == version)
+        {
+            stats.lines = cache.lines.max(1);
+            stats.words = Some(cache.words);
+            stats.chars = Some(cache.chars);
+            stats.non_whitespace = Some(cache.non_whitespace);
+            stats.bytes = cache.bytes;
+        } else if self.stats_pending != Some((doc_id, version)) {
+            // Debounce and count off the UI thread; the panel keeps the last
+            // result (or "…") until this generation lands.
+            self.stats_generation = self.stats_generation.wrapping_add(1);
+            let generation = self.stats_generation;
+            self.stats_pending = Some((doc_id, version));
+            let snapshot = model.read(cx).buffer().snapshot();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let still_current = this
+                    .update(cx, |this, _| this.stats_generation == generation)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                let (lines, words, chars, non_whitespace, bytes) = cx
+                    .background_executor()
+                    .spawn(async move { snapshot_counts(snapshot) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.stats_generation == generation {
+                        this.stats_cache = Some(StatsCache {
+                            doc_id,
+                            version,
+                            lines,
+                            words,
+                            chars,
+                            non_whitespace,
+                            bytes,
+                        });
+                        this.stats_pending = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if let Some(editor) = editor {
             let selections = editor.read(cx).selections();
             let mut selected = String::new();
             let rope = model.read(cx).buffer().rope().clone();
@@ -5469,7 +6189,7 @@ impl ZPad {
 
     fn set_default_line_ending(&mut self, value: &str, cx: &mut Context<Self>) {
         self.settings.default_line_ending = value.to_string();
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         cx.notify();
     }
 
@@ -5547,7 +6267,7 @@ impl ZPad {
     }
 
     fn font_setting_changed(&mut self, cx: &mut Context<Self>) {
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.apply_editor_font(cx);
         cx.notify();
     }
@@ -5707,7 +6427,7 @@ impl ZPad {
             .recent_dirs
             .retain(|path| Path::new(path).is_dir());
         if self.settings.recent_files.len() + self.settings.recent_dirs.len() != before {
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
         }
         self.show_recent = true;
         self.show_app_menu = false;
@@ -5720,7 +6440,7 @@ impl ZPad {
     fn clear_recent(&mut self, cx: &mut Context<Self>) {
         self.settings.recent_files.clear();
         self.settings.recent_dirs.clear();
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         cx.notify();
     }
 
@@ -5734,7 +6454,7 @@ impl ZPad {
             self.status = format!("{} no longer exists", path.display());
             let path_text = path.display().to_string();
             self.settings.recent_dirs.retain(|item| item != &path_text);
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             cx.notify();
         }
     }
@@ -5747,7 +6467,7 @@ impl ZPad {
             self.status = format!("{} no longer exists", path.display());
             let path_text = path.display().to_string();
             self.settings.recent_files.retain(|item| item != &path_text);
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             cx.notify();
         }
     }
@@ -6564,7 +7284,7 @@ impl ZPad {
                 self.settings
                     .shortcuts
                     .insert(command.id().to_string(), String::new());
-                let _ = settings::save(&self.data_dir, &self.settings);
+                self.persist.settings(&self.settings);
                 self.recording_shortcut = None;
                 self.status = format!("{} disabled", command.label());
                 cx.notify();
@@ -6590,7 +7310,7 @@ impl ZPad {
         self.settings
             .shortcuts
             .insert(command.id().to_string(), accelerator.clone());
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.recording_shortcut = None;
         self.status = format!("{}: {}", command.label(), accelerator_label(&accelerator));
         cx.notify();
@@ -6639,7 +7359,7 @@ impl ZPad {
 
     fn reset_shortcut(&mut self, command: CommandId, cx: &mut Context<Self>) {
         self.settings.shortcuts.remove(command.id());
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.status = format!("{} reset to default", command.label());
         cx.notify();
     }
@@ -7001,7 +7721,7 @@ impl ZPad {
                         .contains(&mb) =>
                 {
                     self.settings.large_file_view_mb = mb;
-                    let _ = settings::save(&self.data_dir, &self.settings);
+                    self.persist.settings(&self.settings);
                     self.status = format!("Large-file view threshold: {mb} MB");
                     Ok(())
                 }
@@ -7016,7 +7736,7 @@ impl ZPad {
                     if (settings::MIN_HUGE_FILE_MB..=settings::MAX_HUGE_FILE_MB).contains(&mb) =>
                 {
                     self.settings.huge_file_mb = mb;
-                    let _ = settings::save(&self.data_dir, &self.settings);
+                    self.persist.settings(&self.settings);
                     self.status = format!("Qem huge-file threshold: {mb} MB");
                     Ok(())
                 }
@@ -7031,13 +7751,13 @@ impl ZPad {
                     Err("Search before replacing".into())
                 } else if self.search_scope == SearchScope::CurrentFile {
                     self.settings.record_replace(&prompt.value);
-                    let _ = settings::save(&self.data_dir, &self.settings);
+                    self.persist.settings(&self.settings);
                     self.preview_current_replace(prompt.value.clone(), window, cx)
                 } else if self.search_scope != SearchScope::Workspace {
                     Err("Switch the search scope to Current or Workspace first".into())
                 } else {
                     self.settings.record_replace(&prompt.value);
-                    let _ = settings::save(&self.data_dir, &self.settings);
+                    self.persist.settings(&self.settings);
                     self.start_workspace_replace(prompt.value.clone(), cx);
                     Ok(())
                 }
@@ -7296,7 +8016,7 @@ impl ZPad {
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Workspace;
         self.settings.sidebar_open = true;
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.save_session(cx);
         cx.notify();
     }
@@ -8383,7 +9103,7 @@ impl ZPad {
                 self.docs[doc_index].modified = modified;
                 self.docs[doc_index].line_count = shared.borrow().row_count();
                 self.settings.record_recent(&path);
-                let _ = settings::save(&self.data_dir, &self.settings);
+                self.persist.settings(&self.settings);
                 self.status = format!("Saved {}", path.display());
                 self.save_session(cx);
             }
@@ -10288,6 +11008,9 @@ impl ZPad {
                             None => RemoteImage::Failed,
                         },
                     );
+                    // The preview cache is keyed on this so a finished
+                    // download replaces the alt text with the local image.
+                    this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
                     cx.notify();
                 });
             })
@@ -10440,7 +11163,7 @@ impl ZPad {
         let Some(tab_id) = self.tabs.get(tab_index).map(|tab| tab.id) else {
             return div().into_any_element();
         };
-        let (raw, doc_dir, pinned_outline, scroll) = {
+        let (doc_id, version, doc_dir, pinned_outline, scroll) = {
             let tab = &self.tabs[tab_index];
             let doc = &self.docs[tab.doc];
             let Some(model) = doc.model() else {
@@ -10450,18 +11173,71 @@ impl ZPad {
                     .child("Markdown preview is unavailable for large files")
                     .into_any_element();
             };
-            let raw = model.read(cx).text();
+            let version = model.read(cx).version();
             let doc_dir = doc
                 .path
                 .as_ref()
                 .and_then(|path| path.parent().map(Path::to_path_buf))
                 .or_else(|| self.workspace.clone());
-            (raw, doc_dir, tab.show_outline, tab.preview_scroll.clone())
+            (
+                doc.id,
+                version,
+                doc_dir,
+                tab.show_outline,
+                tab.preview_scroll.clone(),
+            )
         };
-        let image_cache_dir = self.data_dir.join("images").join("cache");
-        let mut text = localize_markdown_images(&raw, doc_dir.as_deref(), Some(&image_cache_dir));
-        self.ensure_remote_images(&raw, cx);
-        text = self.localize_remote_images(&text);
+        let theme_id = zpad_theme::resolve(&self.settings.theme, self.dark)
+            .id
+            .clone();
+        let remote_revision = self.remote_image_revision;
+        // Reuse the parsed preview while the document, theme and remote image
+        // state are unchanged. This keeps scrolling from cloning the text,
+        // re-statting every image and parsing the whole Markdown again.
+        let cache = match self.preview_cache.take() {
+            Some(cache)
+                if cache.tab_id == tab_id
+                    && cache.doc_id == doc_id
+                    && cache.version == version
+                    && cache.theme_id == theme_id
+                    && cache.remote_revision == remote_revision =>
+            {
+                cache
+            }
+            _ => {
+                let doc_index = self.tabs[tab_index].doc;
+                let Some(model) = self
+                    .docs
+                    .get(doc_index)
+                    .and_then(|doc| doc.model())
+                    .cloned()
+                else {
+                    return div().into_any_element();
+                };
+                let raw = model.read(cx).text();
+                let image_cache_dir = self.data_dir.join("images").join("cache");
+                let mut text =
+                    localize_markdown_images(&raw, doc_dir.as_deref(), Some(&image_cache_dir));
+                self.ensure_remote_images(&raw, cx);
+                text = self.localize_remote_images(&text);
+                let markdown = MarkdownString {
+                    value: text.into(),
+                    is_trusted: false,
+                    support_theme_icons: false,
+                    support_html: false,
+                };
+                let ast = parse_markdown(&markdown, cx);
+                PreviewCache {
+                    tab_id,
+                    doc_id,
+                    version,
+                    theme_id: theme_id.clone(),
+                    remote_revision,
+                    markdown,
+                    ast,
+                }
+            }
+        };
         let show_outline = pinned_outline
             || (self.outline_hover_tab == Some(tab_id)
                 && (self.outline_hover_button || self.outline_hover_panel));
@@ -10478,18 +11254,9 @@ impl ZPad {
             quote_border: gpui::Hsla::from(rgba(t.accent)),
             code_language: None,
         };
-        let theme_id = zpad_theme::resolve(&self.settings.theme, self.dark)
-            .id
-            .clone();
         let theme = gpui_monaco::theme::theme_named(cx, &theme_id).unwrap_or_else(|| {
             gpui_monaco::theme::theme_named(cx, "vs-dark").expect("vs-dark is built in")
         });
-        let markdown = MarkdownString {
-            value: text.into(),
-            is_trusted: false,
-            support_theme_icons: false,
-            support_html: false,
-        };
         let view = cx.entity();
         let on_link: gpui_monaco::markdown::LinkHandler =
             std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
@@ -10520,8 +11287,9 @@ impl ZPad {
                 accent: t.accent,
             },
         );
-        let (body, anchors, headings) = render_markdown_with_outline_and_code(
-            &markdown,
+        let (body, anchors, headings) = render_markdown_ast_with_outline_and_code(
+            &cache.ast,
+            &cache.markdown,
             &style,
             &theme,
             Some(on_link),
@@ -10529,6 +11297,7 @@ impl ZPad {
             scroll.clone(),
             cx,
         );
+        self.preview_cache = Some(cache);
         let seen_mermaid = std::mem::take(&mut *mermaid_seen.borrow_mut());
         self.prune_mermaid_queue(tab_id, &seen_mermaid, cx);
         let pending_mermaid = std::mem::take(&mut *mermaid_requests.borrow_mut());
@@ -10790,6 +11559,11 @@ impl ZPad {
             return;
         };
         let doc = &self.docs[tab.doc];
+        if doc.is_pending() || doc.is_deferred() {
+            self.status = "The file is not loaded yet".into();
+            cx.notify();
+            return;
+        }
         if doc.is_hex() {
             self.status = "Hex files do not have a Markdown preview".into();
             cx.notify();
@@ -11120,14 +11894,14 @@ impl ZPad {
     fn remove_search_history(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.settings.search_history.len() {
             self.settings.search_history.remove(index);
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             cx.notify();
         }
     }
 
     fn clear_search_history(&mut self, cx: &mut Context<Self>) {
         self.settings.search_history.clear();
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.status = "Search history cleared".into();
         cx.notify();
     }
@@ -11167,7 +11941,7 @@ impl ZPad {
         };
         let query = self.search_query.clone();
         self.settings.record_search(&query);
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         if self.search_hex && !self.docs[doc_index].is_hex() {
             self.search_busy = false;
             self.search_error = "Hex search is available for binary documents".into();
@@ -11293,9 +12067,9 @@ impl ZPad {
             return true;
         }
         let input = if let Some(model) = self.docs[doc_index].model() {
-            SearchInput::Text {
+            SearchInput::Snapshot {
                 target,
-                text: model.read(cx).text(),
+                snapshot: model.read(cx).buffer().snapshot(),
             }
         } else if let Some(large) = self.docs[doc_index].large() {
             let Some(index) = large.source.index() else {
@@ -11333,6 +12107,26 @@ impl ZPad {
                 this.search_cancel = None;
                 match result {
                     Ok(scan) if !scan.cancelled => {
+                        let stale = scan.versions.iter().any(|(doc, version)| {
+                            let Some(state) = this.docs.get(*doc) else {
+                                return true;
+                            };
+                            if let Some(model) = state.model() {
+                                model.read(cx).version() as u64 != *version
+                            } else if let Some(large) = state.large() {
+                                large.source.version() != *version
+                            } else {
+                                false
+                            }
+                        });
+                        if stale {
+                            this.search_rows.clear();
+                            this.search_sel = 0;
+                            this.search_busy = false;
+                            this.status = "The document changed during the search".into();
+                            cx.notify();
+                            return;
+                        }
                         this.search_rows = scan.rows;
                         this.search_truncated = scan.truncated;
                         this.search_skipped = scan.skipped;
@@ -11410,9 +12204,9 @@ impl ZPad {
         if folder_root.is_none() {
             for doc in self.open_doc_indices() {
                 if let Some(model) = self.docs[doc].model() {
-                    inputs.push(SearchInput::Text {
+                    inputs.push(SearchInput::Snapshot {
                         target: SearchTarget::Doc(doc),
-                        text: model.read(cx).text(),
+                        snapshot: model.read(cx).buffer().snapshot(),
                     });
                 } else if let Some(large) = self.docs[doc].large() {
                     if let Some(index) = large.source.index() {
@@ -11441,7 +12235,7 @@ impl ZPad {
             SearchPathFilter::new(&self.search_include_filter, &self.search_exclude_filter);
         let query = self.search_query.clone();
         self.settings.record_search(&query);
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         let options = self.search_options();
         let cancel = Arc::new(AtomicBool::new(false));
         let generation = self.search_generation;
@@ -11480,10 +12274,16 @@ impl ZPad {
                             .versions
                             .iter()
                             .filter(|(doc, version)| {
-                                this.docs
-                                    .get(*doc)
-                                    .and_then(DocumentState::large)
-                                    .is_none_or(|large| large.source.version() != *version)
+                                let Some(state) = this.docs.get(*doc) else {
+                                    return true;
+                                };
+                                if let Some(large) = state.large() {
+                                    large.source.version() != *version
+                                } else if let Some(model) = state.model() {
+                                    model.read(cx).version() as u64 != *version
+                                } else {
+                                    true
+                                }
                             })
                             .map(|(doc, _)| *doc)
                             .collect::<HashSet<_>>();
@@ -11974,14 +12774,14 @@ impl ZPad {
     fn remove_replace_history(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.settings.replace_history.len() {
             self.settings.replace_history.remove(index);
-            let _ = settings::save(&self.data_dir, &self.settings);
+            self.persist.settings(&self.settings);
             cx.notify();
         }
     }
 
     fn clear_replace_history(&mut self, cx: &mut Context<Self>) {
         self.settings.replace_history.clear();
-        let _ = settings::save(&self.data_dir, &self.settings);
+        self.persist.settings(&self.settings);
         self.status = "Replacement history cleared".into();
         cx.notify();
     }
@@ -12425,6 +13225,11 @@ impl ZPad {
 
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
         for index in 0..self.docs.len() {
+            // A pending document has no metadata yet; the worker's result
+            // records the fresh mtime/size when it installs.
+            if self.docs[index].is_pending() || self.docs[index].is_deferred() {
+                continue;
+            }
             let Some(path) = self.docs[index].path.clone() else {
                 continue;
             };
@@ -12539,7 +13344,7 @@ impl ZPad {
             let source_path = if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
                 path.clone()
             } else {
-                match self.converted_large_path(&path, encoding, meta.as_ref()) {
+                match Self::converted_large_path(&self.data_dir, &path, encoding, meta.as_ref()) {
                     Ok(converted) => converted,
                     Err(err) => {
                         self.status = format!("Cannot reload large file: {err}");
@@ -12693,9 +13498,10 @@ impl ZPad {
     }
 
     fn save_session(&self, cx: &App) {
-        if let Err(err) = session::save(&self.data_dir, &self.session_state(cx)) {
-            tracing::warn!(%err, "save session");
-        }
+        // `session_state` reads editor scroll positions on the UI thread;
+        // serialization and the atomic write happen on the persistence
+        // worker.
+        self.persist.session(&self.session_state(cx));
     }
 
     fn save_named_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -12929,6 +13735,30 @@ impl ZPad {
         let Some(tab) = self.tabs.get(tab_index) else {
             return empty_state(t.accent, t.muted, t.surface_hover, cx).into_any_element();
         };
+        if self.docs[tab.doc].is_deferred() {
+            let name = self.doc_name(&self.docs[tab.doc]);
+            return div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .bg(rgba(t.background))
+                .text_color(rgba(t.muted))
+                .child(format!("{name} · click the tab to load"))
+                .into_any_element();
+        }
+        if self.docs[tab.doc].is_pending() {
+            let name = self.doc_name(&self.docs[tab.doc]);
+            return div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .bg(rgba(t.background))
+                .text_color(rgba(t.muted))
+                .child(format!("Opening {name}…"))
+                .into_any_element();
+        }
         if tab.preview {
             return self.markdown_preview(tab_index, t, cx).into_any_element();
         }
@@ -12969,6 +13799,7 @@ impl ZPad {
 
 impl Render for ZPad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_start = Instant::now();
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             tracing::info!(
@@ -12976,6 +13807,32 @@ impl Render for ZPad {
                 rss_kb = process_rss_kb().unwrap_or(0),
                 "first frame"
             );
+            // `first frame` fires before the element tree is built, laid out
+            // and painted. This one fires after the first presented frame and
+            // is the metric users actually perceive.
+            window.on_next_frame(|_, _| {
+                tracing::info!(
+                    elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+                    "first present"
+                );
+            });
+        }
+        if self.startup_maintenance {
+            self.startup_maintenance = false;
+            let image_cache_dir = self.data_dir.join("images").join("cache");
+            let large_cache_dir = self.data_dir.join("cache").join("large-utf8");
+            cx.background_executor()
+                .spawn(async move {
+                    image_cache::prune(&image_cache_dir, image_cache::MAX_CACHE_BYTES);
+                    image_cache::prune(&large_cache_dir, LARGE_UTF8_CACHE_BYTES);
+                })
+                .detach();
+        }
+        if self.snippet_needs_save {
+            self.snippet_needs_save = false;
+            if let Err(err) = self.snippet_store.save() {
+                tracing::warn!(%err, "save starter snippets");
+            }
         }
         let forwarded = std::mem::take(&mut self.pending_instance_paths);
         for path in forwarded {
@@ -13245,7 +14102,7 @@ impl Render for ZPad {
         };
         let zoom_view = cx.entity();
 
-        div()
+        let root = div()
             .relative()
             .size_full()
             .child(
@@ -14359,7 +15216,9 @@ impl Render for ZPad {
                     t.accent,
                     cx,
                 ))
-            })
+            });
+        self.note_frame(render_start.elapsed());
+        root
     }
 }
 
@@ -15344,6 +16203,248 @@ struct SearchScan {
 /// Scans snapshots off the UI thread. Matches are grouped by document, with
 /// the same 200-per-file and 2000-total caps as the Go version. The query is
 /// compiled once for the whole scan.
+/// Reads and prepares one file off the UI thread. The branch mirrors the old
+/// synchronous open path: huge files only decide whether Qem may try, large
+/// files run encoding detection (and the UTF-8 transcode cache), and normal
+/// files are fully decoded here, including line counting.
+fn open_worker(job: OpenJob) -> OpenOutcome {
+    let path = std::fs::canonicalize(&job.path).unwrap_or_else(|_| job.path.clone());
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) => return OpenOutcome::Failed(err.to_string()),
+    };
+    if meta.is_dir() {
+        return OpenOutcome::Failed("the path is a folder".into());
+    }
+    let file_len = meta.len();
+    if job.cancel.load(Ordering::Relaxed) {
+        return OpenOutcome::Failed("Open cancelled".into());
+    }
+    if !job.force_large && file_len >= job.huge_bytes {
+        // Qem needs the source encoding before it can open; decide it here
+        // so the UI thread never reads the file. UTF-32 has no Qem codec and
+        // goes straight to the read-only virtual view.
+        return match ZPad::large_file_encoding(&path, file_len) {
+            Ok(encoding) if !matches!(encoding, Encoding::Utf32Le | Encoding::Utf32Be) => {
+                OpenOutcome::Qem {
+                    path,
+                    size: file_len,
+                    encoding,
+                }
+            }
+            Ok(_) => prepare_large_open(&job, path, file_len, &meta),
+            Err(err) => {
+                if file_len <= file::HARD_MAX_BYTES {
+                    open_legacy(&job, path)
+                } else {
+                    OpenOutcome::Failed(err)
+                }
+            }
+        };
+    }
+    if file_len >= job.large_view_bytes {
+        return prepare_large_open(&job, path, file_len, &meta);
+    }
+    open_legacy(&job, path)
+}
+
+/// The normal decoder path, shared by files below the large-view threshold
+/// and by large files whose encoding could not be sampled (the old code fell
+/// back to the whole-file decoder for those).
+fn open_legacy(job: &OpenJob, path: PathBuf) -> OpenOutcome {
+    match file::open(&path, job.large_file_mb) {
+        Ok(mut opened) => {
+            let mut draft = DraftUse::None;
+            if let (Some(dir), Some(entry)) = (&job.drafts_dir, find_draft(job, &path, false))
+                && let Ok(text) = std::fs::read_to_string(dir.join(&entry.id))
+            {
+                if text != opened.text {
+                    opened.text = text;
+                    draft = DraftUse::Applied(entry.id);
+                } else {
+                    draft = DraftUse::Retire(entry.id);
+                }
+            }
+            // Build the rope here rather than on the UI thread; the model
+            // wraps this buffer when the document is installed.
+            let mixed_eol = mixed_line_endings(&opened.text);
+            let buffer = gpui_monaco::text::Buffer::new(&opened.text);
+            OpenOutcome::Text {
+                prepared: PreparedText {
+                    path: opened.path,
+                    buffer,
+                    encoding: opened.encoding,
+                    size: opened.size,
+                    modified: opened.modified,
+                    read_only: opened.read_only,
+                    line_count: opened.line_count,
+                    mixed_eol,
+                    draft,
+                },
+            }
+        }
+        Err(file::OpenError::Binary) => match file::open_binary(&path) {
+            Ok(opened) => {
+                let mut draft = None;
+                if let (Some(dir), Some(entry)) = (&job.drafts_dir, find_draft(job, &path, true))
+                    && let Ok(bytes) = std::fs::read(dir.join(&entry.id))
+                {
+                    draft = Some(HexDraft {
+                        retire: bytes == opened.bytes,
+                        id: entry.id,
+                        bytes,
+                    });
+                }
+                OpenOutcome::Hex { opened, draft }
+            }
+            Err(err) => OpenOutcome::Failed(err.to_string()),
+        },
+        Err(err) => OpenOutcome::Failed(err.to_string()),
+    }
+}
+
+fn find_draft(job: &OpenJob, path: &Path, binary: bool) -> Option<draft::Entry> {
+    let key = path.display().to_string();
+    job.draft_entries
+        .iter()
+        .rev()
+        .find(|entry| entry.binary == binary && entry.path.as_deref() == Some(key.as_str()))
+        .cloned()
+}
+
+fn prepare_large_open(
+    job: &OpenJob,
+    path: PathBuf,
+    file_len: u64,
+    meta: &std::fs::Metadata,
+) -> OpenOutcome {
+    let encoding = match ZPad::large_file_encoding(&path, file_len) {
+        Ok(encoding) => encoding,
+        Err(err) => {
+            // A file whose samples cannot be classified may still decode
+            // through the whole-file path (the old behavior fell back).
+            if file_len <= file::HARD_MAX_BYTES {
+                return open_legacy(job, path);
+            }
+            return OpenOutcome::Failed(err);
+        }
+    };
+    let source_path = if matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
+        path.clone()
+    } else {
+        if file_len > LARGE_ENCODED_MAX_BYTES {
+            return OpenOutcome::Failed(format!(
+                "{} files larger than {} MB cannot be converted",
+                encoding.label(),
+                LARGE_ENCODED_MAX_BYTES >> 20
+            ));
+        }
+        match ZPad::converted_large_path(&job.data_dir, &path, encoding, Some(meta)) {
+            Ok(converted) => converted,
+            Err(err) => return OpenOutcome::Failed(format!("Cannot convert large file: {err}")),
+        }
+    };
+    OpenOutcome::Large {
+        path,
+        source_path,
+        encoding,
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+    }
+}
+
+/// Bytes of rope text searched per regex call. Large enough that per-window
+/// regex overhead is negligible, small enough to keep the extra copy bounded.
+const SNAPSHOT_SEARCH_WINDOW: usize = 512 * 1024;
+
+/// Searches an editable model snapshot without exporting it to a `String`
+/// for literal queries. Regex and whole-word queries still need a contiguous
+/// buffer, but it is built here on the worker thread rather than on the UI
+/// thread.
+fn search_snapshot_hits(
+    searcher: &search::Searcher,
+    query: &str,
+    options: search::SearchOptions,
+    snapshot: &gpui_monaco::text::BufferSnapshot,
+    max: usize,
+    cancel: &AtomicBool,
+) -> (Vec<search::Hit>, bool) {
+    if options.regex || options.whole_word {
+        let text = snapshot.to_string();
+        return searcher.search_cancellable(&text, max, Some(cancel));
+    }
+    if max == 0 {
+        return (Vec::new(), false);
+    }
+    let rope = snapshot.rope();
+    let overlap = (query.chars().count().saturating_mul(4) + 64).min(1 << 20);
+    let mut hits = Vec::new();
+    let mut emitted = 0usize;
+    let mut carry = String::new();
+    let mut window = String::new();
+    let mut window_start = 0usize;
+    let mut chunk_offset = 0usize;
+    let mut chunks = rope.chunks();
+    let mut exhausted = false;
+    loop {
+        while window.len() < SNAPSHOT_SEARCH_WINDOW && !exhausted {
+            match chunks.next() {
+                Some(chunk) => {
+                    if window.is_empty() {
+                        window_start = chunk_offset.saturating_sub(carry.len());
+                        window.push_str(&carry);
+                    }
+                    window.push_str(chunk);
+                    chunk_offset += chunk.len();
+                }
+                None => exhausted = true,
+            }
+        }
+        if window.is_empty() {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return (Vec::new(), true);
+        }
+        let remaining = max.saturating_sub(hits.len());
+        if remaining == 0 {
+            break;
+        }
+        let (found, cancelled) = searcher.search_cancellable(&window, remaining, Some(cancel));
+        if cancelled {
+            return (Vec::new(), true);
+        }
+        for hit in found {
+            let start = window_start + hit.start;
+            let end = window_start + hit.end;
+            if start < emitted {
+                continue;
+            }
+            let point = rope.offset_to_point(start.min(rope.len()));
+            hits.push(search::Hit {
+                start,
+                end,
+                line: point.row as usize,
+                column: point.column as usize,
+            });
+            emitted = end;
+        }
+        if exhausted {
+            break;
+        }
+        let mut keep_from = window.len().saturating_sub(overlap);
+        while keep_from > 0 && !window.is_char_boundary(keep_from) {
+            keep_from -= 1;
+        }
+        window_start += keep_from;
+        carry.clear();
+        carry.push_str(&window[keep_from..]);
+        window.clear();
+        window.push_str(&carry);
+    }
+    (hits, false)
+}
+
 fn scan_documents(
     inputs: Vec<SearchInput>,
     query: &str,
@@ -15384,12 +16485,20 @@ fn scan_documents(
         }
         let per_file = remaining.min(MAX_PER_FILE);
         let target = match &input {
-            SearchInput::Text { target, .. } | SearchInput::Mmap { target, .. } => target.clone(),
+            SearchInput::Snapshot { target, .. } | SearchInput::Mmap { target, .. } => {
+                target.clone()
+            }
         };
         match input {
-            SearchInput::Text { text, .. } => {
-                let (mut hits, cancelled) =
-                    searcher.search_cancellable(&text, per_file + 1, Some(cancel));
+            SearchInput::Snapshot { snapshot, .. } => {
+                let (mut hits, cancelled) = search_snapshot_hits(
+                    &searcher,
+                    query,
+                    options,
+                    &snapshot,
+                    per_file + 1,
+                    cancel,
+                );
                 if cancelled {
                     return Ok(SearchScan {
                         rows: Vec::new(),
@@ -15408,18 +16517,17 @@ fn scan_documents(
                 }
                 total += hits.len();
                 rows.push(SearchRow::header(target.clone(), hits.len()));
-                // Walk the lines once for the whole group rather than
-                // rescanning the document for every hit.
-                let mut lines = text.lines();
-                let mut line_index = 0usize;
-                let mut line_text = lines.next().unwrap_or("");
+                let rope = snapshot.rope();
                 for hit in hits {
-                    while line_index < hit.line {
-                        line_text = lines.next().unwrap_or("");
-                        line_index += 1;
-                    }
-                    let preview = clip_preview(line_text, hit.column);
+                    let line_start =
+                        rope.point_to_offset(gpui_monaco::text::Point::new(hit.line as u32, 0));
+                    let line_len = rope.line_len(hit.line as u32) as usize;
+                    let line_text = rope.slice(line_start..line_start + line_len).to_string();
+                    let preview = clip_preview(&line_text, hit.column);
                     rows.push(SearchRow::hit(target.clone(), hit, preview));
+                }
+                if let SearchTarget::Doc(doc) = target {
+                    versions.push((doc, snapshot.version() as u64));
                 }
             }
             SearchInput::Mmap {
@@ -16332,8 +17440,10 @@ fn search_overlay(
         .flex_col()
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scroll()
         .p(px(4.));
+    if rows.is_empty() {
+        list = list.overflow_y_scroll();
+    }
     if query.is_empty() && !history.is_empty() {
         list = list.child(
             div()
@@ -16408,75 +17518,106 @@ fn search_overlay(
                 .child(message.to_string()),
         );
     }
-    for (index, row) in rows.iter().cloned().enumerate() {
-        if row.header {
-            let key = row.key.clone();
-            let only_key = row.key.clone();
-            list = list.child(
-                div()
-                    .id(("search-header", index))
-                    .h(px(22.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .text_color(rgba(muted))
-                    .hover(move |style| style.bg(rgba(hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_search_collapse(key.clone(), cx);
-                    }))
-                    .child(if row.collapsed { "▸" } else { "▾" })
-                    .child(row.name)
-                    .child(format!("· {} matches", row.count))
-                    .child(div().flex_1())
-                    .child(
+    if !rows.is_empty() {
+        // Only the visible window is built. The old code created one element
+        // per row (up to 2001) on every frame while the panel was open.
+        let rows = Rc::new(rows.to_vec());
+        let view = cx.entity().downgrade();
+        let list_rows = uniform_list("search-results-list", rows.len(), {
+            let rows = rows.clone();
+            let view = view.clone();
+            move |range, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(row) = rows.get(index).cloned() else {
+                        continue;
+                    };
+                    if row.header {
+                        let key = row.key.clone();
+                        let only_key = row.key.clone();
+                        let toggle_view = view.clone();
+                        let only_view = view.clone();
+                        items.push(
+                            div()
+                                .id(("search-header", index))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = toggle_view.update(cx, |this, cx| {
+                                        this.toggle_search_collapse(key.clone(), cx);
+                                    });
+                                })
+                                .child(if row.collapsed { "▸" } else { "▾" })
+                                .child(row.name)
+                                .child(format!("· {} matches", row.count))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id(("search-only", index))
+                                        .px(px(5.))
+                                        .rounded(px(3.))
+                                        .hover(move |style| style.bg(rgba(hover)))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = only_view.update(cx, |this, cx| {
+                                                cx.stop_propagation();
+                                                this.filter_search_file(Some(only_key.clone()), cx);
+                                            });
+                                        })
+                                        .child("Only"),
+                                ),
+                        );
+                        continue;
+                    }
+                    let active = row.index == selected;
+                    let label = format!("{}:{}:{}", row.name, row.line + 1, row.column + 1);
+                    let target = row.target.clone();
+                    let (start, end, line) = (row.start, row.end, row.line);
+                    let reveal_view = view.clone();
+                    items.push(
                         div()
-                            .id(("search-only", index))
-                            .px(px(5.))
-                            .rounded(px(3.))
+                            .id(("search-hit", index))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pl(px(18.))
+                            .pr(px(8.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(rgba(if active { text } else { muted }))
+                            .when(active, |el| el.bg(rgba(accent)))
                             .hover(move |style| style.bg(rgba(hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.filter_search_file(Some(only_key.clone()), cx);
-                            }))
-                            .child("Only"),
-                    ),
-            );
-            continue;
-        }
-        let active = row.index == selected;
-        let label = format!("{}:{}:{}", row.name, row.line + 1, row.column + 1);
-        list = list.child(
-            div()
-                .id(("search-hit", index))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .pl(px(18.))
-                .pr(px(8.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_size(px(11.))
-                .text_color(rgba(if active { text } else { muted }))
-                .when(active, |el| el.bg(rgba(accent)))
-                .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.reveal_search(
-                        row.target.clone(),
-                        row.start,
-                        row.end,
-                        row.line,
-                        window,
-                        cx,
+                            .on_click(move |_, _window, cx| {
+                                let _ = reveal_view.update_in(cx, |this, window, cx| {
+                                    this.reveal_search(
+                                        target.clone(),
+                                        start,
+                                        end,
+                                        line,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(label)
+                            .child(row.preview),
                     );
-                }))
-                .child(label)
-                .child(row.preview),
-        );
+                }
+                items
+            }
+        })
+        .flex_1()
+        .min_h(px(0.));
+        list = list.child(list_rows);
     }
     let toggle =
         |id: &'static str, label: &'static str, on: bool, cx: &mut Context<ZPad>, which: u8| {
@@ -21268,7 +22409,7 @@ fn settings_overlay(
                             cx,
                             |this, cx| {
                                 this.settings.preview_tabs = !this.settings.preview_tabs;
-                                let _ = settings::save(&this.data_dir, &this.settings);
+                                this.persist.settings(&this.settings);
                                 cx.notify();
                             },
                         )),
@@ -21293,7 +22434,7 @@ fn settings_overlay(
                             cx,
                             |this, cx| {
                                 this.settings.restore_session = !this.settings.restore_session;
-                                let _ = settings::save(&this.data_dir, &this.settings);
+                                this.persist.settings(&this.settings);
                                 cx.notify();
                             },
                         )),
@@ -21318,7 +22459,7 @@ fn settings_overlay(
                             cx,
                             |this, cx| {
                                 this.settings.keep_unsaved = !this.settings.keep_unsaved;
-                                let _ = settings::save(&this.data_dir, &this.settings);
+                                this.persist.settings(&this.settings);
                                 cx.notify();
                             },
                         )),
@@ -21343,7 +22484,7 @@ fn settings_overlay(
                             cx,
                             |this, cx| {
                                 this.settings.confirm_close = !this.settings.confirm_close;
-                                let _ = settings::save(&this.data_dir, &this.settings);
+                                this.persist.settings(&this.settings);
                                 cx.notify();
                             },
                         )),
@@ -21605,7 +22746,7 @@ fn default_encoding_picker(
                 .when(!selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.default_encoding = kind.id().to_string();
-                    let _ = settings::save(&this.data_dir, &this.settings);
+                    this.persist.settings(&this.settings);
                     this.status = format!("Default encoding: {}", kind.label());
                     cx.notify();
                 }))
@@ -21768,6 +22909,11 @@ fn main() {
     let forwarded = single_instance::forwarded_args(std::env::args().skip(1));
     let mut instance_rx = single_instance::acquire(&data_dir, &forwarded);
     let dark = zpad_theme::resolve(&settings.theme, true).dark;
+    // All settings/session/draft/autosave writes run on this worker so the
+    // UI thread never waits for a `fsync`. `persist` stays alive in `main`
+    // so the final flush can run after the event loop returns.
+    let persist = Arc::new(persist::Persist::spawn(data_dir.clone()));
+    let persist_for_ui = persist.clone();
     tracing::info!(
         elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
         "settings and session loaded"
@@ -21809,6 +22955,7 @@ fn main() {
                 ZPad::new(
                     settings.clone(),
                     data_dir.clone(),
+                    persist_for_ui.clone(),
                     restored.clone(),
                     initial.clone(),
                     instance_rx.take(),
@@ -22113,6 +23260,9 @@ fn main() {
         .expect("open ZPad window");
         cx.activate(true);
     });
+    // The event loop returned (last window closed): make sure every queued
+    // settings/session/draft write reached the disk before exiting.
+    persist.shutdown();
 }
 
 #[cfg(test)]
@@ -22423,14 +23573,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let scan = scan_documents(
             vec![
-                SearchInput::Text {
-                    target: SearchTarget::Doc(0),
-                    text: "a foo\nb foo\n".into(),
-                },
-                SearchInput::Text {
-                    target: SearchTarget::Doc(1),
-                    text: "none\n".into(),
-                },
+                snapshot_input(SearchTarget::Doc(0), "a foo\nb foo\n"),
+                snapshot_input(SearchTarget::Doc(1), "none\n"),
             ],
             "foo",
             search::SearchOptions::default(),
@@ -22446,10 +23590,7 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         let scan = scan_documents(
-            vec![SearchInput::Text {
-                target: SearchTarget::Doc(0),
-                text: "foo\n".into(),
-            }],
+            vec![snapshot_input(SearchTarget::Doc(0), "foo\n")],
             "foo",
             search::SearchOptions::default(),
             &cancel,
@@ -22457,6 +23598,32 @@ mod tests {
         .unwrap();
         assert!(scan.cancelled);
         assert!(scan.rows.is_empty());
+    }
+
+    #[test]
+    fn snapshot_search_crosses_window_boundaries() {
+        let mut text = "x".repeat(SNAPSHOT_SEARCH_WINDOW - 3);
+        text.push_str("needle\ntail\n");
+        let cancel = AtomicBool::new(false);
+        let scan = scan_documents(
+            vec![snapshot_input(SearchTarget::Doc(0), &text)],
+            "needle",
+            search::SearchOptions::default(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(!scan.cancelled);
+        assert_eq!(scan.rows.len(), 2);
+        let hit = scan.rows[1].hit.as_ref().unwrap();
+        assert_eq!(hit.line, 0);
+        assert_eq!(hit.start, SNAPSHOT_SEARCH_WINDOW - 3);
+    }
+
+    fn snapshot_input(target: SearchTarget, text: &str) -> SearchInput {
+        SearchInput::Snapshot {
+            target,
+            snapshot: gpui_monaco::text::Buffer::new(text).snapshot(),
+        }
     }
 
     #[test]
@@ -22573,6 +23740,226 @@ mod tests {
         assert!(scan.rows[1].preview.contains("foo bar"));
         assert_eq!(scan.versions, vec![(7, snapshot.version())]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn open_worker_decodes_text_and_uses_drafts() {
+        let dir = scratch_dir("open-text");
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "on disk\n").unwrap();
+        let drafts = dir.join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let id = "draft1".to_string();
+        std::fs::write(drafts.join(&id), "unsaved\n").unwrap();
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let entry = draft::Entry {
+            id: id.clone(),
+            path: Some(canonical.display().to_string()),
+            untitled: 0,
+            encoding: "utf-8".into(),
+            saved_at: 1,
+            binary: false,
+        };
+        let job = || OpenJob {
+            path: path.clone(),
+            large_file_mb: 20,
+            huge_bytes: 1 << 40,
+            large_view_bytes: 1 << 40,
+            data_dir: dir.clone(),
+            drafts_dir: Some(drafts.clone()),
+            draft_entries: vec![entry.clone()],
+            cancel: Arc::new(AtomicBool::new(false)),
+            force_large: false,
+        };
+        match open_worker(job()) {
+            OpenOutcome::Text {
+                prepared:
+                    PreparedText {
+                        buffer,
+                        draft: DraftUse::Applied(applied),
+                        ..
+                    },
+            } => {
+                assert_eq!(buffer.text(), "unsaved\n");
+                assert_eq!(applied, id);
+            }
+            _ => panic!("expected the draft to be applied"),
+        }
+        // A draft identical to the file is retired instead of restored.
+        std::fs::write(drafts.join(&id), "on disk\n").unwrap();
+        match open_worker(job()) {
+            OpenOutcome::Text {
+                prepared:
+                    PreparedText {
+                        buffer,
+                        draft: DraftUse::Retire(retired),
+                        ..
+                    },
+            } => {
+                assert_eq!(buffer.text(), "on disk\n");
+                assert_eq!(retired, id);
+            }
+            _ => panic!("expected the identical draft to be retired"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_worker_routes_binary_and_thresholds() {
+        let dir = scratch_dir("open-route");
+        let make_job = |path: PathBuf, huge: u64, large: u64, force: bool| OpenJob {
+            path,
+            large_file_mb: 20,
+            huge_bytes: huge,
+            large_view_bytes: large,
+            data_dir: dir.clone(),
+            drafts_dir: None,
+            draft_entries: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            force_large: force,
+        };
+        let blob = dir.join("blob.bin");
+        std::fs::write(&blob, [0u8, 1, 2, 3]).unwrap();
+        match open_worker(make_job(blob, 1 << 40, 1 << 40, false)) {
+            OpenOutcome::Hex {
+                opened,
+                draft: None,
+            } => {
+                assert_eq!(opened.bytes, vec![0, 1, 2, 3]);
+            }
+            _ => panic!("expected a hex document"),
+        }
+
+        let text = dir.join("plain.txt");
+        std::fs::write(&text, "alpha\n").unwrap();
+        let canonical = std::fs::canonicalize(&text).unwrap();
+        match open_worker(make_job(text.clone(), 1 << 40, 0, false)) {
+            OpenOutcome::Large { source_path, .. } => assert_eq!(source_path, canonical),
+            _ => panic!("expected the large-view path"),
+        }
+        match open_worker(make_job(text.clone(), 0, 0, false)) {
+            OpenOutcome::Qem { .. } => {}
+            _ => panic!("expected the Qem decision"),
+        }
+        // Qem declining the file re-runs the worker with `force_large`.
+        match open_worker(make_job(text, 0, 0, true)) {
+            OpenOutcome::Large { .. } => {}
+            _ => panic!("expected force_large to skip Qem"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_worker_autosaves_and_detects_conflicts() {
+        let dir = scratch_dir("persist-autosave");
+        let path = dir.join("doc.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let persist = persist::Persist::spawn(dir.clone());
+
+        let buffer = gpui_monaco::text::Buffer::new("new text\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.autosave(
+            path.clone(),
+            Encoding::Utf8,
+            buffer.snapshot(),
+            meta.len(),
+            meta.modified().unwrap(),
+            tx,
+        );
+        match rx.recv_blocking().unwrap() {
+            persist::AutosaveOutcome::Written { written, .. } => assert_eq!(written, 9),
+            _ => panic!("expected the auto-save to write"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text\n");
+
+        // A file changed after the UI's metadata check must not be
+        // overwritten by the queued auto-save.
+        let meta = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, "external change\n").unwrap();
+        let buffer = gpui_monaco::text::Buffer::new("mine\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.autosave(
+            path.clone(),
+            Encoding::Utf8,
+            buffer.snapshot(),
+            meta.len(),
+            meta.modified().unwrap(),
+            tx,
+        );
+        match rx.recv_blocking().unwrap() {
+            persist::AutosaveOutcome::Conflict => {}
+            _ => panic!("expected the queued auto-save to detect the conflict"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external change\n");
+
+        persist.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_worker_saves_and_reports_unencodable() {
+        let dir = scratch_dir("persist-save");
+        let path = dir.join("doc.txt");
+        let persist = persist::Persist::spawn(dir.clone());
+
+        let buffer = gpui_monaco::text::Buffer::new("hello\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.save(path.clone(), Encoding::Utf8, buffer.snapshot(), false, tx);
+        match rx.recv_blocking().unwrap() {
+            persist::SaveOutcome::Saved { written, .. } => assert_eq!(written, 6),
+            _ => panic!("expected a save"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+
+        let buffer = gpui_monaco::text::Buffer::new("a\u{1F642}\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.save(path.clone(), Encoding::Gbk, buffer.snapshot(), false, tx);
+        match rx.recv_blocking().unwrap() {
+            persist::SaveOutcome::Unencodable { count, .. } => assert_eq!(count, 1),
+            _ => panic!("expected the unencodable report"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+
+        let buffer = gpui_monaco::text::Buffer::new("a\u{1F642}\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.save(path.clone(), Encoding::Gbk, buffer.snapshot(), true, tx);
+        match rx.recv_blocking().unwrap() {
+            persist::SaveOutcome::Saved { substituted, .. } => assert_eq!(substituted, 1),
+            _ => panic!("expected a substituted save"),
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let (text, _) = zpad_core::encoding::detect_and_decode(&bytes).unwrap();
+        assert_eq!(text, "a?\n");
+
+        persist.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_counts_match_whole_text_counts() {
+        let text = "one two\n three\tfour \n\nlast";
+        let buffer = gpui_monaco::text::Buffer::new(text);
+        let (lines, words, chars, non_whitespace, bytes) = snapshot_counts(buffer.snapshot());
+        assert_eq!(lines, text.split('\n').count().max(1));
+        assert_eq!(words, text.split_whitespace().count());
+        assert_eq!(chars, text.chars().count());
+        assert_eq!(
+            non_whitespace,
+            text.chars().filter(|ch| !ch.is_whitespace()).count()
+        );
+        assert_eq!(bytes, text.len() as u64);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zpad-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

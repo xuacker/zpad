@@ -269,9 +269,12 @@ pub fn naive_line_starts(text: &[u8]) -> Vec<u64> {
     starts
 }
 
-/// Finds the next line terminator from a raw slice, for the first-screen
-/// reader. Returns the content end (without CR) and the next line start.
+/// Finds the next line terminator from a raw slice, for unbounded line
+/// scans. The virtual view uses the bounded `MmapDocument::first_lines`
+/// instead; this helper stays for callers that already know the line is
+/// small.
 #[doc(hidden)]
+#[allow(dead_code)]
 pub fn first_line_span(text: &[u8], from: usize) -> Option<(Range<usize>, usize)> {
     if from > text.len() {
         return None;

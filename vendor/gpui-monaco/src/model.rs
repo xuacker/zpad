@@ -841,6 +841,39 @@ impl TextModel {
         .with_options(ModelOptions::default())
     }
 
+    /// A model holding an already built [`Buffer`]. Building the rope is the
+    /// expensive part of opening a document, so callers can do it off the UI
+    /// thread and hand the result to the main thread.
+    pub fn from_buffer(buffer: Buffer) -> Self {
+        let (id, resource) = next_model_id();
+        Self {
+            id,
+            buffer,
+            options: ModelOptions::default(),
+            language_id: None,
+            language: None,
+            uri: None,
+            resource,
+            syntax: None,
+            decorations: DecorationSet::default(),
+            ignore_unusual_line_terminators: false,
+            markers: Vec::new(),
+            marker_limit: Default::default(),
+            language_pending: true,
+            parse_requested: false,
+            guess_language: false,
+            language_guessed: false,
+            auto_whitespace: AutoWhitespaceLines::default(),
+            too_large_for_tokenization: false,
+            attached_editors: 0,
+            internal: false,
+            force_move_markers: Vec::new(),
+            syntax_generation: 0,
+            skip_spans: Default::default(),
+        }
+        .with_options(ModelOptions::default())
+    }
+
     /// A model for the editor's own use (a widget's input, a placeholder):
     /// left out of [`crate::models`] and [`crate::on_did_create_model`], as
     /// Monaco's widget inputs aren't models at all.

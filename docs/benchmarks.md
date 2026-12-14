@@ -264,3 +264,44 @@ render again.
   would have rescanned up to 4 MB for every row.
 - The background index task validates UTF-8 before installing the index, so
   an invalid large file shows an error rather than malformed rows.
+
+## Open latency (async executor)
+
+Opening no longer blocks the UI thread. `RUST_LOG=zpad=info` prints
+`first frame` at the start of the first `Render` and, once the background
+open installs its backend, `opened text|large|hex|qem document` with the
+path, byte size and `elapsed_ms` since process start. The large view also
+logs `large line index ready`; the gap between the two is the background
+index, which does not block interaction.
+
+```sh
+ZPAD_DATA_DIR=/tmp/zpad-bench RUST_LOG=zpad=info \
+  target/release/zpad testdata/large-500k.txt 2>&1 | grep -E "first frame|opened|index ready"
+```
+
+Debug-build figures on the fixtures used above (absolute from process start,
+so they include GPUI/wgpu startup; the first run after a rebuild also pays
+the driver shader compile): 60 MB UTF-8 large view ready at 477 ms with its
+index at 543 ms; 55 MB GBK transcoded through the UTF-8 cache and ready at
+1.56 s (index 1.63 s); a 9-byte binary hex view ready at 405 ms. Release
+figures still need to be recorded for this metric.
+
+## Presentation and frame time
+
+`first present` is logged from the first `on_next_frame` callback after the
+initial render, so it includes layout and painting that `first frame`
+excludes. `render` also records its own duration; every 300 frames it logs
+`render frame time` with `frames`, `p50_ms`, `p95_ms` and `max_ms` for the
+last 240 frames.
+
+```sh
+ZPAD_DATA_DIR=/tmp/zpad-bench RUST_LOG=zpad=info target/release/zpad file 2>&1 \
+  | grep -E "first (frame|present)|render frame time|opened"
+```
+
+Use those three lines for the interaction targets: first present for startup,
+`opened … document` for Time-To-Fully-Ready, and the render percentile line
+while typing, scrolling, searching and previewing. Deferred session tabs do
+not log `opened` until they are first activated.
+
+

@@ -210,6 +210,20 @@ The current shell has:
   entry, shared-mime-info associations, and reproducible `deb` + `tar.gz`
   scripts/artifacts under `packaging/` and `dist/`.
 
+Opening is asynchronous: the tab appears immediately and a background
+worker performs metadata, encoding detection, decoding, rope construction or
+the large-file UTF-8 transcode; closing the tab cancels the remaining work.
+Non-active session tabs are deferred until first activated, so startup reads
+one file per pane rather than every restored tab. Settings, session, draft,
+auto-save and manual-save writes run on a persistence thread; auto-save
+re-checks size/mtime there so a queued write cannot overwrite an external
+change. Search results are virtualized, the statistics panel counts off the
+render path, Markdown previews cache their parsed AST, and text search runs on
+a model snapshot instead of exporting a copy on the UI thread. Each install
+logs `opened … document` with `elapsed_ms` (Time-To-Fully-Ready), `first
+present` follows the first painted frame, and render p50/p95/max is logged
+periodically. See [`docs/decisions.md`](docs/decisions.md).
+
 The remaining parity work is tracked in
 [`docs/parity.md`](docs/parity.md): full i18n, the ImgURL uploader,
 cross-platform chrome, Qem production hardening/sidecar UX and the

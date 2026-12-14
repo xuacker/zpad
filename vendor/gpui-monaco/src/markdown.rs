@@ -1636,6 +1636,75 @@ pub fn render_markdown_with_outline_and_code(
     (body, anchors, headings)
 }
 
+/// Parsed markdown that can be rendered repeatedly without running the
+/// pulldown-cmark pass again. The source and flags are kept so a cached AST
+/// can prove it still matches the current [`MarkdownString`].
+#[derive(Clone)]
+pub struct MarkdownAst {
+    blocks: Vec<Block>,
+    source: String,
+    trusted: bool,
+    theme_icons: bool,
+    icons_available: bool,
+}
+
+impl MarkdownAst {
+    /// Whether this AST was parsed from the same text and flags.
+    pub fn matches(&self, markdown: &MarkdownString, cx: &App) -> bool {
+        self.icons_available == codicons::codicons_available(cx)
+            && self.trusted == markdown.is_trusted
+            && self.theme_icons == markdown.support_theme_icons
+            && self.source == markdown.value.as_ref()
+    }
+}
+
+/// Parses `markdown` once for [`render_markdown_ast_with_outline_and_code`].
+pub fn parse_markdown(markdown: &MarkdownString, cx: &App) -> MarkdownAst {
+    let icons_available = codicons::codicons_available(cx);
+    MarkdownAst {
+        blocks: parse(markdown, icons_available),
+        source: markdown.value.to_string(),
+        trusted: markdown.is_trusted,
+        theme_icons: markdown.support_theme_icons,
+        icons_available,
+    }
+}
+
+/// Renders a pre-parsed AST as
+/// [`render_markdown_with_outline_and_code`] does, skipping parsing.
+#[allow(clippy::too_many_arguments)]
+pub fn render_markdown_ast_with_outline_and_code(
+    ast: &MarkdownAst,
+    markdown: &MarkdownString,
+    style: &MarkdownStyle,
+    theme: &Theme,
+    on_link: Option<LinkHandler>,
+    code_block_renderer: Option<CodeBlockRenderer>,
+    scroll: ScrollHandle,
+    cx: &App,
+) -> (AnyElement, Vec<ScrollAnchor>, Vec<(u8, String)>) {
+    let blocks = crate::selectable_text::Blocks::default();
+    let (column, anchors, headings) = render_parsed_column_with_scroll(
+        ast.blocks.clone(),
+        markdown,
+        style,
+        theme,
+        on_link,
+        code_block_renderer.as_ref(),
+        &blocks,
+        Some(scroll),
+        cx,
+    );
+    let body = crate::selectable_text::SelectionRoot::new(
+        selection_id(&markdown.value),
+        column,
+        blocks,
+        theme.colors.selection_background,
+    )
+    .into_any_element();
+    (body, anchors, headings)
+}
+
 /// Renders `markdown`'s column of blocks, its text selectable within the
 /// [`SelectionRoot`](crate::selectable_text::SelectionRoot) of `blocks`
 /// (which can hold several markdowns, selected across).
@@ -1665,6 +1734,34 @@ fn render_markdown_column_with_scroll(
 ) -> (AnyElement, Vec<ScrollAnchor>, Vec<(u8, String)>) {
     let icons_available = codicons::codicons_available(cx);
     let parsed = parse(markdown, icons_available);
+    render_parsed_column_with_scroll(
+        parsed,
+        markdown,
+        style,
+        theme,
+        on_link,
+        code_block_renderer,
+        blocks,
+        scroll,
+        cx,
+    )
+}
+
+/// Renders already parsed blocks. Parsing is the expensive pass over the
+/// source, so callers that hold a [`MarkdownAst`] can skip it per frame.
+#[allow(clippy::too_many_arguments)]
+fn render_parsed_column_with_scroll(
+    parsed: Vec<Block>,
+    markdown: &MarkdownString,
+    style: &MarkdownStyle,
+    theme: &Theme,
+    on_link: Option<LinkHandler>,
+    code_block_renderer: Option<&CodeBlockRenderer>,
+    blocks: &crate::selectable_text::Blocks,
+    scroll: Option<ScrollHandle>,
+    cx: &App,
+) -> (AnyElement, Vec<ScrollAnchor>, Vec<(u8, String)>) {
+    let icons_available = codicons::codicons_available(cx);
     let registry = crate::model::language_registry(cx);
     let mut renderer = Renderer {
         style,

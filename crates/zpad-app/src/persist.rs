@@ -1,0 +1,354 @@
+//! Background persistence for settings, session, drafts and auto-save.
+//!
+//! The UI thread only stages a change and hands a cheap snapshot to this
+//! worker. Serialization, atomic writes and `fsync` happen on the
+//! `zpad-persist` thread, so typing, scrolling and opening documents never
+//! wait for the disk.
+//!
+//! Draft text is passed as a `BufferSnapshot`: cloning it is cheap (the rope
+//! shares its nodes) and the full `String` is built on the worker thread.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::mpsc::SyncSender;
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+use gpui_monaco::text::BufferSnapshot;
+
+use zpad_core::encoding::{self, Encoding};
+use zpad_core::{draft, file, session, settings::Settings};
+
+/// Result of one manual save.
+pub enum SaveOutcome {
+    Saved {
+        written: u64,
+        line_count: usize,
+        substituted: usize,
+    },
+    /// The text contains characters the target encoding cannot represent.
+    Unencodable {
+        count: usize,
+        sample: String,
+    },
+    Failed(String),
+}
+
+/// Result of one auto-save, handed back to the UI so it can update the
+/// document's size, mtime and clean state.
+pub enum AutosaveOutcome {
+    Written {
+        written: u64,
+        modified: SystemTime,
+        line_count: usize,
+    },
+    /// The file changed between the UI's check and the worker's write; the
+    /// worker refuses to overwrite it.
+    Conflict,
+    Failed(String),
+}
+
+enum Job {
+    Settings(Box<Settings>),
+    Session(Box<session::Session>),
+    DraftText {
+        id: String,
+        entries: Vec<draft::Entry>,
+        snapshot: BufferSnapshot,
+    },
+    DraftBytes {
+        id: String,
+        entries: Vec<draft::Entry>,
+        bytes: Arc<Vec<u8>>,
+    },
+    DraftRemove {
+        id: String,
+        entries: Vec<draft::Entry>,
+    },
+    DraftPurge {
+        ids: Vec<String>,
+        entries: Vec<draft::Entry>,
+    },
+    Autosave {
+        path: PathBuf,
+        encoding: Encoding,
+        snapshot: BufferSnapshot,
+        expected_size: u64,
+        expected_modified: SystemTime,
+        reply: async_channel::Sender<AutosaveOutcome>,
+    },
+    Save {
+        path: PathBuf,
+        encoding: Encoding,
+        snapshot: BufferSnapshot,
+        substitute: bool,
+        reply: async_channel::Sender<SaveOutcome>,
+    },
+    /// Barrier used by `flush`: the worker acknowledges after every earlier
+    /// job has reached the disk.
+    Flush(SyncSender<()>),
+}
+
+/// Handle to the persistence worker. Cloning the `Arc` is how the app and
+/// `main` share it; `shutdown` (also run from `Drop`) flushes and joins.
+pub struct Persist {
+    tx: async_channel::Sender<Job>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Persist {
+    pub fn spawn(data_dir: PathBuf) -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        let drafts = data_dir.join("drafts");
+        let handle = std::thread::Builder::new()
+            .name("zpad-persist".into())
+            .spawn(move || worker(rx, data_dir, drafts))
+            .expect("spawn persistence thread");
+        Self {
+            tx,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn send(&self, job: Job) {
+        if let Err(err) = self.tx.try_send(job) {
+            tracing::warn!(%err, "persistence queue closed");
+        }
+    }
+
+    pub fn settings(&self, settings: &Settings) {
+        self.send(Job::Settings(Box::new(settings.clone())));
+    }
+
+    pub fn session(&self, session: &session::Session) {
+        self.send(Job::Session(Box::new(session.clone())));
+    }
+
+    pub fn draft_text(&self, id: &str, entries: Vec<draft::Entry>, snapshot: BufferSnapshot) {
+        self.send(Job::DraftText {
+            id: id.to_string(),
+            entries,
+            snapshot,
+        });
+    }
+
+    pub fn draft_bytes(&self, id: &str, entries: Vec<draft::Entry>, bytes: Arc<Vec<u8>>) {
+        self.send(Job::DraftBytes {
+            id: id.to_string(),
+            entries,
+            bytes,
+        });
+    }
+
+    pub fn draft_remove(&self, id: &str, entries: Vec<draft::Entry>) {
+        self.send(Job::DraftRemove {
+            id: id.to_string(),
+            entries,
+        });
+    }
+
+    pub fn draft_purge(&self, ids: Vec<String>, entries: Vec<draft::Entry>) {
+        self.send(Job::DraftPurge { ids, entries });
+    }
+
+    pub fn autosave(
+        &self,
+        path: PathBuf,
+        encoding: Encoding,
+        snapshot: BufferSnapshot,
+        expected_size: u64,
+        expected_modified: SystemTime,
+        reply: async_channel::Sender<AutosaveOutcome>,
+    ) {
+        self.send(Job::Autosave {
+            path,
+            encoding,
+            snapshot,
+            expected_size,
+            expected_modified,
+            reply,
+        });
+    }
+
+    /// Encodes and writes one document on the worker. The receiver decides
+    /// what to do when the target encoding cannot represent some characters.
+    pub fn save(
+        &self,
+        path: PathBuf,
+        encoding: Encoding,
+        snapshot: BufferSnapshot,
+        substitute: bool,
+        reply: async_channel::Sender<SaveOutcome>,
+    ) {
+        self.send(Job::Save {
+            path,
+            encoding,
+            snapshot,
+            substitute,
+            reply,
+        });
+    }
+
+    /// Waits until every job queued before this call has been written.
+    pub fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        if self.tx.send_blocking(Job::Flush(tx)).is_ok() {
+            // Bounded so a worker that panicked cannot hang app shutdown.
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    /// Flushes, stops the worker and joins it. Also runs on `Drop`, so a
+    /// normal app teardown still persists the last changes.
+    pub fn shutdown(&self) {
+        self.flush();
+        self.tx.close();
+        let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Persist {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) {
+    while let Ok(job) = rx.recv_blocking() {
+        match job {
+            Job::Settings(settings) => {
+                if let Err(err) = zpad_core::settings::save(&data_dir, &settings) {
+                    tracing::warn!(%err, "persist settings");
+                }
+            }
+            Job::Session(session) => {
+                if let Err(err) = session::save(&data_dir, &session) {
+                    tracing::warn!(%err, "persist session");
+                }
+            }
+            Job::DraftText {
+                id,
+                entries,
+                snapshot,
+            } => {
+                let text = snapshot.to_string();
+                if let Err(err) = draft::write_body(&drafts, &id, text.as_bytes()) {
+                    tracing::warn!(%err, "write draft");
+                } else if let Err(err) = draft::write_index(&drafts, &entries) {
+                    tracing::warn!(%err, "write draft index");
+                }
+            }
+            Job::DraftBytes { id, entries, bytes } => {
+                if let Err(err) = draft::write_body(&drafts, &id, &bytes) {
+                    tracing::warn!(%err, "write hex draft");
+                } else if let Err(err) = draft::write_index(&drafts, &entries) {
+                    tracing::warn!(%err, "write draft index");
+                }
+            }
+            Job::DraftRemove { id, entries } => {
+                draft::remove_body(&drafts, &id);
+                if let Err(err) = draft::write_index(&drafts, &entries) {
+                    tracing::warn!(%err, "write draft index");
+                }
+            }
+            Job::DraftPurge { ids, entries } => {
+                for id in &ids {
+                    draft::remove_body(&drafts, id);
+                }
+                if let Err(err) = draft::write_index(&drafts, &entries) {
+                    tracing::warn!(%err, "write draft index");
+                }
+            }
+            Job::Autosave {
+                path,
+                encoding,
+                snapshot,
+                expected_size,
+                expected_modified,
+                reply,
+            } => {
+                // Re-check the metadata on the writer thread: the UI check
+                // happened before this job was queued, and an external write
+                // in between must not be overwritten.
+                let outcome = match std::fs::metadata(&path) {
+                    Ok(meta)
+                        if meta.len() == expected_size
+                            && meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+                                == expected_modified =>
+                    {
+                        let text = snapshot.to_string();
+                        match file::save(&path, &text, encoding) {
+                            Ok(written) => {
+                                let modified = std::fs::metadata(&path)
+                                    .and_then(|meta| meta.modified())
+                                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                                AutosaveOutcome::Written {
+                                    written,
+                                    modified,
+                                    line_count: file::line_count(&text),
+                                }
+                            }
+                            Err(err) => AutosaveOutcome::Failed(err.to_string()),
+                        }
+                    }
+                    Ok(_) => AutosaveOutcome::Conflict,
+                    Err(err) => AutosaveOutcome::Failed(err.to_string()),
+                };
+                let _ = reply.send_blocking(outcome);
+            }
+            Job::Save {
+                path,
+                encoding,
+                snapshot,
+                substitute,
+                reply,
+            } => {
+                let text = snapshot.to_string();
+                let (unencodable, sample) = encoding::unencodable_chars(&text, encoding);
+                let outcome = if unencodable > 0 && !substitute {
+                    SaveOutcome::Unencodable {
+                        count: unencodable,
+                        sample: sample
+                            .iter()
+                            .map(|ch| format!("U+{:04X} {ch}", *ch as u32))
+                            .collect::<Vec<_>>()
+                            .join("  "),
+                    }
+                } else {
+                    let (text, substituted) = if unencodable > 0 {
+                        (
+                            text.chars()
+                                .map(|ch| {
+                                    if encoding.can_encode_char(ch) {
+                                        ch
+                                    } else {
+                                        '?'
+                                    }
+                                })
+                                .collect::<String>(),
+                            unencodable,
+                        )
+                    } else {
+                        (text, 0)
+                    };
+                    match file::save(&path, &text, encoding) {
+                        Ok(written) => SaveOutcome::Saved {
+                            written,
+                            line_count: file::line_count(&text),
+                            substituted,
+                        },
+                        Err(err) => SaveOutcome::Failed(err.to_string()),
+                    }
+                };
+                let _ = reply.send_blocking(outcome);
+            }
+            Job::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}

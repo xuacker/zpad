@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
+use memchr::memchr2;
 use memmap2::Mmap;
 
-use crate::index::{DEFAULT_BLOCK_SIZE, LineIndex, first_line_span};
+use crate::index::{DEFAULT_BLOCK_SIZE, LineIndex};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
@@ -181,22 +182,64 @@ impl MmapDocument {
         std::thread::spawn(move || LineIndex::build(snapshot.bytes(), block_size))
     }
 
-    /// Reads up to `count` lines from the first block without building the
-    /// full index, for the first screen.
-    pub fn first_lines(&self, count: usize) -> Result<Vec<&str>> {
+    /// Reads up to `count` lines from the start without building the full
+    /// index, for the first screen. Each line is scanned only up to
+    /// `max_bytes`, so a file with one multi-gigabyte line is not walked in
+    /// full merely to paint the first screen. A line that does not end
+    /// inside that window is returned truncated with a trailing `…` and is
+    /// the last row until the background index lands.
+    pub fn first_lines(&self, count: usize, max_bytes: usize) -> Result<Vec<String>> {
+        let bytes = self.bytes();
+        let window = max_bytes.max(1);
         let mut lines = Vec::with_capacity(count);
         let mut at = 0usize;
         for _ in 0..count {
-            if at >= self.bytes().len() {
+            if at >= bytes.len() {
                 break;
             }
-            let Some((range, next)) = first_line_span(self.bytes(), at) else {
-                break;
+            // Scan one byte past the window so a terminator exactly at
+            // `at + window` still ends a full-width line instead of being
+            // mistaken for a truncated one.
+            let scan_end = bytes.len().min(at.saturating_add(window).saturating_add(1));
+            let (content_end, next) = match memchr2(b'\r', b'\n', &bytes[at..scan_end]) {
+                Some(relative) => {
+                    let break_at = at + relative;
+                    // CRLF belongs to the same terminator; the content range
+                    // excludes the CR.
+                    let next =
+                        if bytes[break_at] == b'\r' && bytes.get(break_at + 1) == Some(&b'\n') {
+                            break_at + 2
+                        } else {
+                            break_at + 1
+                        };
+                    (break_at, Some(next))
+                }
+                None => (bytes.len().min(at.saturating_add(window)), None),
             };
-            lines.push(
-                std::str::from_utf8(&self.bytes()[range]).context("line is not valid UTF-8")?,
-            );
-            at = next;
+            let slice = &bytes[at..content_end];
+            let mut text = match std::str::from_utf8(slice) {
+                Ok(text) => text.to_string(),
+                // The window ended inside a code point; keep the valid prefix.
+                Err(err) if err.error_len().is_none() => {
+                    std::str::from_utf8(&slice[..err.valid_up_to()])
+                        .unwrap_or("")
+                        .to_string()
+                }
+                Err(_) => String::from_utf8_lossy(slice).into_owned(),
+            };
+            match next {
+                Some(next) => {
+                    at = next;
+                    lines.push(text);
+                }
+                None => {
+                    if content_end < bytes.len() {
+                        text.push('…');
+                    }
+                    lines.push(text);
+                    break;
+                }
+            }
         }
         Ok(lines)
     }
@@ -280,13 +323,40 @@ mod tests {
     fn first_lines_does_not_need_the_full_index() {
         let (dir, path) = temp_file("first.txt", b"a\nb\nc\n");
         let doc = MmapDocument::open(&path).unwrap();
-        assert_eq!(doc.first_lines(2).unwrap(), ["a", "b"]);
-        assert_eq!(doc.first_lines(10).unwrap(), ["a", "b", "c"]);
+        assert_eq!(doc.first_lines(2, 4096).unwrap(), ["a", "b"]);
+        assert_eq!(doc.first_lines(10, 4096).unwrap(), ["a", "b", "c"]);
         drop((dir, doc));
 
         let (dir, path) = temp_file("mixed.txt", b"a\r\nb\rc\n");
         let doc = MmapDocument::open(&path).unwrap();
-        assert_eq!(doc.first_lines(3).unwrap(), ["a", "b", "c"]);
+        assert_eq!(doc.first_lines(3, 4096).unwrap(), ["a", "b", "c"]);
+        drop((dir, doc));
+    }
+
+    #[test]
+    fn first_lines_is_bounded_for_a_huge_single_line() {
+        let mut text = vec![b'x'; 1 << 20];
+        text.extend_from_slice(b"\nnext\n");
+        let (dir, path) = temp_file("huge-line.txt", &text);
+        let doc = MmapDocument::open(&path).unwrap();
+        let lines = doc.first_lines(8, 4096).unwrap();
+        assert_eq!(lines.len(), 1, "a truncated line ends the first screen");
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(lines[0].trim_end_matches('…').len(), 4096);
+        drop((dir, doc));
+    }
+
+    #[test]
+    fn first_lines_keeps_a_line_that_ends_at_the_window() {
+        let mut text = vec![b'x'; 4096];
+        text.extend_from_slice(b"\nnext\n");
+        let (dir, path) = temp_file("window-line.txt", &text);
+        let doc = MmapDocument::open(&path).unwrap();
+        let lines = doc.first_lines(8, 4096).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 4096);
+        assert!(!lines[0].ends_with('…'));
+        assert_eq!(lines[1], "next");
         drop((dir, doc));
     }
 

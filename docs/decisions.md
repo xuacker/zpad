@@ -480,6 +480,111 @@ Additional small, focused dependencies were adopted:
   tiny-skia dependency was deliberately avoided; Merman's PNG export remains
   the fallback if a future SVG feature is not supported by GPUI's usvg.
 
+## Asynchronous open and persistence
+
+Date: 2026-12-14. The UI thread no longer performs file I/O, decoding,
+transcoding or `fsync` for ordinary opens, drafts or configuration.
+
+- `open_path_mode` creates the document shell and tab first
+  (`push_document_shell`) and records `PendingOpen { generation, cancel }`;
+  `start_open` runs `open_worker` on the background executor. The worker
+  canonicalizes and stats the path, decides Qem vs mmap vs decoder by the
+  configured thresholds, samples the encoding, runs the streamed UTF-8
+  transcode for large encoded files, decodes normal files (including line
+  counting) and reads text/binary drafts. `finish_open` checks the document
+  id and generation, merges a duplicate canonical path into the existing
+  document, installs the backend on the same tab, applies a session scroll
+  that arrived while loading, and records recent/session state. Closing a
+  tab sets the cancel flag; a late result for a dropped document is ignored.
+- Qem still constructs its GPUI-bound session on the UI thread because
+  `QemState` owns focus/scroll handles. The worker decides the size and
+  encoding first; if Qem declines the file, the same tab re-runs the worker
+  with `force_large` for the read-only view.
+- The mmap path now samples head/middle/tail for the source encoding at every
+  size. The previous full-file UTF-8 scan for files up to 200 MB was removed:
+  `build_large_index` validates the mapped bytes in full on the index thread,
+  so a sampling false positive becomes a visible index error instead of a
+  wrong decoder choice. Encodings the samples cannot classify still fall back
+  to the whole-file decoder for files up to the 200 MB reader cap.
+- `zpad-text::first_lines` takes a byte window and scans at most that much per
+  row, returning owned strings. A line longer than the window ends the first
+  screen with `…` instead of walking a multi-gigabyte line on the UI thread;
+  `line_fragment` marks truncation the same way after the index lands.
+- `persist.rs` adds one `zpad-persist` thread for settings, session, draft
+  bodies/index and auto-save. The UI stages draft entries in memory
+  (`draft::Store::stage`/`stage_remove`/`stage_purge`) and sends cheap
+  `BufferSnapshot`s (or `Arc<Vec<u8>>` for hex drafts); the worker builds the
+  `String` and performs the atomic write. Auto-save carries the expected size
+  and mtime and re-checks them on the worker; a mismatch returns `Conflict`
+  so a queued save cannot overwrite an external change. `main` flushes and
+  joins the worker after the event loop returns.
+- Each install logs `opened text|large|hex|qem document` with the path, byte
+  size and `elapsed_ms`. This is the Time-To-Fully-Ready point and is
+  deliberately later than the existing `first frame` log, which runs at the
+  start of `Render`.
+- Still on the UI thread: `TextModel::new`/rope construction (the engine
+  builds it through `cx.new`), synchronous settings used by the editor,
+  search snapshots for text documents, and per-frame Markdown parsing while
+  the preview is open.
+
+## Interactive-latency pass (2026-12-14)
+
+Follow-up to the asynchronous open work. The remaining cost was not disk I/O
+but full copies and O(document) work inside `render`.
+
+- **UTF-8 zero copy.** `encoding::decode_owned` moves the read `Vec<u8>` into
+  the `String` for UTF-8/UTF-8 BOM instead of `str::to_owned`. BOM removal is
+  still one memmove; BOM-less files save a full copy.
+- **Single decode for legacy encodings.** `detect_inner` decides the
+  GB18030/BIG5 bias and the chardetng tie-break on a 1 MiB window and returns
+  the already decoded GB18030 text. `detect_and_decode_owned` reuses it, so a
+  GBK/BIG5 file no longer allocates two or three full copies. A BIG5 decision
+  from the sample is validated by the full decode and falls back to GB18030 if
+  the sample misled it. Files over the sample still get full detection
+  accuracy through that validation.
+- **Rope off the UI thread.** The vendored `TextModel` gained
+  `from_buffer(Buffer)`. `open_worker` builds the rope alongside decoding and
+  `finish_text` only wraps the buffer into a model. The synchronous
+  `add_document` path (new/untitled/recovered drafts) still builds its buffer
+  on the UI thread because its input is already in memory.
+- **Lazy session restore.** Non-active restored tabs become deferred document
+  shells: the tab, path, pin and scroll exist, but no file is read until the
+  tab is activated (or has an unsaved draft). `ensure_document_loaded` starts
+  the same background open on activation. Startup therefore reads one file per
+  pane instead of every restored tab.
+- **Virtualized search results.** `search_overlay` renders the result list
+  with `uniform_list`; the previous implementation built one element per row
+  (up to 2001) on every frame while the panel was open.
+- **Statistics off the render path.** `document_statistics` no longer clones
+  the text and runs four passes per frame. Counts are computed from rope
+  chunks on a worker, debounced by 200 ms, and cached by model version; the
+  selection summary stays per-call.
+- **Parsed Markdown cache.** The vendored Markdown module exposes
+  `parse_markdown` plus `render_markdown_ast_with_outline_and_code`.
+  `markdown_preview` caches the localized source, `MarkdownString` and AST by
+  `(tab, document version, theme, remote-image revision)`; scrolling reuses
+  the AST instead of cloning the text and re-parsing. A finished remote image
+  download bumps the revision so the alt text is replaced.
+- **Model-snapshot search.** Text search takes
+  `Buffer::snapshot()` on the UI thread and searches the rope on the worker.
+  Literal queries walk 512 KiB windows with a query-length overlap, so a
+  20 MB document is not copied; regex and whole-word queries still build one
+  `String`, but on the worker. Results carry the snapshot version and stale
+  rows are dropped.
+- **Asynchronous manual save.** `finish_save`/`Persist::save` encode and write
+  on the persistence worker. Unencodable characters cause a two-phase report
+  (worker counts, UI asks, worker re-runs with UTF-8 or `?` substitution)
+  instead of blocking the save path. Edits made while the write was in flight
+  keep the document dirty and keep their draft. Closing a dirty text tab
+  ("Save changes?" → Yes) records the tab and lets `finish_save` remove it
+  after the worker lands, so the close cannot race the write; a cancelled or
+  failed save clears that request.
+- **Metrics.** `first present` is logged on the frame after `first frame`;
+  `render` records p50/p95/max over the last 240 frames and logs every 300.
+- Still on the UI thread: `render`'s workspace-row collection and command
+  filtering, external reload, current-file replace preview, hex/Qem saves,
+  and `save_all` (which deliberately reports synchronously).
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
