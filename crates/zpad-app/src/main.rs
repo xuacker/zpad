@@ -16329,6 +16329,12 @@ impl Render for ZPad {
                             move |event: &ScrollWheelEvent, phase, _window, cx| {
                                 if phase == DispatchPhase::Capture
                                     && view.update(cx, |this, cx| {
+                                        // The palette is modal: the wheel
+                                        // belongs to its list, not to zoom or
+                                        // the large-file view underneath.
+                                        if this.show_command_palette {
+                                            return false;
+                                        }
                                         this.zoom_font_wheel(event, cx)
                                             || this.large_h_scroll_wheel(event, cx)
                                     })
@@ -22121,6 +22127,10 @@ fn command_palette_overlay(
         .flex()
         .justify_center()
         .bg(gpui::rgba(0x00000055))
+        // GPUI's scroll hit test deliberately reaches elements behind an
+        // overlay unless it occludes them; without this the wheel scrolls the
+        // editor under the palette.
+        .occlude()
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_command_palette = false;
             cx.notify();

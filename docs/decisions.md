@@ -725,6 +725,17 @@ explicit mode instead of relying on the global `column_selection` setting.
   lines clamp to their line end; virtual spaces, a rectangle outline and
   wrapped-view block semantics remain future work.
 
+## Command palette wheel isolation (2026-12-14)
+
+GPUI resolves `ScrollWheelEvent` against every hitbox under the pointer, not
+just the frontmost one, so that a wheel over a popup can still find the outer
+scroll container. That also let a wheel over the command palette scroll the
+editor behind it. The palette backdrop now calls `occlude()`, which removes the
+editor (and every other element behind the backdrop) from the scroll hit test;
+the wheel reaches the palette list only. While the palette is open the global
+Ctrl+wheel font zoom and Shift+wheel large-file horizontal scroll are skipped
+as well, because those capture-phase handlers are position-independent.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
