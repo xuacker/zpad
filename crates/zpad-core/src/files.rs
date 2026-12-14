@@ -10,6 +10,9 @@ pub struct Tree {
     show_hidden: bool,
     cache: HashMap<PathBuf, Vec<PathBuf>>,
     dirs: HashSet<PathBuf>,
+    /// Bumped whenever the cached directory listing is discarded, so the
+    /// sidebar can cache its flattened rows.
+    revision: u64,
 }
 
 impl Tree {
@@ -19,7 +22,12 @@ impl Tree {
             show_hidden,
             cache: HashMap::new(),
             dirs: HashSet::new(),
+            revision: 0,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn root(&self) -> &Path {
@@ -41,6 +49,7 @@ impl Tree {
     }
 
     pub fn refresh(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.cache.clear();
         self.dirs.clear();
     }

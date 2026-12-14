@@ -18,7 +18,10 @@ pub const MAX_RECENT_FILES: usize = 20;
 pub const MAX_SEARCH_HISTORY: usize = 20;
 pub const MAX_REPLACE_HISTORY: usize = 20;
 
-pub const DEFAULT_LARGE_FILE_VIEW_MB: u32 = 50;
+/// Files at or above this size open in the read-only mmap view. It is
+/// aligned with the legacy read-only threshold: a file that cannot be edited
+/// through the rope path should not pay for a full decode and rope build.
+pub const DEFAULT_LARGE_FILE_VIEW_MB: u32 = 20;
 pub const MIN_LARGE_FILE_VIEW_MB: u32 = 1;
 /// The old whole-file reader rejects files over 200 MB, so a larger virtual
 /// view threshold would leave a range that neither path can open.
@@ -371,6 +374,12 @@ impl Settings {
         if !(MIN_LARGE_FILE_VIEW_MB..=MAX_LARGE_FILE_VIEW_MB).contains(&self.large_file_view_mb) {
             self.large_file_view_mb = default_large_file_view_mb();
         }
+        // Keep the virtual view at or below the read-only rope threshold:
+        // above it the document could only be opened read-only anyway.
+        let aligned = (max_file_bytes(self.large_file_mb) >> 20) as u32;
+        if self.large_file_view_mb > aligned {
+            self.large_file_view_mb = aligned.max(MIN_LARGE_FILE_VIEW_MB);
+        }
         if !(MIN_HUGE_FILE_MB..=MAX_HUGE_FILE_MB).contains(&self.huge_file_mb) {
             self.huge_file_mb = default_huge_file_mb();
         }
@@ -490,7 +499,7 @@ mod tests {
         let settings = load(dir.path());
         assert_eq!(settings.theme, "system");
         assert_eq!(settings.font_size, 13.0);
-        assert_eq!(settings.large_file_view_mb, 50);
+        assert_eq!(settings.large_file_view_mb, 20);
         assert!(settings.keep_unsaved);
     }
 
@@ -543,17 +552,17 @@ mod tests {
         assert_eq!(loaded.font_family, "DejaVu Sans Mono");
         assert_eq!(loaded.font_weight, "semibold");
         assert!(loaded.font_ligatures);
-        assert_eq!(loaded.large_file_view_mb, 80);
+        assert_eq!(loaded.large_file_view_mb, 20); // clamped to the read-only threshold
         assert_eq!(large_file_view_bytes(50), 50 << 20);
         assert_eq!(large_file_view_bytes(80), 80 << 20);
-        assert_eq!(large_file_view_bytes(999), 50 << 20);
+        assert_eq!(large_file_view_bytes(999), 20 << 20);
 
         let settings = Settings {
             large_file_view_mb: 0,
             ..Settings::default()
         };
         save(dir.path(), &settings).unwrap();
-        assert_eq!(load(dir.path()).large_file_view_mb, 50);
+        assert_eq!(load(dir.path()).large_file_view_mb, 20);
     }
 
     #[test]

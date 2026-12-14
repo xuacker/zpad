@@ -585,6 +585,72 @@ but full copies and O(document) work inside `render`.
   filtering, external reload, current-file replace preview, hex/Qem saves,
   and `save_all` (which deliberately reports synchronously).
 
+## Render-path and startup follow-up (2026-12-14)
+
+Second performance pass, after async open and persistence landed.
+
+- **One UTF-8 validation.** `detect_and_decode_owned` checks BOMs and the
+  no-BOM UTF-16/32 heuristics, then takes `String::from_utf8(data)` as the
+  UTF-8 fast path. The old path validated the whole buffer in `detect` and
+  again in `decode_owned`.
+- **Bounded legacy detection window.** GB18030/BIG5 tie-breaking used to run
+  chardetng over a full 1 MiB sample in both the large-file and whole-file
+  paths, which cost 250–500 ms on ambiguous CJK text. The statistical pass
+  now uses at most 256 KiB starting at the first high byte, so a long ASCII
+  header cannot hide the legacy content. Decoding and script bias still see
+  the full sample.
+- **One line/EOL pass.** `file::line_stats` counts lines and LF/CRLF/CR in a
+  single scan and reports the dominant mixed ending; `OpenedFile` carries it
+  so the worker no longer scans the text a second time for the status-bar
+  warning. Draft text recomputes the stats in the same place.
+- **Aligned large-file threshold.** `large_file_view_mb` is clamped to the
+  legacy read-only threshold (`large_file_mb`, default 20 MB), and the default
+  view threshold is 20 MB. A file that cannot be edited through the rope path
+  now goes straight to the mmap view instead of paying for a full decode and
+  rope build. The large view gained **Save a copy**: a background atomic copy
+  of the UTF-8 snapshot (the converted cache for encoded sources), then the
+  copy opens as a new document.
+- **Bounded open concurrency and startup gate.** `OpenLimiter` caps
+  concurrent decode/transcode work at three. Opens requested during
+  construction (active session tab, CLI file) are queued and start from the
+  first `on_next_frame` callback after the window has presented, so decoding
+  does not compete with GPUI/wgpu startup. Deferred restored tabs skip the
+  per-tab existence stat; the worker reports a missing file on activation.
+- **Debounced shell re-render.** Editing still repaints the editor
+  immediately, but ZPad's own `notify` is coalesced over 120 ms. This avoids
+  rebuilding the toolbar, tabs, sidebar and status bar on every keystroke
+  without splitting the shell into child entities yet.
+- **Sidebar and command caches.** `files::Tree` carries a revision; the
+  flattened sidebar rows are cached by tree revision, filter, expansion,
+  selection and inline rename. Command filtering is cached by query.
+- **External changes off the UI thread.** The 2-second watcher stats all
+  watched documents on the background executor and returns only changed
+  entries. The activation check does the same. Dirty documents open an
+  in-app Reload/Keep decision; reloads keep their scroll position, discard
+  the recovery draft only after confirmation, and reuse the open executor
+  with a draftless job instead of reading and decoding on the UI thread.
+- **Replace preview off the UI thread.** Current-file text replacement takes
+  a model snapshot, computes the count, sample and replaced text on the
+  worker, and shows an in-app Replace/Cancel decision. Applying is one model
+  edit guarded by the captured model version.
+- **Images prepared asynchronously.** Local Markdown images are no longer
+  decoded/resized on the render path. The first pass keeps the alt text,
+  queues `image_cache::prepare` on the background executor, and bumps the
+  preview revision when the cached PNG is ready.
+- **In-app decision dialogs.** Unencodable characters, save failure,
+  read-only Save As, external change and close-tab discard now render as a
+  modal (`DecisionDialog`) handled by clicks, Enter and 1/2/3 instead of a
+  synchronous GTK dialog on the UI thread. Closing the app still uses the
+  native confirmation because the window-close hook is synchronous.
+- **Save All is asynchronous.** Dirty text documents go through
+  `start_save` with a batch counter; progress and the final
+  saved/failed total are reported in the status bar, while Hex/Qem saves
+  keep their existing synchronous paths.
+- Not done: the full shell entity split (Sidebar/TabBar/StatusBar/SearchPanel
+  as child `Entity` views). The debounced notify removes the per-keystroke
+  rebuild; splitting would also isolate scroll/preview/tab chrome updates and
+  remains the next architectural step.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

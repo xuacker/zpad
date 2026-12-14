@@ -278,6 +278,7 @@ enum SearchScope {
     Workspace,
 }
 
+#[derive(Clone)]
 struct TreeRow {
     path: PathBuf,
     name: String,
@@ -313,6 +314,50 @@ struct Prompt {
     kind: PromptKind,
     value: String,
     error: String,
+}
+
+/// Decisions that used to open a synchronous GTK dialog on the UI thread.
+/// They now render as an in-app modal; the action carries the document or
+/// tab it applies to so it survives while the dialog is open.
+#[derive(Clone)]
+enum DialogKind {
+    Unencodable {
+        doc_id: u64,
+        path: PathBuf,
+        encoding: Encoding,
+        verb: String,
+        batch: bool,
+    },
+    SaveFailed {
+        doc_id: u64,
+        error: String,
+    },
+    ReadOnlySave {
+        doc_id: u64,
+    },
+    ExternalChange {
+        doc_id: u64,
+        path: PathBuf,
+        size: u64,
+        modified: SystemTime,
+    },
+    CloseTab {
+        tab_id: u64,
+    },
+    ReplaceText {
+        doc_id: u64,
+        version: usize,
+        count: usize,
+        sample: String,
+        new_text: String,
+    },
+}
+
+struct DecisionDialog {
+    title: String,
+    message: String,
+    buttons: Vec<&'static str>,
+    kind: DialogKind,
 }
 
 #[derive(Clone)]
@@ -1165,6 +1210,33 @@ struct PendingOpen {
     cancel: Arc<AtomicBool>,
 }
 
+/// Caps concurrent decodes/transcodes so a burst of opens (or a large session
+/// restore) cannot multiply peak memory and disk contention.
+#[derive(Clone)]
+struct OpenLimiter {
+    permits: async_channel::Receiver<()>,
+    release: async_channel::Sender<()>,
+}
+
+impl OpenLimiter {
+    fn new(count: usize) -> Self {
+        let count = count.max(1);
+        let (release, permits) = async_channel::bounded(count);
+        for _ in 0..count {
+            let _ = release.try_send(());
+        }
+        Self { permits, release }
+    }
+
+    async fn acquire(&self) -> bool {
+        self.permits.recv().await.is_ok()
+    }
+
+    fn release(&self) {
+        let _ = self.release.try_send(());
+    }
+}
+
 /// Everything the open worker needs. Only owned data crosses the thread
 /// boundary; the UI keeps the document shell and its tab.
 struct OpenJob {
@@ -1340,6 +1412,22 @@ struct StatsCache {
     bytes: u64,
 }
 
+/// Flattened sidebar rows, cached until the tree listing or the filter,
+/// expansion, selection or inline rename changes.
+struct WorkspaceRowCache {
+    tree_revision: u64,
+    filter: String,
+    open: HashSet<PathBuf>,
+    selection: HashSet<PathBuf>,
+    rename: Option<(PathBuf, String)>,
+    rows: Rc<Vec<TreeRow>>,
+}
+
+struct CommandCache {
+    query: String,
+    commands: Vec<CommandId>,
+}
+
 /// One parsed Markdown preview. The source clone, image localization and
 /// pulldown-cmark pass only run when the document version, theme or remote
 /// image state changes; scrolling reuses the AST.
@@ -1351,6 +1439,13 @@ struct PreviewCache {
     remote_revision: u64,
     markdown: MarkdownString,
     ast: MarkdownAst,
+}
+
+#[derive(Clone)]
+enum PreparedImage {
+    Pending,
+    Ready(PathBuf),
+    Rejected,
 }
 
 /// Counts lines/words/chars over rope chunks without building a full `String`.
@@ -1563,6 +1658,10 @@ struct ZPad {
     next_untitled: u32,
     /// Generation counter for background opens.
     next_open: u64,
+    /// Opens requested during startup wait until the first frame is presented.
+    startup_gate: bool,
+    startup_queue: Vec<(u64, PathBuf, bool, bool)>,
+    open_limiter: OpenLimiter,
     settings: Settings,
     data_dir: PathBuf,
     /// Serializes settings/session/draft/autosave writes on a worker thread.
@@ -1621,6 +1720,10 @@ struct ZPad {
     font_wheel_last: Option<Instant>,
     context_menu: Option<ContextMenu>,
     prompt: Option<Prompt>,
+    dialog: Option<DecisionDialog>,
+    /// Text documents waiting for a background reload after an external
+    /// change; render starts them with the open executor.
+    pending_reloads: Vec<(u64, PathBuf)>,
     show_tools: bool,
     show_statistics: bool,
     show_characters: bool,
@@ -1690,16 +1793,28 @@ struct ZPad {
     /// few hundred frames.
     frame_times: VecDeque<f32>,
     frame_count: u64,
+    /// Debounces shell re-renders while the user types; the editor paints
+    /// itself independently.
+    edit_notify_gen: u64,
     /// Least-recent document statistics computation for the open panel.
     stats_cache: Option<StatsCache>,
     stats_pending: Option<(u64, usize)>,
     stats_generation: u64,
     preview_cache: Option<PreviewCache>,
+    /// Local preview images already prepared (or rejected) by the background
+    /// resize step, so the render path never decodes a large image.
+    prepared_images: HashMap<PathBuf, PreparedImage>,
+    workspace_row_cache: Option<WorkspaceRowCache>,
+    command_cache: Option<CommandCache>,
     /// Bumped when a remote image download finishes, so the cached preview
     /// picks up the local path.
     remote_image_revision: u64,
     /// A tab that asked to close after its asynchronous save finishes.
     close_after_save: Option<(u64, u64)>,
+    /// Pending text saves from Save All, with their completed counts.
+    save_batch_remaining: Option<usize>,
+    save_batch_saved: usize,
+    save_batch_failed: usize,
     drafts: Option<draft::Store>,
     draft_by_path: HashMap<String, String>,
     instance_rx: Option<Receiver<Vec<String>>>,
@@ -1783,6 +1898,9 @@ impl ZPad {
             next_tab: 1,
             next_untitled: 1,
             next_open: 1,
+            startup_gate: true,
+            startup_queue: Vec::new(),
+            open_limiter: OpenLimiter::new(3),
             settings,
             data_dir,
             persist,
@@ -1852,6 +1970,8 @@ impl ZPad {
             font_wheel_last: None,
             context_menu: None,
             prompt: None,
+            dialog: None,
+            pending_reloads: Vec::new(),
             show_tools: false,
             show_statistics: false,
             show_characters: false,
@@ -1917,12 +2037,19 @@ impl ZPad {
             snippet_needs_save,
             frame_times: VecDeque::with_capacity(240),
             frame_count: 0,
+            edit_notify_gen: 0,
             stats_cache: None,
             stats_pending: None,
             stats_generation: 0,
             preview_cache: None,
+            prepared_images: HashMap::new(),
+            workspace_row_cache: None,
+            command_cache: None,
             remote_image_revision: 0,
             close_after_save: None,
+            save_batch_remaining: None,
+            save_batch_saved: 0,
+            save_batch_failed: 0,
             drafts,
             draft_by_path,
             instance_rx,
@@ -1945,14 +2072,18 @@ impl ZPad {
                     continue;
                 };
                 let path = PathBuf::from(path);
-                if !path.is_file() {
+                // The active tab and documents with an unsaved draft load
+                // immediately; the rest stay deferred until first activation.
+                // Deferred tabs skip the existence stat here: the worker
+                // reports a missing file on activation, and a large session
+                // does not pay one stat per tab before the first frame.
+                let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
+                let load = position == active_left || has_draft;
+                if load && !path.is_file() {
                     missing += 1;
                     continue;
                 }
-                // The active tab and documents with an unsaved draft load
-                // immediately; the rest stay deferred until first activation.
-                let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
-                let index = if position == active_left || has_draft {
+                let index = if load {
                     this.open_path(path.clone(), window, cx);
                     this.focused_index()
                 } else {
@@ -1990,12 +2121,13 @@ impl ZPad {
                         continue;
                     };
                     let path = PathBuf::from(path);
-                    if !path.is_file() {
+                    let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
+                    let load = position == active_right || has_draft;
+                    if load && !path.is_file() {
                         missing += 1;
                         continue;
                     }
-                    let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
-                    let index = if position == active_right || has_draft {
+                    let index = if load {
                         this.open_path(path.clone(), window, cx);
                         this.focused_index()
                     } else {
@@ -2082,6 +2214,25 @@ impl ZPad {
 
     fn palette(&self) -> &'static Theme {
         zpad_theme::resolve(&self.settings.theme, self.dark)
+    }
+
+    /// Coalesces edit-driven shell re-renders. Typing still repaints the
+    /// editor immediately; only the surrounding chrome (status line, tab
+    /// dirty marker, sidebar rows) waits for a short idle gap.
+    fn schedule_edit_notify(&mut self, cx: &mut Context<Self>) {
+        self.edit_notify_gen = self.edit_notify_gen.wrapping_add(1);
+        let generation = self.edit_notify_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.edit_notify_gen == generation {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Records one render duration and logs p50/p95/max every 300 frames.
@@ -2532,7 +2683,17 @@ impl ZPad {
                             this.schedule_code_outline_refresh(index, cx);
                         }
                     }
+                    let suppressed = this
+                        .docs
+                        .get(index)
+                        .is_some_and(|doc| doc.suppress_edit_events);
                     this.status.clear();
+                    if !suppressed {
+                        // The editor repaints itself; rebuild the shell
+                        // (toolbar, sidebar, tabs, status) on a short delay
+                        // instead of on every keystroke.
+                        this.schedule_edit_notify(cx);
+                    }
                 } else if matches!(event, TextModelEvent::LanguageChanged { .. }) {
                     // A manually chosen language has a different grammar and
                     // therefore a different set of Function List symbols.
@@ -2555,8 +2716,8 @@ impl ZPad {
                             this.schedule_code_outline_refresh(index, cx);
                         }
                     }
+                    cx.notify();
                 }
-                cx.notify();
             },
         );
         let saved_version = model.read(cx).version();
@@ -3504,7 +3665,7 @@ impl ZPad {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         self.save_session(cx);
-        self.start_open(doc, path, false, window, cx);
+        self.start_open(doc, path, false, false, window, cx);
         self.scroll_active_into_view();
         cx.notify();
     }
@@ -3516,6 +3677,7 @@ impl ZPad {
         doc_index: usize,
         path: PathBuf,
         force_large: bool,
+        draftless: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3528,32 +3690,74 @@ impl ZPad {
         };
         let generation = pending.generation;
         let cancel = pending.cancel.clone();
+        let doc_id = self.docs[doc_index].id;
+        if self.startup_gate && !draftless {
+            // Let the window reach its first presented frame before decoding
+            // competes with GPUI/wgpu startup.
+            self.startup_queue
+                .push((doc_id, path, force_large, draftless));
+            return;
+        }
         let job = OpenJob {
             path,
             large_file_mb: self.settings.large_file_mb,
             huge_bytes: settings::huge_file_bytes(self.settings.huge_file_mb),
-            large_view_bytes: settings::large_file_view_bytes(self.settings.large_file_view_mb),
+            large_view_bytes: settings::large_file_view_bytes(self.settings.large_file_view_mb)
+                .min(settings::max_file_bytes(self.settings.large_file_mb)),
             data_dir: self.data_dir.clone(),
-            drafts_dir: self.drafts.as_ref().map(|store| store.dir().to_path_buf()),
-            draft_entries: self
-                .drafts
-                .as_ref()
-                .map(|store| store.entries().to_vec())
-                .unwrap_or_default(),
+            drafts_dir: if draftless {
+                None
+            } else {
+                self.drafts.as_ref().map(|store| store.dir().to_path_buf())
+            },
+            draft_entries: if draftless {
+                Vec::new()
+            } else {
+                self.drafts
+                    .as_ref()
+                    .map(|store| store.entries().to_vec())
+                    .unwrap_or_default()
+            },
             cancel,
             force_large,
         };
-        let doc_id = self.docs[doc_index].id;
+        let limiter = self.open_limiter.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { open_worker(job) })
+                .spawn(async move {
+                    let acquired = limiter.acquire().await;
+                    let outcome = open_worker(job);
+                    if acquired {
+                        limiter.release();
+                    }
+                    outcome
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.finish_open(doc_id, generation, outcome, window, cx)
             });
         })
         .detach();
+    }
+
+    /// Starts the opens queued while the startup gate was closed, in
+    /// submission order (the active session tab was queued first).
+    fn start_queued_opens(
+        &mut self,
+        queued: Vec<(u64, PathBuf, bool, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (doc_id, path, force_large, draftless) in queued {
+            let Some(index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+                continue;
+            };
+            if self.docs[index].pending.is_none() {
+                continue;
+            }
+            self.start_open(index, path, force_large, draftless, window, cx);
+        }
     }
 
     fn finish_open(
@@ -3596,7 +3800,7 @@ impl ZPad {
                         generation,
                         cancel: Arc::new(AtomicBool::new(false)),
                     });
-                    self.start_open(doc_index, path, true, window, cx);
+                    self.start_open(doc_index, path, true, false, window, cx);
                 }
             }
             OpenOutcome::Text { prepared } => {
@@ -4068,20 +4272,18 @@ impl ZPad {
             return;
         }
         if self.docs[doc_index].is_large() {
-            self.status = "Large files are read-only".into();
-            cx.notify();
+            self.save_large_copy(doc_index, cx);
             return;
         }
         if self.docs[doc_index].read_only && self.docs[doc_index].path.is_some() {
-            let answer = rfd::MessageDialog::new()
-                .set_title("Read-only file")
-                .set_description("This file is read-only. Save a copy with Save As instead?")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .set_level(rfd::MessageLevel::Info)
-                .show();
-            if matches!(answer, rfd::MessageDialogResult::Yes) {
-                self.save_active_as(window, cx);
-            }
+            let doc_id = self.docs[doc_index].id;
+            self.show_decision(
+                DialogKind::ReadOnlySave { doc_id },
+                "Read-only file",
+                "This file is read-only. Save a copy with Save As instead?",
+                vec!["Save As…", "Cancel"],
+                cx,
+            );
             return;
         }
         let (path, encoding) = {
@@ -4166,8 +4368,7 @@ impl ZPad {
             return;
         }
         if self.docs[doc_index].is_large() {
-            self.status = "Large files are read-only".into();
-            cx.notify();
+            self.save_large_copy(doc_index, cx);
             return;
         }
         let default_name = self.docs[doc_index]
@@ -4191,6 +4392,66 @@ impl ZPad {
         self.save_to_path(doc_index, path, encoding, "Saved as", window, cx);
     }
 
+    /// Saves a separate UTF-8 copy of a read-only large file and opens it as
+    /// a new document. The virtual view itself stays read-only.
+    fn save_large_copy(&mut self, doc_index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.docs.get(doc_index).and_then(|doc| doc.path.clone()) else {
+            self.status = "This large file has no path".into();
+            cx.notify();
+            return;
+        };
+        let Some(source) = self
+            .docs
+            .get(doc_index)
+            .and_then(|doc| doc.large())
+            .map(|large| large.source.snapshot().path().to_path_buf())
+        else {
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "copy".into());
+        let extension = path
+            .extension()
+            .map(|ext| format!(".{}", ext.to_string_lossy()))
+            .unwrap_or_default();
+        let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}-copy{extension}"));
+        if let Some(parent) = path.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(dest) = dialog.save_file() else {
+            return;
+        };
+        if dest == source || dest == path {
+            self.status = "Choose a different path for the copy".into();
+            cx.notify();
+            return;
+        }
+        self.status = format!("Copying {}…", path.display());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let copy_source = source.clone();
+            let copy_dest = dest.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { copy_file_atomic(&copy_source, &copy_dest) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(bytes) => {
+                        this.status =
+                            format!("Saved UTF-8 copy to {} · {bytes} bytes", dest.display());
+                        this.open_any(dest.clone(), window, cx);
+                    }
+                    Err(err) => this.status = format!("Copy failed: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn save_to_path(
         &mut self,
         doc_index: usize,
@@ -4206,6 +4467,7 @@ impl ZPad {
             encoding,
             false,
             verb.to_string(),
+            false,
             window,
             cx,
         );
@@ -4222,6 +4484,7 @@ impl ZPad {
         encoding: Encoding,
         substitute: bool,
         verb: String,
+        batch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4250,6 +4513,7 @@ impl ZPad {
                     encoding,
                     version,
                     verb.clone(),
+                    batch,
                     outcome,
                     window,
                     cx,
@@ -4269,6 +4533,35 @@ impl ZPad {
         }
     }
 
+    /// Counts one finished Save All item and reports progress or the total.
+    fn complete_batch_save(&mut self, success: bool, cx: &mut Context<Self>) {
+        let Some(remaining) = self.save_batch_remaining else {
+            return;
+        };
+        if success {
+            self.save_batch_saved += 1;
+        } else {
+            self.save_batch_failed += 1;
+        }
+        let remaining = remaining.saturating_sub(1);
+        self.save_batch_remaining = Some(remaining);
+        if remaining == 0 {
+            self.save_batch_remaining = None;
+            self.status = if self.save_batch_failed == 0 {
+                format!("Saved {} files", self.save_batch_saved)
+            } else {
+                format!(
+                    "Saved {}, {} failed",
+                    self.save_batch_saved, self.save_batch_failed
+                )
+            };
+            self.save_session(cx);
+        } else {
+            self.status = format!("Saving… {remaining} remaining");
+        }
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_save(
         &mut self,
@@ -4277,38 +4570,36 @@ impl ZPad {
         encoding: Encoding,
         version: usize,
         verb: String,
+        batch: bool,
         outcome: persist::SaveOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(doc_index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+            if batch {
+                self.complete_batch_save(false, cx);
+            }
             return;
         };
         match outcome {
             persist::SaveOutcome::Unencodable { count, sample } => {
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Characters cannot be saved")
-                    .set_description(format!(
-                        "{count} characters cannot be represented in {}.\n\nSample: {sample}\n\nYes: save as UTF-8\nNo: replace them with '?'\nCancel: stop",
+                let doc_id = self.docs[doc_index].id;
+                self.show_decision(
+                    DialogKind::Unencodable {
+                        doc_id,
+                        path,
+                        encoding,
+                        verb,
+                        batch,
+                    },
+                    "Characters cannot be saved",
+                    format!(
+                        "{count} characters cannot be represented in {}.\n\nSample: {sample}",
                         encoding.label()
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancel)
-                    .set_level(rfd::MessageLevel::Warning)
-                    .show();
-                match answer {
-                    rfd::MessageDialogResult::Yes => {
-                        self.docs[doc_index].encoding = Encoding::Utf8;
-                        self.start_save(doc_index, path, Encoding::Utf8, false, verb, window, cx);
-                    }
-                    rfd::MessageDialogResult::No => {
-                        self.start_save(doc_index, path, encoding, true, verb, window, cx);
-                    }
-                    _ => {
-                        self.close_after_save = None;
-                        self.status = "Save cancelled: unmappable characters".into();
-                        cx.notify();
-                    }
-                }
+                    ),
+                    vec!["Save as UTF-8", "Replace with '?'", "Cancel"],
+                    cx,
+                );
             }
             persist::SaveOutcome::Saved {
                 written,
@@ -4316,6 +4607,9 @@ impl ZPad {
                 substituted,
             } => {
                 let Some(model) = self.docs[doc_index].model().cloned() else {
+                    if batch {
+                        self.complete_batch_save(false, cx);
+                    }
                     return;
                 };
                 let clean = model.read(cx).version() <= version;
@@ -4371,6 +4665,10 @@ impl ZPad {
                 if clean {
                     self.remove_draft(doc_index, cx);
                 }
+                if batch {
+                    self.complete_batch_save(true, cx);
+                    return;
+                }
                 self.settings.record_recent(&path);
                 self.persist.settings(&self.settings);
                 self.status = if substituted > 0 {
@@ -4407,16 +4705,22 @@ impl ZPad {
             }
             persist::SaveOutcome::Failed(err) => {
                 self.close_after_save = None;
-                self.status = err;
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Save failed")
-                    .set_description(format!("{}\n\nSave a copy instead?", self.status))
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .set_level(rfd::MessageLevel::Error)
-                    .show();
-                if matches!(answer, rfd::MessageDialogResult::Yes) {
-                    self.save_active_as(window, cx);
+                if batch {
+                    self.complete_batch_save(false, cx);
+                    return;
                 }
+                let doc_id = self.docs[doc_index].id;
+                self.status = err.clone();
+                self.show_decision(
+                    DialogKind::SaveFailed {
+                        doc_id,
+                        error: err.clone(),
+                    },
+                    "Save failed",
+                    format!("{err}\n\nSave a copy instead?"),
+                    vec!["Save a copy…", "Cancel"],
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -4669,40 +4973,19 @@ impl ZPad {
         if index >= self.tabs.len() {
             return;
         }
-        let pane = self.tabs[index].pane;
         let doc_index = self.tabs[index].doc;
         let dirty = self.doc_is_dirty(&self.docs[doc_index], cx);
         if dirty {
-            let answer = rfd::MessageDialog::new()
-                .set_title("Save changes?")
-                .set_description(self.doc_name(&self.docs[doc_index]))
-                .set_buttons(rfd::MessageButtons::YesNoCancel)
-                .set_level(rfd::MessageLevel::Warning)
-                .show();
-            match answer {
-                rfd::MessageDialogResult::Yes => {
-                    self.focused_pane = pane;
-                    self.set_pane_active(pane, index);
-                    // A text document with a path saves on the worker; keep
-                    // the tab open until that save lands, then close it in
-                    // `finish_save`. Other document kinds still save
-                    // synchronously enough to close right away.
-                    let deferrable = self.docs[doc_index].path.is_some()
-                        && self.docs[doc_index].model().is_some()
-                        && !self.docs[doc_index].is_hex()
-                        && !self.docs[doc_index].is_qem()
-                        && !self.docs[doc_index].is_large();
-                    if deferrable {
-                        self.close_after_save =
-                            Some((self.docs[doc_index].id, self.tabs[index].id));
-                        self.save_active(window, cx);
-                        return;
-                    }
-                    self.save_active(window, cx);
-                }
-                rfd::MessageDialogResult::No => {}
-                _ => return,
-            }
+            let tab_id = self.tabs[index].id;
+            let name = self.doc_name(&self.docs[doc_index]);
+            self.show_decision(
+                DialogKind::CloseTab { tab_id },
+                "Save changes?",
+                name,
+                vec!["Save", "Discard", "Cancel"],
+                cx,
+            );
+            return;
         }
         self.finish_close_tab(index, window, cx);
     }
@@ -4757,8 +5040,14 @@ impl ZPad {
     }
 
     fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_batch_remaining.is_some() {
+            self.status = "A save is already in progress".into();
+            cx.notify();
+            return;
+        }
         let mut saved = 0usize;
         let mut failed = 0usize;
+        let mut batch_pending = 0usize;
         for tab_index in 0..self.tabs.len() {
             let doc_index = self.tabs[tab_index].doc;
             if !self.doc_is_dirty(&self.docs[doc_index], cx) {
@@ -4824,24 +5113,32 @@ impl ZPad {
                 }
                 continue;
             }
-            let Some(model) = self.docs[doc_index].model().cloned() else {
-                continue;
-            };
             let encoding = self.docs[doc_index].encoding;
-            let text = model.read(cx).text();
-            match file::save(&path, &text, encoding) {
-                Ok(size) => {
-                    let doc = &mut self.docs[doc_index];
-                    doc.size = size;
-                    doc.line_count = file::line_count(&text);
-                    doc.saved_version = model.read(cx).version();
-                    doc.draft_dirty = false;
-                    doc.autosave_conflict = false;
-                    self.remove_draft(doc_index, cx);
-                    saved += 1;
-                }
-                Err(_) => failed += 1,
+            if self.docs[doc_index].model().is_none() {
+                continue;
             }
+            // Text documents go through the asynchronous save path; the
+            // aggregate status is completed in `complete_batch_save`.
+            self.start_save(
+                doc_index,
+                path,
+                encoding,
+                false,
+                "Saved".to_string(),
+                true,
+                window,
+                cx,
+            );
+            batch_pending += 1;
+        }
+        if batch_pending > 0 {
+            self.save_batch_saved = saved;
+            self.save_batch_failed = failed;
+            self.save_batch_remaining = Some(batch_pending);
+            self.status = format!("Saving {batch_pending} files…");
+            self.save_session(cx);
+            cx.notify();
+            return;
         }
         self.status = if failed == 0 {
             format!("Saved {saved} file{}", if saved == 1 { "" } else { "s" })
@@ -5184,7 +5481,7 @@ impl ZPad {
             generation,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        self.start_open(doc_index, path, false, window, cx);
+        self.start_open(doc_index, path, false, false, window, cx);
         cx.notify();
     }
 
@@ -7364,15 +7661,102 @@ impl ZPad {
         cx.notify();
     }
 
-    fn filtered_commands(&self) -> Vec<CommandId> {
+    /// Flattens the workspace tree into the sidebar's rows, reusing the last
+    /// result while the listing, filter, expansion, selection and rename are
+    /// unchanged. This is the largest per-frame allocation in the shell.
+    fn cached_workspace_rows(&mut self, rename: Option<&(PathBuf, String)>) -> Rc<Vec<TreeRow>> {
+        let Some(tree) = self.workspace_tree.as_mut() else {
+            return Rc::new(Vec::new());
+        };
+        let revision = tree.revision();
+        let rename_key = rename.map(|(path, value)| (path.clone(), value.clone()));
+        let hit = self.workspace_row_cache.as_ref().is_some_and(|cache| {
+            cache.tree_revision == revision
+                && cache.filter == self.tree_filter
+                && cache.open == self.open_folders
+                && cache.selection == self.tree_selection
+                && cache.rename == rename_key
+        });
+        if !hit {
+            let root = tree.root().to_path_buf();
+            let mut rows = Vec::new();
+            collect_tree_rows(
+                tree,
+                &root,
+                0,
+                &self.open_folders,
+                &self.tree_selection,
+                rename.map(|(path, value)| (path.as_path(), value.as_str())),
+                &mut rows,
+            );
+            if !self.tree_filter.is_empty() {
+                let filter = self.tree_filter.to_lowercase();
+                let matches = |name: &str| {
+                    if filter.contains('*') || filter.contains('?') {
+                        wildcard_match(&filter, name)
+                    } else {
+                        name.to_lowercase().contains(&filter)
+                    }
+                };
+                let matching: Vec<PathBuf> = rows
+                    .iter()
+                    .filter(|row| !row.is_dir && matches(&row.name))
+                    .map(|row| row.path.clone())
+                    .collect();
+                let mut keep_dirs = HashSet::new();
+                for path in &matching {
+                    let mut parent = path.parent();
+                    while let Some(dir) = parent {
+                        if !dir.starts_with(&root) {
+                            break;
+                        }
+                        keep_dirs.insert(dir.to_path_buf());
+                        parent = dir.parent();
+                    }
+                }
+                let matching: HashSet<PathBuf> = matching.into_iter().collect();
+                rows.retain(|row| {
+                    if row.is_dir {
+                        keep_dirs.contains(&row.path)
+                    } else {
+                        matching.contains(&row.path)
+                    }
+                });
+            }
+            self.workspace_row_cache = Some(WorkspaceRowCache {
+                tree_revision: revision,
+                filter: self.tree_filter.clone(),
+                open: self.open_folders.clone(),
+                selection: self.tree_selection.clone(),
+                rename: rename_key,
+                rows: Rc::new(rows),
+            });
+        }
+        self.workspace_row_cache
+            .as_ref()
+            .map(|cache| cache.rows.clone())
+            .unwrap_or_else(|| Rc::new(Vec::new()))
+    }
+
+    fn cached_commands(&mut self) -> Vec<CommandId> {
         let query = self.command_query.trim().to_lowercase();
-        CommandId::ALL
+        if let Some(cache) = self.command_cache.as_ref()
+            && cache.query == query
+        {
+            return cache.commands.clone();
+        }
+        let commands: Vec<CommandId> = CommandId::ALL
             .iter()
             .copied()
             .filter(|command| {
                 query.is_empty() || command.label().to_lowercase().contains(query.as_str())
             })
-            .collect()
+            .collect();
+        self.command_cache = Some(CommandCache {
+            query,
+            commands: commands.clone(),
+        });
+        commands
     }
 
     fn command_palette_key(
@@ -7384,7 +7768,7 @@ impl ZPad {
         if !self.show_command_palette {
             return false;
         }
-        let commands = self.filtered_commands();
+        let commands = self.cached_commands();
         match key.key.as_str() {
             "escape" => self.show_command_palette = false,
             "backspace" => {
@@ -7577,6 +7961,243 @@ impl ZPad {
             Ok(()) => self.status.clear(),
             Err(err) => self.status = err.to_string(),
         }
+        cx.notify();
+    }
+
+    fn doc_index_by_id(&self, doc_id: u64) -> Option<usize> {
+        self.docs.iter().position(|doc| doc.id == doc_id)
+    }
+
+    fn activate_doc_tab(&mut self, doc_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.doc == doc_index && tab.pane == self.focused_pane)
+            .or_else(|| self.tabs.iter().position(|tab| tab.doc == doc_index))
+        else {
+            return;
+        };
+        let pane = self.tabs[index].pane;
+        self.focused_pane = pane;
+        self.set_pane_active(pane, index);
+        self.ensure_document_loaded(doc_index, window, cx);
+        self.focus_tab(index, window, cx);
+        cx.notify();
+    }
+
+    /// Handles one button of the in-app decision dialog. Button indices are
+    /// the order in `DecisionDialog::buttons`; the last button is always the
+    /// cancel/discard path.
+    fn respond_dialog(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        if choice >= dialog.buttons.len() {
+            self.dialog = Some(dialog);
+            return;
+        }
+        match dialog.kind {
+            DialogKind::Unencodable {
+                doc_id,
+                path,
+                encoding,
+                verb,
+                batch,
+            } => match choice {
+                0 => {
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        self.docs[index].encoding = Encoding::Utf8;
+                        self.start_save(
+                            index,
+                            path,
+                            Encoding::Utf8,
+                            false,
+                            verb,
+                            batch,
+                            window,
+                            cx,
+                        );
+                    } else if batch {
+                        self.complete_batch_save(false, cx);
+                    }
+                }
+                1 => {
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        self.start_save(index, path, encoding, true, verb, batch, window, cx);
+                    } else if batch {
+                        self.complete_batch_save(false, cx);
+                    }
+                }
+                _ => {
+                    self.close_after_save = None;
+                    if batch {
+                        self.complete_batch_save(false, cx);
+                    } else {
+                        self.status = "Save cancelled: unmappable characters".into();
+                    }
+                }
+            },
+            DialogKind::SaveFailed { doc_id, error } => {
+                if choice == 0
+                    && let Some(index) = self.doc_index_by_id(doc_id)
+                {
+                    self.activate_doc_tab(index, window, cx);
+                    self.save_active_as(window, cx);
+                } else {
+                    self.status = error;
+                }
+            }
+            DialogKind::ReadOnlySave { doc_id } => {
+                if choice == 0
+                    && let Some(index) = self.doc_index_by_id(doc_id)
+                {
+                    self.activate_doc_tab(index, window, cx);
+                    self.save_active_as(window, cx);
+                }
+            }
+            DialogKind::ExternalChange {
+                doc_id,
+                path,
+                size,
+                modified,
+            } => {
+                if let Some(index) = self.doc_index_by_id(doc_id) {
+                    if choice == 0 {
+                        self.remove_draft(index, cx);
+                        self.queue_external_reload(index, path, cx);
+                    } else {
+                        self.docs[index].size = size;
+                        self.docs[index].modified = modified;
+                    }
+                }
+            }
+            DialogKind::CloseTab { tab_id } => {
+                let index = self.tabs.iter().position(|tab| tab.id == tab_id);
+                match (choice, index) {
+                    (0, Some(index)) => self.close_tab_save(index, window, cx),
+                    (1, Some(index)) => self.finish_close_tab(index, window, cx),
+                    _ => {}
+                }
+            }
+            DialogKind::ReplaceText {
+                doc_id,
+                version,
+                count,
+                sample,
+                new_text,
+            } => match choice {
+                0 => {
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        let Some(model) = self.docs[index].model().cloned() else {
+                            return;
+                        };
+                        if model.read(cx).version() != version {
+                            self.status = "The document changed while preparing the replace".into();
+                        } else {
+                            let old_len = model.read(cx).buffer().len();
+                            match model.update(cx, |model, cx| {
+                                model.edit(vec![(0..old_len, new_text.clone())], cx)
+                            }) {
+                                Ok(_) => {
+                                    self.docs[index].line_count = file::line_count(&new_text);
+                                    if let Some(tab) = self.tabs.iter().find(|tab| tab.doc == index)
+                                        && let Some(editor) = tab.editor.clone()
+                                    {
+                                        window.focus(&editor.focus_handle(cx), cx);
+                                    }
+                                    self.status = format!("Replaced {count} matches");
+                                    self.run_search(cx);
+                                }
+                                Err(err) => self.status = err.to_string(),
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.status = format!("Replace cancelled ({count} matches · first: {sample})");
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    fn dialog_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.dialog.as_ref() else {
+            return false;
+        };
+        let last = dialog.buttons.len().saturating_sub(1);
+        let choice = match key.key.as_str() {
+            "escape" => Some(last),
+            "enter" => Some(0),
+            "1" => Some(0),
+            "2" => Some(1),
+            "3" => Some(2),
+            _ => None,
+        };
+        if let Some(choice) = choice {
+            self.respond_dialog(choice.min(last), window, cx);
+        }
+        true
+    }
+
+    fn show_decision(
+        &mut self,
+        kind: DialogKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        buttons: Vec<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog = Some(DecisionDialog {
+            title: title.into(),
+            message: message.into(),
+            buttons,
+            kind,
+        });
+        cx.notify();
+    }
+
+    /// Saves and closes a dirty tab. Text documents with a path wait for the
+    /// asynchronous save in `finish_save`; other kinds save synchronously.
+    fn close_tab_save(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let doc_index = self.tabs[index].doc;
+        let deferrable = self.docs[doc_index].path.is_some()
+            && self.docs[doc_index].model().is_some()
+            && !self.docs[doc_index].is_hex()
+            && !self.docs[doc_index].is_qem()
+            && !self.docs[doc_index].is_large();
+        let pane = self.tabs[index].pane;
+        self.focused_pane = pane;
+        self.set_pane_active(pane, index);
+        if deferrable {
+            self.close_after_save = Some((self.docs[doc_index].id, self.tabs[index].id));
+            self.save_active(window, cx);
+            return;
+        }
+        self.save_active(window, cx);
+        self.finish_close_tab(index, window, cx);
+    }
+
+    fn queue_external_reload(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.doc == index)
+            && let Some(editor) = tab.editor.clone()
+        {
+            let scroll_y = f32::from(editor.read(cx).scroll_position().y);
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.doc == index) {
+                tab.pending_scroll = Some(scroll_y);
+            }
+        }
+        let doc_id = self.docs[index].id;
+        self.pending_reloads.push((doc_id, path));
+        self.status = "Reloading from disk…".into();
         cx.notify();
     }
 
@@ -11154,6 +11775,54 @@ impl ZPad {
         }
     }
 
+    /// Localizes local images without decoding them on the UI thread. The
+    /// first pass keeps the alt text and queues a background resize; the
+    /// completion bumps the preview revision so the parsed source is rebuilt
+    /// with the cached PNG path.
+    fn preview_localize_images(
+        &mut self,
+        text: &str,
+        base: Option<&Path>,
+        cache_dir: &Path,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mut pending = Vec::new();
+        let prepared = &mut self.prepared_images;
+        let out = localize_markdown_images_resolved(text, base, |path| match prepared.get(path) {
+            Some(PreparedImage::Ready(cached)) => Some(cached.clone()),
+            Some(PreparedImage::Pending) | Some(PreparedImage::Rejected) => None,
+            None => {
+                prepared.insert(path.to_path_buf(), PreparedImage::Pending);
+                pending.push(path.to_path_buf());
+                None
+            }
+        });
+        for path in pending {
+            let cache_dir = cache_dir.to_path_buf();
+            let key = path.clone();
+            let prepare_key = key.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { image_cache::prepare(&prepare_key, &cache_dir) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.prepared_images.insert(
+                        key,
+                        match result {
+                            Some(cached) => PreparedImage::Ready(cached),
+                            None => PreparedImage::Rejected,
+                        },
+                    );
+                    this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        out
+    }
+
     fn markdown_preview(
         &mut self,
         tab_index: usize,
@@ -11217,7 +11886,7 @@ impl ZPad {
                 let raw = model.read(cx).text();
                 let image_cache_dir = self.data_dir.join("images").join("cache");
                 let mut text =
-                    localize_markdown_images(&raw, doc_dir.as_deref(), Some(&image_cache_dir));
+                    self.preview_localize_images(&raw, doc_dir.as_deref(), &image_cache_dir, cx);
                 self.ensure_remote_images(&raw, cx);
                 text = self.localize_remote_images(&text);
                 let markdown = MarkdownString {
@@ -12345,7 +13014,7 @@ impl ZPad {
     fn preview_current_replace(
         &mut self,
         replacement: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
@@ -12459,43 +13128,63 @@ impl ZPad {
         let Some(model) = self.docs[doc_index].model().cloned() else {
             return Err("This document cannot be replaced".into());
         };
-        let text = model.read(cx).text();
-        let (regex, literal) = replace_regex(&query, options)?;
-        let count = regex.find_iter(&text).count();
-        if count == 0 {
-            return Err("No matches in the current file".into());
-        }
-        let sample = regex
-            .find(&text)
-            .map(|found| clip_preview(&text[found.start()..found.end()], 0))
-            .unwrap_or_default();
-        let answer = rfd::MessageDialog::new()
-            .set_title("Replace in current file")
-            .set_description(format!("{count} matches\n\nFirst: {sample}\n\nApply all?",))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .set_level(rfd::MessageLevel::Info)
-            .show();
-        if !matches!(answer, rfd::MessageDialogResult::Yes) {
-            return Err("Replace cancelled".into());
-        }
-        let new_text = replace_text(&regex, &text, &replacement, literal);
-        if new_text == text {
-            return Err("Replacement made no changes".into());
-        }
-        model
-            .update(cx, |model, cx| {
-                model.edit(vec![(0..text.len(), new_text.clone())], cx)
-            })
-            .map_err(|err| err.to_string())?;
-        self.docs[doc_index].line_count = file::line_count(&new_text);
-        if let Some(tab) = self.tabs.iter().find(|tab| tab.doc == doc_index)
-            && let Some(editor) = tab.editor.clone()
-        {
-            window.focus(&editor.focus_handle(cx), cx);
-        }
-        self.status = format!("Replaced {count} matches");
+        let snapshot = model.read(cx).buffer().snapshot();
+        let version = model.read(cx).version();
+        let doc_id = self.docs[doc_index].id;
+        let query_for_worker = query.clone();
+        let replacement_for_worker = replacement.clone();
+        self.status = "Preparing replace…".into();
         cx.notify();
-        self.run_search(cx);
+        cx.spawn(async move |this, cx| {
+            let computed = cx
+                .background_executor()
+                .spawn(async move {
+                    compute_text_replace(
+                        snapshot,
+                        &query_for_worker,
+                        &replacement_for_worker,
+                        options,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match computed {
+                    Ok(computed) => {
+                        let still_same = this
+                            .docs
+                            .iter()
+                            .position(|doc| doc.id == doc_id)
+                            .and_then(|index| this.docs[index].model())
+                            .map(|model| model.read(cx).version() == version)
+                            .unwrap_or(false);
+                        if !still_same {
+                            this.status = "The document changed while preparing the replace".into();
+                        } else {
+                            let sample = computed.sample;
+                            this.show_decision(
+                                DialogKind::ReplaceText {
+                                    doc_id,
+                                    version,
+                                    count: computed.count,
+                                    sample: sample.clone(),
+                                    new_text: computed.new_text,
+                                },
+                                "Replace in current file",
+                                format!(
+                                    "{} matches\n\nFirst: {sample}\n\nApply all?",
+                                    computed.count
+                                ),
+                                vec!["Replace", "Cancel"],
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => this.status = err,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         Ok(())
     }
 
@@ -13210,9 +13899,19 @@ impl ZPad {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let updated = this.update(cx, |this, cx| {
+                let docs = this.update(cx, |this, cx| {
                     this.refresh_docs_watch(cx);
-                    this.check_external_changes(cx);
+                    this.watched_docs()
+                });
+                let Ok(docs) = docs else {
+                    break;
+                };
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move { stat_changed_docs(docs) })
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    this.apply_external_changes(changed, cx);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -13223,22 +13922,29 @@ impl ZPad {
         .detach();
     }
 
-    fn check_external_changes(&mut self, cx: &mut Context<Self>) {
-        for index in 0..self.docs.len() {
-            // A pending document has no metadata yet; the worker's result
-            // records the fresh mtime/size when it installs.
+    /// Metadata for every document the external-change loop should stat.
+    fn watched_docs(&self) -> Vec<(u64, PathBuf, u64, SystemTime)> {
+        self.docs
+            .iter()
+            .filter(|doc| !doc.is_pending() && !doc.is_deferred())
+            .filter_map(|doc| {
+                doc.path
+                    .clone()
+                    .map(|path| (doc.id, path, doc.size, doc.modified))
+            })
+            .collect()
+    }
+
+    fn apply_external_changes(
+        &mut self,
+        changed: Vec<(u64, PathBuf, u64, SystemTime)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (doc_id, path, size, modified) in changed {
+            let Some(index) = self.doc_index_by_id(doc_id) else {
+                continue;
+            };
             if self.docs[index].is_pending() || self.docs[index].is_deferred() {
-                continue;
-            }
-            let Some(path) = self.docs[index].path.clone() else {
-                continue;
-            };
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            let size = meta.len();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if size == self.docs[index].size && modified == self.docs[index].modified {
                 continue;
             }
             let dirty = self.doc_is_dirty(&self.docs[index], cx);
@@ -13246,22 +13952,38 @@ impl ZPad {
                 self.reload_external(index, cx);
                 continue;
             }
-            let answer = rfd::MessageDialog::new()
-                .set_title("File changed on disk")
-                .set_description(format!(
+            self.show_decision(
+                DialogKind::ExternalChange {
+                    doc_id,
+                    path: path.clone(),
+                    size,
+                    modified,
+                },
+                "File changed on disk",
+                format!(
                     "{} was changed by another program.\nReload it and discard your changes?",
                     path.display()
-                ))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .set_level(rfd::MessageLevel::Warning)
-                .show();
-            if matches!(answer, rfd::MessageDialogResult::Yes) {
-                self.reload_external(index, cx);
-            } else {
-                self.docs[index].size = size;
-                self.docs[index].modified = modified;
-            }
+                ),
+                vec!["Reload", "Keep"],
+                cx,
+            );
         }
+    }
+
+    /// One-off check used when the window becomes active again.
+    fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        let docs = self.watched_docs();
+        cx.spawn(async move |this, cx| {
+            let changed = cx
+                .background_executor()
+                .spawn(async move { stat_changed_docs(docs) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apply_external_changes(changed, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reload_external(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -13388,32 +14110,9 @@ impl ZPad {
             cx.notify();
             return;
         }
-        match file::open(&path, self.settings.large_file_mb) {
-            Ok(opened) => {
-                let encoding = opened.encoding;
-                let size = opened.size;
-                let line_count = opened.line_count;
-                let modified = opened.modified;
-                let text = opened.text;
-                let Some(model) = self.docs[index].model.clone() else {
-                    return;
-                };
-                self.docs[index].suppress_edit_events = true;
-                model.update(cx, |model, cx| model.set_value(&text, cx));
-                self.docs[index].suppress_edit_events = false;
-                let doc = &mut self.docs[index];
-                doc.encoding = encoding;
-                doc.size = size;
-                doc.line_count = line_count;
-                doc.modified = modified;
-                doc.saved_version = model.read(cx).version();
-                doc.draft_dirty = false;
-                doc.autosave_conflict = false;
-                self.remove_draft(index, cx);
-                self.status = "Reloaded from disk".into();
-            }
-            Err(err) => self.status = err.to_string(),
-        }
+        // Read and decode on the open worker; the old model is replaced when
+        // the result installs.
+        self.queue_external_reload(index, path, cx);
     }
 
     fn start_instance_listener(&mut self, cx: &mut Context<Self>) {
@@ -13817,6 +14516,19 @@ impl Render for ZPad {
                 );
             });
         }
+        if self.startup_gate {
+            // Opens queued during construction (session restore and CLI
+            // files) start after the first presented frame, so decoding does
+            // not compete with GPUI/wgpu initialization.
+            self.startup_gate = false;
+            let queued = std::mem::take(&mut self.startup_queue);
+            if !queued.is_empty() {
+                let view = cx.entity();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |this, cx| this.start_queued_opens(queued, window, cx));
+                });
+            }
+        }
         if self.startup_maintenance {
             self.startup_maintenance = false;
             let image_cache_dir = self.data_dir.join("images").join("cache");
@@ -13832,6 +14544,25 @@ impl Render for ZPad {
             self.snippet_needs_save = false;
             if let Err(err) = self.snippet_store.save() {
                 tracing::warn!(%err, "save starter snippets");
+            }
+        }
+        if !self.pending_reloads.is_empty() {
+            let reloads = std::mem::take(&mut self.pending_reloads);
+            for (doc_id, path) in reloads {
+                let Some(index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
+                    continue;
+                };
+                if self.docs[index].pending.is_some() {
+                    continue;
+                }
+                let generation = self.next_open;
+                self.next_open += 1;
+                self.docs[index].pending = Some(PendingOpen {
+                    generation,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                });
+                self.docs[index].deferred = false;
+                self.start_open(index, path, false, true, window, cx);
             }
         }
         let forwarded = std::mem::take(&mut self.pending_instance_paths);
@@ -13893,7 +14624,7 @@ impl Render for ZPad {
         let split = self.split;
         let secondary = self.secondary;
         let split_ratio = self.split_ratio;
-        let palette_commands = self.filtered_commands();
+        let palette_commands = self.cached_commands();
         let quick_results = if self.quick_open {
             self.quick_results.clone()
         } else {
@@ -14000,61 +14731,9 @@ impl Render for ZPad {
             .as_ref()
             .map(|rename| (rename.path.clone(), rename.display()));
         let workspace_rows = if sidebar_open && sidebar_tab == SidebarTab::Workspace {
-            self.workspace_tree
-                .as_mut()
-                .map(|tree| {
-                    let mut rows = Vec::new();
-                    let root = tree.root().to_path_buf();
-                    collect_tree_rows(
-                        tree,
-                        &root,
-                        0,
-                        &self.open_folders,
-                        &self.tree_selection,
-                        rename_info
-                            .as_ref()
-                            .map(|(path, value)| (path.as_path(), value.as_str())),
-                        &mut rows,
-                    );
-                    if !self.tree_filter.is_empty() {
-                        let filter = self.tree_filter.to_lowercase();
-                        let matches = |name: &str| {
-                            if filter.contains('*') || filter.contains('?') {
-                                wildcard_match(&filter, name)
-                            } else {
-                                name.to_lowercase().contains(&filter)
-                            }
-                        };
-                        let matching: Vec<PathBuf> = rows
-                            .iter()
-                            .filter(|row| !row.is_dir && matches(&row.name))
-                            .map(|row| row.path.clone())
-                            .collect();
-                        let mut keep_dirs = HashSet::new();
-                        for path in &matching {
-                            let mut parent = path.parent();
-                            while let Some(dir) = parent {
-                                if !dir.starts_with(&root) {
-                                    break;
-                                }
-                                keep_dirs.insert(dir.to_path_buf());
-                                parent = dir.parent();
-                            }
-                        }
-                        let matching: HashSet<PathBuf> = matching.into_iter().collect();
-                        rows.retain(|row| {
-                            if row.is_dir {
-                                keep_dirs.contains(&row.path)
-                            } else {
-                                matching.contains(&row.path)
-                            }
-                        });
-                    }
-                    rows
-                })
-                .unwrap_or_default()
+            self.cached_workspace_rows(rename_info.as_ref())
         } else {
-            Vec::new()
+            Rc::new(Vec::new())
         };
         self.tree_visible = workspace_rows.iter().map(|row| row.path.clone()).collect();
         let status = if !self.status.is_empty() {
@@ -14416,7 +15095,7 @@ impl Render for ZPad {
                             sidebar_tab,
                             workspace.as_ref(),
                             &open_docs,
-                            &workspace_rows,
+                            workspace_rows.as_slice(),
                             &self.tree_selection,
                             self.focused_index()
                                 .map(|index| (index, self.tabs[index].code_outline.as_slice())),
@@ -15064,6 +15743,18 @@ impl Render for ZPad {
                     ))
                 },
             )
+            .when_some(self.dialog.as_ref(), |el, dialog| {
+                el.child(decision_overlay(
+                    dialog,
+                    t.surface,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    t.surface_hover,
+                    t.accent,
+                    cx,
+                ))
+            })
             .when_some(
                 self.prompt.as_ref().map(|prompt| Prompt {
                     kind: match &prompt.kind {
@@ -16127,7 +16818,25 @@ fn download_remote_image(url: &str, cache_dir: &Path) -> Option<PathBuf> {
 /// keep spaces and parentheses in the path. Missing files, files over
 /// 10 MB and images over 24 MP keep their original link, so the renderer
 /// shows the alt text.
+#[cfg(test)]
 fn localize_markdown_images(text: &str, base: Option<&Path>, cache_dir: Option<&Path>) -> String {
+    localize_markdown_images_resolved(text, base, |path| {
+        Some(
+            cache_dir
+                .and_then(|dir| image_cache::prepare(path, dir))
+                .unwrap_or_else(|| path.to_path_buf()),
+        )
+    })
+}
+
+/// Shared image localization. `display` decides what the renderer should load:
+/// a prepared/cached path, the original path, or `None` to keep the alt text
+/// while a background preparation runs.
+fn localize_markdown_images_resolved(
+    text: &str,
+    base: Option<&Path>,
+    mut display: impl FnMut(&Path) -> Option<PathBuf>,
+) -> String {
     let regex = markdown_image_regex();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -16180,10 +16889,10 @@ fn localize_markdown_images(text: &str, base: Option<&Path>, cache_dir: Option<&
             out.push_str(whole.as_str());
             continue;
         }
-        let display_path = cache_dir
-            .and_then(|dir| image_cache::prepare(&path, dir))
-            .unwrap_or_else(|| path.clone());
-        out.push_str(&format!("![{alt}](<{}>)", display_path.display()));
+        match display(&path) {
+            Some(display_path) => out.push_str(&format!("![{alt}](<{}>)", display_path.display())),
+            None => out.push_str(&format!("![{alt}](zpad-remote-image)")),
+        }
     }
     out.push_str(&text[last..]);
     out
@@ -16267,7 +16976,12 @@ fn open_legacy(job: &OpenJob, path: PathBuf) -> OpenOutcome {
             }
             // Build the rope here rather than on the UI thread; the model
             // wraps this buffer when the document is installed.
-            let mixed_eol = mixed_line_endings(&opened.text);
+            let (line_count, mixed_eol) = if matches!(draft, DraftUse::Applied(_)) {
+                let stats = file::line_stats(&opened.text);
+                (stats.lines, stats.mixed())
+            } else {
+                (opened.line_count, opened.mixed_eol)
+            };
             let buffer = gpui_monaco::text::Buffer::new(&opened.text);
             OpenOutcome::Text {
                 prepared: PreparedText {
@@ -16277,7 +16991,7 @@ fn open_legacy(job: &OpenJob, path: PathBuf) -> OpenOutcome {
                     size: opened.size,
                     modified: opened.modified,
                     read_only: opened.read_only,
-                    line_count: opened.line_count,
+                    line_count,
                     mixed_eol,
                     draft,
                 },
@@ -16634,6 +17348,41 @@ fn replace_text(regex: &regex::Regex, text: &str, replacement: &str, literal: bo
     } else {
         regex.replace_all(text, replacement).into_owned()
     }
+}
+
+struct ReplaceComputation {
+    count: usize,
+    sample: String,
+    new_text: String,
+}
+
+/// Counts matches and builds the replaced text on the worker. The UI keeps a
+/// model snapshot only; the final `model.edit` is the one unavoidable UI step.
+fn compute_text_replace(
+    snapshot: gpui_monaco::text::BufferSnapshot,
+    query: &str,
+    replacement: &str,
+    options: search::SearchOptions,
+) -> Result<ReplaceComputation, String> {
+    let text = snapshot.to_string();
+    let (regex, literal) = replace_regex(query, options)?;
+    let count = regex.find_iter(&text).count();
+    if count == 0 {
+        return Err("No matches in the current file".into());
+    }
+    let sample = regex
+        .find(&text)
+        .map(|found| clip_preview(&text[found.start()..found.end()], 0))
+        .unwrap_or_default();
+    let new_text = replace_text(&regex, &text, replacement, literal);
+    if new_text == text {
+        return Err("Replacement made no changes".into());
+    }
+    Ok(ReplaceComputation {
+        count,
+        sample,
+        new_text,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20368,6 +21117,80 @@ fn menu_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn decision_overlay(
+    dialog: &DecisionDialog,
+    surface: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    hover: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let mut actions = div().flex().justify_end().gap(px(6.));
+    for (index, label) in dialog.buttons.iter().enumerate() {
+        let primary = index == 0;
+        let hover_bg = if primary { accent } else { border };
+        actions = actions.child(
+            div()
+                .id(("decision-button", index))
+                .h(px(26.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .when(primary, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                .when(!primary, |el| el.bg(rgba(hover)).text_color(rgba(text)))
+                .hover(move |style| style.bg(rgba(hover_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.respond_dialog(index, window, cx);
+                }))
+                .child(*label),
+        );
+    }
+    div()
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .child(
+            div()
+                .w(px(460.))
+                .max_h(px(420.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(rgba(text))
+                        .child(dialog.title.clone()),
+                )
+                .child(
+                    div()
+                        .id("decision-message")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .text_size(px(12.))
+                        .text_color(rgba(muted))
+                        .child(dialog.message.clone()),
+                )
+                .child(actions),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prompt_overlay(
     prompt: &Prompt,
     replace_history: &[String],
@@ -21056,39 +21879,35 @@ fn hex_encoding_menu_overlay(
         .child(panel)
 }
 
-fn mixed_line_endings(text: &str) -> Option<&'static str> {
-    let bytes = text.as_bytes();
-    let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
-                crlf += 1;
-                index += 2;
-            }
-            b'\r' => {
-                cr += 1;
-                index += 1;
-            }
-            b'\n' => {
-                lf += 1;
-                index += 1;
-            }
-            _ => index += 1,
+/// Stats the watched documents off the UI thread and returns only those
+/// whose size or modification time changed.
+fn stat_changed_docs(
+    docs: Vec<(u64, PathBuf, u64, SystemTime)>,
+) -> Vec<(u64, PathBuf, u64, SystemTime)> {
+    let mut changed = Vec::new();
+    for (doc_id, path, size, modified) in docs {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let new_size = meta.len();
+        let new_modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if new_size != size || new_modified != modified {
+            changed.push((doc_id, path, new_size, new_modified));
         }
     }
-    let styles = usize::from(crlf > 0) + usize::from(lf > 0) + usize::from(cr > 0);
-    if styles <= 1 {
-        return None;
-    }
-    let dominant = if crlf >= lf && crlf >= cr {
-        "CRLF"
-    } else if lf >= cr {
-        "LF"
-    } else {
-        "CR"
-    };
-    Some(dominant)
+    changed
+}
+
+/// Copies a large view's UTF-8 snapshot to `dest` through the atomic writer.
+fn copy_file_atomic(source: &Path, dest: &Path) -> Result<u64, String> {
+    let mut input = std::fs::File::open(source).map_err(|err| err.to_string())?;
+    let mut total = 0u64;
+    atomic::write_atomic_with(dest, 0o644, |out| {
+        total = std::io::copy(&mut input, out)?;
+        Ok(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(total)
 }
 
 fn clip_text(text: &str, max_chars: usize) -> String {
@@ -22985,6 +23804,10 @@ fn main() {
             );
             let keys = view.clone();
             cx.intercept_keystrokes(move |event, window, cx| {
+                if keys.update(cx, |this, cx| this.dialog_key(&event.keystroke, window, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if keys.update(cx, |this, cx| {
                     this.shortcut_record_key(&event.keystroke, cx)
                 }) {
@@ -23949,6 +24772,48 @@ mod tests {
             text.chars().filter(|ch| !ch.is_whitespace()).count()
         );
         assert_eq!(bytes, text.len() as u64);
+    }
+
+    #[test]
+    fn text_replace_computation_matches_expected_output() {
+        let buffer = gpui_monaco::text::Buffer::new("a foo b foo");
+        let computed = compute_text_replace(
+            buffer.snapshot(),
+            "foo",
+            "x",
+            search::SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(computed.count, 2);
+        assert_eq!(computed.new_text, "a x b x");
+        assert!(computed.sample.contains("foo"));
+    }
+
+    #[test]
+    fn external_stat_reports_only_changed_documents() {
+        let dir = scratch_dir("stat-docs");
+        let path = dir.join("watched.txt");
+        std::fs::write(&path, "one").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let docs = vec![(7u64, path.clone(), meta.len(), meta.modified().unwrap())];
+        assert!(stat_changed_docs(docs.clone()).is_empty());
+        std::fs::write(&path, "two longer").unwrap();
+        let changed = stat_changed_docs(docs);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_copy_is_complete_and_atomic() {
+        let dir = scratch_dir("large-copy");
+        let source = dir.join("source.txt");
+        let dest = dir.join("copy.txt");
+        std::fs::write(&source, "payload\n").unwrap();
+        let bytes = copy_file_atomic(&source, &dest).unwrap();
+        assert_eq!(bytes, 8);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"payload\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {

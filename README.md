@@ -213,16 +213,23 @@ The current shell has:
 Opening is asynchronous: the tab appears immediately and a background
 worker performs metadata, encoding detection, decoding, rope construction or
 the large-file UTF-8 transcode; closing the tab cancels the remaining work.
-Non-active session tabs are deferred until first activated, so startup reads
-one file per pane rather than every restored tab. Settings, session, draft,
-auto-save and manual-save writes run on a persistence thread; auto-save
-re-checks size/mtime there so a queued write cannot overwrite an external
-change. Search results are virtualized, the statistics panel counts off the
-render path, Markdown previews cache their parsed AST, and text search runs on
-a model snapshot instead of exporting a copy on the UI thread. Each install
-logs `opened … document` with `elapsed_ms` (Time-To-Fully-Ready), `first
-present` follows the first painted frame, and render p50/p95/max is logged
-periodically. See [`docs/decisions.md`](docs/decisions.md).
+The large-file view threshold is aligned with the read-only threshold
+(default 20 MB), and the virtual view can save an atomic UTF-8 copy of its
+snapshot. Opens are capped at three concurrent decodes, and session/CLI opens
+start after the first presented frame. Non-active session tabs are deferred
+until first activated. Settings, session, draft, auto-save, manual-save and
+Save All writes run on a persistence thread; auto-save re-checks size/mtime
+there so a queued write cannot overwrite an external change. Search results
+are virtualized, the statistics panel counts off the render path, Markdown
+previews cache their parsed AST and prepare local images in the background,
+current-file replace computes off the UI thread, and text search runs on a
+model snapshot. Editing coalesces shell re-renders over 120 ms, external
+changes are statted off the UI thread and reload through the open executor,
+sidebar/command rows are cached, and confirmation dialogs are in-app modals.
+Each install logs `opened … document` with `elapsed_ms`
+(Time-To-Fully-Ready), `first present` follows the first painted frame, and
+render p50/p95/max is logged periodically. See
+[`docs/decisions.md`](docs/decisions.md).
 
 The remaining parity work is tracked in
 [`docs/parity.md`](docs/parity.md): full i18n, the ImgURL uploader,

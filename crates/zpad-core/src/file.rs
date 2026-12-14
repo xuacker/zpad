@@ -23,6 +23,36 @@ pub struct OpenedFile {
     pub modified: SystemTime,
     pub read_only: bool,
     pub line_count: usize,
+    /// The dominant ending when the file mixes LF/CRLF/CR, for the status
+    /// bar warning; computed in the same pass as `line_count`.
+    pub mixed_eol: Option<&'static str>,
+}
+
+/// One-pass line and line-ending statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineStats {
+    pub lines: usize,
+    pub lf: usize,
+    pub crlf: usize,
+    pub cr: usize,
+}
+
+impl LineStats {
+    /// The dominant ending when more than one style is present.
+    pub fn mixed(&self) -> Option<&'static str> {
+        let styles =
+            usize::from(self.crlf > 0) + usize::from(self.lf > 0) + usize::from(self.cr > 0);
+        if styles <= 1 {
+            return None;
+        }
+        Some(if self.crlf >= self.lf && self.crlf >= self.cr {
+            "CRLF"
+        } else if self.lf >= self.cr {
+            "LF"
+        } else {
+            "CR"
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -118,7 +148,9 @@ fn finish_open(
     meta: fs::Metadata,
     large_file_mb: u32,
 ) -> OpenedFile {
-    let line_count = line_count(&text);
+    let stats = line_stats(&text);
+    let line_count = stats.lines;
+    let mixed_eol = stats.mixed();
     let read_only = meta.len() > settings::max_file_bytes(large_file_mb) || line_count > MAX_LINES;
     OpenedFile {
         path,
@@ -128,6 +160,7 @@ fn finish_open(
         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         read_only,
         line_count,
+        mixed_eol,
     }
 }
 
@@ -171,29 +204,45 @@ pub fn save(path: &Path, text: &str, encoding: Encoding) -> Result<u64> {
 /// The line count ZPad uses for its limits: the editor's last synthetic
 /// empty line after a trailing newline does not count.
 pub fn line_count(text: &str) -> usize {
+    line_stats(text).lines
+}
+
+/// Counts lines and each ending style in one pass. Callers that need the
+/// mixed-ending warning avoid scanning the text a second time.
+pub fn line_stats(text: &str) -> LineStats {
     if text.is_empty() {
-        return 0;
+        return LineStats::default();
     }
     let bytes = text.as_bytes();
-    let mut lines = 1usize;
+    let mut stats = LineStats {
+        lines: 1,
+        ..Default::default()
+    };
     let mut index = 0usize;
     while index < bytes.len() {
         match bytes[index] {
-            b'\r' => {
-                lines += 1;
-                if bytes.get(index + 1) == Some(&b'\n') {
-                    index += 1;
-                }
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                stats.crlf += 1;
+                stats.lines += 1;
+                index += 2;
+                continue;
             }
-            b'\n' => lines += 1,
+            b'\r' => {
+                stats.cr += 1;
+                stats.lines += 1;
+            }
+            b'\n' => {
+                stats.lf += 1;
+                stats.lines += 1;
+            }
             _ => {}
         }
         index += 1;
     }
-    if (text.ends_with('\n') || text.ends_with('\r')) && lines > 1 {
-        lines -= 1;
+    if (text.ends_with('\n') || text.ends_with('\r')) && stats.lines > 1 {
+        stats.lines -= 1;
     }
-    lines
+    stats
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, OpenError> {
@@ -226,6 +275,19 @@ pub fn ensure_encodable(text: &str, encoding: Encoding) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_stats_match_the_old_line_count_and_report_mixing() {
+        assert_eq!(line_count(""), 0);
+        assert_eq!(line_count("a\n"), 1);
+        assert_eq!(line_count("\r\n"), 1);
+        assert_eq!(line_stats("a\nb\r\nc\rd").lines, 4);
+        assert_eq!(line_stats("a\nb\r\nc\rd").mixed(), Some("CRLF"));
+        assert_eq!(line_stats("a\r\nb\r\n").mixed(), None);
+        assert_eq!(line_stats("a\nb\rc\r\n").lf, 1);
+        assert_eq!(line_stats("a\nb\rc\r\n").cr, 1);
+        assert_eq!(line_stats("a\nb\rc\r\n").crlf, 1);
+    }
 
     #[test]
     fn opens_and_saves_utf8() {

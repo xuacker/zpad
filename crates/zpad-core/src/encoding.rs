@@ -181,16 +181,22 @@ pub fn detect(data: &[u8]) -> Result<Encoding, DecodeError> {
     detect_inner(data, false).map(|(kind, _)| kind)
 }
 
-/// The largest window used to compare GB18030 and BIG5 script bias. The
-/// overlapping byte space is decided on this sample so a 50 MB GBK log does
-/// not require a second and third full-file decode just to classify it.
-const LEGACY_SAMPLE_BYTES: usize = 1 << 20;
+/// The largest window used to compare GB18030 and BIG5 script bias and to
+/// feed the statistical detector. It starts at the first high byte so a long
+/// ASCII header cannot hide the legacy content, and it stays small because
+/// chardetng is the slowest step of detection on ambiguous text.
+const LEGACY_SAMPLE_BYTES: usize = 256 * 1024;
 
 fn legacy_sample(data: &[u8]) -> &[u8] {
     if data.len() <= LEGACY_SAMPLE_BYTES {
         return data;
     }
-    trim_incomplete_legacy(&data[..LEGACY_SAMPLE_BYTES])
+    let start = data
+        .iter()
+        .position(|byte| *byte >= 0x80)
+        .unwrap_or(data.len());
+    let end = (start + LEGACY_SAMPLE_BYTES).min(data.len());
+    trim_incomplete_legacy(&data[start..end])
 }
 
 /// Shared detection. With `keep_gb` the GB18030 decode is returned so
@@ -301,6 +307,9 @@ pub fn detect_sample(sample: &[u8]) -> Result<Encoding, DecodeError> {
         return Ok(kind);
     }
     let sample = trim_incomplete_legacy(sample);
+    // The statistical tie-break only needs a representative window; see
+    // `legacy_sample`. Decoding and script bias still use the full sample.
+    let legacy_window = legacy_sample(sample);
     let (gb_text, gb_errors) = GB18030.decode_without_bom_handling(sample);
     if !gb_errors {
         let (big5_text, big5_errors) = BIG5.decode_without_bom_handling(sample);
@@ -312,11 +321,11 @@ pub fn detect_sample(sample: &[u8]) -> Result<Encoding, DecodeError> {
         if !big5_errors
             && gb_bias.abs() <= 2
             && big5_bias.abs() <= 2
-            && chardet_legacy(sample) == Some(Encoding::Big5)
+            && chardet_legacy(legacy_window) == Some(Encoding::Big5)
         {
             return Ok(Encoding::Big5);
         }
-        if let Some(kind) = japanese_korean_script(sample) {
+        if let Some(kind) = japanese_korean_script(legacy_window) {
             return Ok(kind);
         }
         return Ok(Encoding::Gb18030);
@@ -325,7 +334,7 @@ pub fn detect_sample(sample: &[u8]) -> Result<Encoding, DecodeError> {
     if !big5_errors {
         return Ok(Encoding::Big5);
     }
-    if let Some(kind) = japanese_korean_script(sample) {
+    if let Some(kind) = japanese_korean_script(legacy_window) {
         return Ok(kind);
     }
     if let Some(kind) = latin1_fallback(sample) {
@@ -560,27 +569,60 @@ pub fn detect_and_decode(data: &[u8]) -> Result<(String, Encoding), DecodeError>
 /// returned `String` instead of being copied, and the GB18030 candidate is
 /// reused instead of decoding the same bytes a second time.
 pub fn detect_and_decode_owned(data: Vec<u8>) -> Result<(String, Encoding), DecodeError> {
-    let (kind, gb_text) = detect_inner(&data, true)?;
-    if kind == Encoding::Gb18030
-        && let Some(text) = gb_text
-    {
-        return Ok((text, kind));
+    // BOMs are unambiguous.
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok((decode_owned(data, Encoding::Utf8Bom)?, Encoding::Utf8Bom));
     }
-    if kind == Encoding::Big5 {
-        // The traditional-script bias was judged on a sample; validate the
-        // full decode and fall back to GB18030 when the sample misled us.
-        match decode(&data, Encoding::Big5) {
-            Ok(text) => return Ok((text, Encoding::Big5)),
-            Err(err) => {
-                if let Ok(text) = decode_owned(data, Encoding::Gb18030) {
-                    return Ok((text, Encoding::Gb18030));
-                }
-                return Err(err);
+    if data.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return Ok((decode_owned(data, Encoding::Utf32Le)?, Encoding::Utf32Le));
+    }
+    if data.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return Ok((decode_owned(data, Encoding::Utf32Be)?, Encoding::Utf32Be));
+    }
+    if data.starts_with(&[0xFF, 0xFE]) {
+        return Ok((decode_owned(data, Encoding::Utf16Le)?, Encoding::Utf16Le));
+    }
+    if data.starts_with(&[0xFE, 0xFF]) {
+        return Ok((decode_owned(data, Encoding::Utf16Be)?, Encoding::Utf16Be));
+    }
+    // No-BOM UTF-16/32 must be recognized before the UTF-8 attempt: their
+    // ASCII text is valid UTF-8 with NUL bytes.
+    if let Some(kind) = utf32_without_bom(&data) {
+        return Ok((decode_owned(data, kind)?, kind));
+    }
+    if let Some(kind) = utf16_without_bom(&data) {
+        return Ok((decode_owned(data, kind)?, kind));
+    }
+    // One validation pass: `String::from_utf8` both validates and takes
+    // ownership. The previous `detect` + `decode_owned` path validated the
+    // whole buffer twice for every UTF-8 file.
+    match String::from_utf8(data) {
+        Ok(text) => Ok((text, Encoding::Utf8)),
+        Err(err) => {
+            let data = err.into_bytes();
+            let (kind, gb_text) = detect_inner(&data, true)?;
+            if kind == Encoding::Gb18030
+                && let Some(text) = gb_text
+            {
+                return Ok((text, kind));
             }
+            if kind == Encoding::Big5 {
+                // The traditional-script bias was judged on a sample; validate the
+                // full decode and fall back to GB18030 when the sample misled us.
+                match decode(&data, Encoding::Big5) {
+                    Ok(text) => return Ok((text, Encoding::Big5)),
+                    Err(err) => {
+                        if let Ok(text) = decode_owned(data, Encoding::Gb18030) {
+                            return Ok((text, Encoding::Gb18030));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let text = decode_owned(data, kind)?;
+            Ok((text, kind))
         }
     }
-    let text = decode_owned(data, kind)?;
-    Ok((text, kind))
 }
 
 /// Decodes bytes known to be in `kind` (the "reopen with encoding" path).
@@ -1028,6 +1070,23 @@ mod tests {
     }
 
     #[test]
+    fn owned_detection_checks_utf16_before_utf8() {
+        // UTF-16LE ASCII is valid UTF-8 (NUL is a valid scalar), so the
+        // no-BOM heuristic must win before the fast UTF-8 path.
+        let utf16: Vec<u8> = "hello"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let (text, kind) = detect_and_decode_owned(utf16).unwrap();
+        assert_eq!(kind, Encoding::Utf16Le);
+        assert_eq!(text, "hello");
+
+        let (text, kind) = detect_and_decode_owned(b"hello".to_vec()).unwrap();
+        assert_eq!(kind, Encoding::Utf8);
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
     fn detects_boms() {
         assert_eq!(
             detect(&[0xEF, 0xBB, 0xBF, b'a']).unwrap(),
@@ -1172,6 +1231,16 @@ mod tests {
         assert_eq!(chardet_legacy(&simplified), Some(Encoding::Gb18030));
         let traditional = encode("繁體中文 BIG5 檔案，一般內容測試\n", Encoding::Big5).unwrap();
         assert_eq!(chardet_legacy(&traditional), Some(Encoding::Big5));
+    }
+
+    #[test]
+    fn large_ascii_prefix_keeps_traditional_script_visible() {
+        // The statistical window starts at the first high byte, so a long
+        // ASCII header cannot push the BIG5 content out of it.
+        let mut sample = vec![b'a'; 300 * 1024];
+        let traditional = "繁體中文測試臺灣檔案。".repeat(4096);
+        sample.extend_from_slice(&encode(&traditional, Encoding::Big5).unwrap());
+        assert_eq!(detect_sample(&sample).unwrap(), Encoding::Big5);
     }
 
     #[test]

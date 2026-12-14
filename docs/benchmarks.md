@@ -283,8 +283,29 @@ Debug-build figures on the fixtures used above (absolute from process start,
 so they include GPUI/wgpu startup; the first run after a rebuild also pays
 the driver shader compile): 60 MB UTF-8 large view ready at 477 ms with its
 index at 543 ms; 55 MB GBK transcoded through the UTF-8 cache and ready at
-1.56 s (index 1.63 s); a 9-byte binary hex view ready at 405 ms. Release
-figures still need to be recorded for this metric.
+1.56 s (index 1.63 s); a 9-byte binary hex view ready at 405 ms.
+
+Release figures, same fixtures and isolated data directories. Each case was
+run two or three times after the shader-compile run; ranges are min–max.
+`Opened` is Time-To-Fully-Ready; `Index` is the background line index. The
+1 GiB case raises `hugeFileMb` to 64 GiB in `settings.json` so the file takes
+the read-only mmap view instead of the Qem editor.
+
+| Case | First present | Opened | Index ready | RSS at open |
+| --- | --- | --- | --- | --- |
+| Small Go file | 281–305 ms | 318–344 ms | — | 115–118 MB |
+| 25 MB / 330k lines | 243–277 ms | 358–360 ms | 371–395 ms | 112 MB |
+| 60 MB / 1M lines | 272–273 ms | 354–377 ms | 378–454 ms | 148 MB |
+| 55 MB GBK, cold transcode | 222–240 ms | 675–678 ms | 737–749 ms | 167 MB |
+| 55 MB GBK, warm UTF-8 cache | 271–281 ms | 607–818 ms | 683–886 ms | 167 MB |
+| 9-byte binary (hex view) | 270–275 ms | 287–317 ms | — | 82 MB |
+| 1 GiB / 17.3M lines (mmap) | 219–249 ms | 319–342 ms | 621–641 ms | 1.14 GB |
+
+The GBK cold open dropped from 1.34 s to 0.68 s after the legacy-detection
+window change (see `decisions.md`): chardetng now sees 256 KiB instead of a
+full megabyte. The 1 GiB index is 621–641 ms warm and 1.73 s on the first,
+page-cache-cold run.
+
 
 ## Presentation and frame time
 
