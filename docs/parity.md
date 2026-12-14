@@ -355,6 +355,12 @@ means not started. Build from Linux first.
       palette and application menu: sort asc/desc, delete duplicate lines,
       join, trim trailing whitespace, delete/move/copy lines, and
       upper/lower/title case. The engine action supplies one undo entry.
+- [x] Text drag-and-drop is disabled in the editor: a press-and-drag inside
+      an existing selection starts a new selection instead of leaving the old
+      selection highlighted while the pointer moves. This fixes the
+      "highlight ahead of the cursor" selection artifact. Automatic word and
+      occurrence highlights are off; only explicit Select Next/All
+      Occurrences commands highlight matches.
 - [x] Block selection mode (`Ctrl+Shift+B`): `Ctrl+click` still adds a
       cursor, while `Ctrl+drag` selects a rectangle from the press point;
       `Ctrl+Shift+drag` and middle-drag keep their existing column-selection

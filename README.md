@@ -80,6 +80,11 @@ The current shell has:
 - Optional auto-save after 1.2 s of idle editing. It skips read-only, large
   and untitled documents, pauses on external metadata conflicts and writes
   atomically through the same path as manual saves.
+- Dragging in the editor always creates a new selection, even when the press
+  starts inside an existing selection. Text drag-and-drop is disabled so it
+  cannot leave the old selection highlighted under the pointer. Clicking a
+  word does not highlight it or its occurrences automatically; the explicit
+  Select Next/All Occurrences commands remain available.
 - Block selection mode (`Ctrl+Shift+B`) turns `Ctrl+drag` into a rectangular
   block selection; typing, delete, copy/cut/paste, Insert at Left/Append at
   Right and indent/outdent work across its rows. `Esc` exits the mode and

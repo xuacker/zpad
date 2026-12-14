@@ -182,7 +182,15 @@ fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> Ed
         } else {
             MultiCursorModifier::Alt
         },
+        // ZPad treats every drag in the text as a selection gesture. Monaco's
+        // text drag-and-drop would otherwise keep an existing selection alive
+        // when the drag starts inside it.
+        drag_and_drop: false,
         column_selection: settings.column_selection,
+        // Clicking a word must not highlight the word or its occurrences;
+        // ZPad's explicit select-next-occurrence commands stay available.
+        occurrences_highlight: OccurrencesHighlight::Off,
+        selection_highlight: false,
         word_based_suggestions: if settings.word_completion {
             WordBasedSuggestions::CurrentDocument
         } else {
@@ -26124,6 +26132,10 @@ mod tests {
             MultiCursorModifier::CtrlCmd
         ));
         assert!(options.column_selection);
+        // Dragging must always start a selection, never Monaco text DnD.
+        assert!(!options.drag_and_drop);
+        assert_eq!(options.occurrences_highlight, OccurrencesHighlight::Off);
+        assert!(!options.selection_highlight);
         assert!(options.minimap.enabled);
 
         settings.word_completion = false;

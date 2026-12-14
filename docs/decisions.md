@@ -685,6 +685,19 @@ inside the Rust workspace (no plugins, scripting or C ABI).
   single-instance forwarder set a pending location that is applied when the
   matching document finishes opening.
 
+## Selection drag fix (2026-12-14)
+
+Monaco's text drag-and-drop starts when a press lands inside an existing
+selection. ZPad has no drop-target affordance for that gesture, so dragging
+from inside a selection kept the old selection highlighted and the pointer
+appeared to be selecting ahead of the cursor. `editor_options_for` now sets
+`drag_and_drop: false`; every press-and-drag rebuilds the selection from the
+press point. External file drops and tab/folder drags are unaffected.
+Automatic word and occurrence highlighting is also disabled
+(`occurrences_highlight: Off`, `selection_highlight: false`); clicking text
+only places the caret. `Ctrl+D` and select-all-occurrences still work because
+they are explicit commands.
+
 ## Block selection mode (2026-12-14)
 
 The editor already had Monaco's column selection (one cursor per row, block

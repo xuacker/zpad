@@ -21,6 +21,13 @@ fn setup<'a>(
         let model = cx.new(|_| TextModel::new(&text).with_uri("file:///a.rs"));
         CodeEditor::new(model, window, cx)
     });
+    editor.update(cx, |editor, cx| {
+        let mut options = editor.options().clone();
+        options.drag_and_drop = false;
+        options.occurrences_highlight = gpui_monaco::options::OccurrencesHighlight::Off;
+        options.selection_highlight = false;
+        editor.update_options(options, cx);
+    });
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
     cx.run_until_parked();
     (editor, cx)
@@ -225,4 +232,74 @@ fn block_mode_ctrl_drag_selects_a_rectangle_and_ctrl_click_adds_a_cursor(cx: &mu
         editor.read_with(cx, |editor, _| editor.selections().len()),
         2
     );
+}
+
+#[gpui::test]
+fn mouse_drag_selection_uses_press_and_release_columns(cx: &mut TestAppContext) {
+    let (editor, cx) = setup("0123456789abcdefghij\nsecond line", cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    };
+    draw(cx);
+    let at = |cx: &mut VisualTestContext, row, column| {
+        editor
+            .read_with(cx, |editor, _| {
+                editor.scrolled_visible_position(PointUtf16::new(row, column))
+            })
+            .unwrap()
+            + point(px(1.), px(2.))
+    };
+    let start = at(cx, 0, 8);
+    let end = at(cx, 0, 3);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let selections = editor.read_with(cx, |editor, _| editor.selections());
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].start(), PointUtf16::new(0, 3));
+    assert_eq!(selections[0].end(), PointUtf16::new(0, 8));
+    let spans = editor.read_with(cx, |editor, _| editor.selection_spans_for_tests());
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].1 < spans[0].2);
+}
+
+#[gpui::test]
+fn drag_inside_existing_selection_starts_a_new_selection(cx: &mut TestAppContext) {
+    let (editor, cx) = setup("abcdefghij\nsecond line", cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    };
+    editor.update(cx, |editor, cx| {
+        editor.set_selections(
+            &[Selection::new(
+                PointUtf16::new(0, 0),
+                PointUtf16::new(0, 10),
+            )],
+            cx,
+        )
+    });
+    draw(cx);
+    let at = |cx: &mut VisualTestContext, row, column| {
+        editor
+            .read_with(cx, |editor, _| {
+                editor.scrolled_visible_position(PointUtf16::new(row, column))
+            })
+            .unwrap()
+            + point(px(1.), px(2.))
+    };
+    let start = at(cx, 0, 3);
+    let end = at(cx, 0, 7);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let selections = editor.read_with(cx, |editor, _| editor.selections());
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].start(), PointUtf16::new(0, 3));
+    assert_eq!(selections[0].end(), PointUtf16::new(0, 7));
 }
