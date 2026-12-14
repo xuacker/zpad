@@ -191,6 +191,13 @@ fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> Ed
         // ZPad's explicit select-next-occurrence commands stay available.
         occurrences_highlight: OccurrencesHighlight::Off,
         selection_highlight: false,
+        // Invisible/zero-width Unicode highlighting is opt-in. Ambiguous
+        // lookalike characters stay off entirely.
+        unicode_highlight: UnicodeHighlightOptions {
+            invisible_characters: settings.highlight_invisible,
+            ambiguous_characters: false,
+            ..Default::default()
+        },
         word_based_suggestions: if settings.word_completion {
             WordBasedSuggestions::CurrentDocument
         } else {
@@ -6328,6 +6335,11 @@ impl ZPad {
                             MultiCursorModifier::Alt
                         };
                         options.column_selection = settings.column_selection;
+                        options.unicode_highlight = UnicodeHighlightOptions {
+                            invisible_characters: settings.highlight_invisible && !degrade,
+                            ambiguous_characters: false,
+                            ..Default::default()
+                        };
                         options.word_based_suggestions = if settings.word_completion && !degrade {
                             WordBasedSuggestions::CurrentDocument
                         } else {
@@ -24422,6 +24434,7 @@ fn settings_overlay(
     let column_selection_visible = m("column selection box rectangular");
     let minimap_visible = m("minimap document map overview");
     let whitespace_visible = m("whitespace trailing render characters");
+    let invisible_visible = m("invisible unicode zero width highlight characters");
     let auto_close_visible = m("auto close brackets parentheses quotes");
     let line_ending_visible = m("default line ending eol lf crlf cr");
     let hidden_files_visible = m("show hidden files dotfiles");
@@ -24441,6 +24454,7 @@ fn settings_overlay(
         || column_selection_visible
         || minimap_visible
         || whitespace_visible
+        || invisible_visible
         || auto_close_visible
         || line_ending_visible
         || hidden_files_visible
@@ -25022,6 +25036,35 @@ fn settings_overlay(
                             border,
                             cx,
                             |this, cx| this.cycle_whitespace(cx),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!invisible_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Highlight invisible characters"),
+                        )
+                        .child(settings_choice(
+                            if settings.highlight_invisible {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            settings.highlight_invisible,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.highlight_invisible =
+                                    !this.settings.highlight_invisible;
+                                this.editor_preferences_changed(cx);
+                            },
                         )),
                 )
                 .child(
@@ -26117,6 +26160,7 @@ mod tests {
             tab_completion: true,
             ctrl_click_multi_cursor: true,
             column_selection: true,
+            highlight_invisible: true,
             show_minimap: true,
             ..Default::default()
         };
@@ -26136,6 +26180,8 @@ mod tests {
         assert!(!options.drag_and_drop);
         assert_eq!(options.occurrences_highlight, OccurrencesHighlight::Off);
         assert!(!options.selection_highlight);
+        assert!(options.unicode_highlight.invisible_characters);
+        assert!(!options.unicode_highlight.ambiguous_characters);
         assert!(options.minimap.enabled);
 
         settings.word_completion = false;

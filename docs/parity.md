@@ -71,7 +71,8 @@ means not started. Build from Linux first.
       size/spaces, indent detection/guides, whitespace, auto-close, default
       EOL/encoding, hidden files, preview tabs, session restore, drafts,
       close confirmation, sticky scroll, word/Tab autocomplete, multi-cursor
-      modifier, column-selection mode, minimap and recorded shortcuts. A “Reset
+      modifier, column-selection mode, invisible-character highlighting
+      (off by default), minimap and recorded shortcuts. A “Reset
       defaults” action restores all settings while keeping recent files and
       both search/replacement histories, and a search box filters settings
       and shortcut rows as you type.

@@ -40,7 +40,8 @@ The current shell has:
   icon, and new/open/save/save-as/undo/redo/find.
 - Editor font settings: installed font family, size 10–28, line height
   1.2–2.0, weight, ligatures, live apply/persist, Ctrl + wheel zoom, and
-  Ctrl/Cmd + `=`, `-`, `0` zoom shortcuts. Settings also expose line
+  Ctrl/Cmd + `=`, `-`, `0` zoom shortcuts. Settings also expose optional
+  invisible-character highlighting (off by default), line
   numbers, tab size/spaces, indent detection/guides, whitespace, auto-close,
   default line ending, hidden files, preview tabs, session restore, drafts,
   sticky scroll, word autocomplete, Tab completion, Ctrl/Cmd-click

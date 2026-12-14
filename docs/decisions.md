@@ -692,7 +692,9 @@ selection. ZPad has no drop-target affordance for that gesture, so dragging
 from inside a selection kept the old selection highlighted and the pointer
 appeared to be selecting ahead of the cursor. `editor_options_for` now sets
 `drag_and_drop: false`; every press-and-drag rebuilds the selection from the
-press point. External file drops and tab/folder drags are unaffected.
+press point. Zero-width/invisible Unicode highlighting is opt-in through
+`Settings.highlight_invisible` (default off); ambiguous lookalike characters
+are not highlighted. External file drops and tab/folder drags are unaffected.
 Automatic word and occurrence highlighting is also disabled
 (`occurrences_highlight: Off`, `selection_highlight: false`); clicking text
 only places the caret. `Ctrl+D` and select-all-occurrences still work because

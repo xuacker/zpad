@@ -74,6 +74,10 @@ pub struct Settings {
     pub sticky_scroll: bool,
     #[serde(default = "default_whitespace")]
     pub whitespace: String,
+    /// Highlight zero-width and other invisible Unicode characters.
+    /// Disabled by default.
+    #[serde(default)]
+    pub highlight_invisible: bool,
     #[serde(default = "default_true")]
     pub auto_close: bool,
     /// Word-based autocomplete popup while typing.
@@ -183,6 +187,7 @@ impl Default for Settings {
             show_guides: true,
             sticky_scroll: true,
             whitespace: default_whitespace(),
+            highlight_invisible: false,
             auto_close: true,
             word_completion: true,
             tab_completion: true,
@@ -500,6 +505,7 @@ mod tests {
         assert_eq!(settings.theme, "system");
         assert_eq!(settings.font_size, 13.0);
         assert_eq!(settings.large_file_view_mb, 20);
+        assert!(!settings.highlight_invisible);
         assert!(settings.keep_unsaved);
     }
 
@@ -543,6 +549,7 @@ mod tests {
             font_family: "DejaVu Sans Mono".into(),
             font_weight: "semibold".into(),
             font_ligatures: true,
+            highlight_invisible: true,
             large_file_view_mb: 80,
             ..Settings::default()
         };
@@ -552,6 +559,7 @@ mod tests {
         assert_eq!(loaded.font_family, "DejaVu Sans Mono");
         assert_eq!(loaded.font_weight, "semibold");
         assert!(loaded.font_ligatures);
+        assert!(loaded.highlight_invisible);
         assert_eq!(loaded.large_file_view_mb, 20); // clamped to the read-only threshold
         assert_eq!(large_file_view_bytes(50), 50 << 20);
         assert_eq!(large_file_view_bytes(80), 80 << 20);
