@@ -136,6 +136,25 @@ fn ignore_trim_whitespace() {
 }
 
 #[test]
+fn ignore_blank_lines_maps_changes_back_to_original_rows() {
+    let options = DiffOptions {
+        ignore_blank_lines: true,
+        ..DiffOptions::default()
+    };
+    let original = ["a", "", "b", "", "c"];
+    let modified = ["a", "b", "x", "c"];
+    let diff = compute_diff(&original, &modified, &options);
+    assert_eq!(diff.changes.len(), 1);
+    let change = &diff.changes[0];
+    // "x" is inserted before line 5 in the original ("c").
+    assert_eq!(change.original.to_string(), "[5,5)");
+    assert_eq!(change.modified.to_string(), "[3,4)");
+
+    let diff = compute_diff(&["a", "", "b"], &["a", "b"], &options);
+    assert!(diff.changes.is_empty());
+}
+
+#[test]
 fn extend_to_subwords() {
     let options = DiffOptions {
         extend_to_subwords: true,

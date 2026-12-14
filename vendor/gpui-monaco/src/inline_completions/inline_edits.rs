@@ -286,6 +286,7 @@ pub(crate) fn diffed_edits(
         &modified_lines,
         &DiffOptions {
             ignore_trim_whitespace: false,
+            ignore_blank_lines: false,
             max_computation_time_ms: 50,
             compute_moves: false,
             extend_to_subwords: true,

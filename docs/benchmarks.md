@@ -117,7 +117,7 @@ scripts/bench-1gb-view.sh 3
 ```
 
 The release app opens `/tmp/zpad-1gb.txt` in the read-only mmap tab
-(threshold left at its default 50 MB). The
+(`hugeFileMb` raised to 64 GiB so the Qem editor does not take it). The
 first-frame RSS is sampled before the background index has touched most
 pages; the post-index RSS is the file-backed mapping, not a second copy.
 
@@ -257,7 +257,7 @@ render again.
   `malloc_trim` releases the decode buffers after a large open.
 - Cross-file search scans snapshots off the UI thread and cancels through an
   atomic flag.
-- Files at or above the configured threshold (default 50 MB) use `zpad-text`
+- Files at or above the configured threshold (default 20 MB) use `zpad-text`
   mmap in a GPUI `uniform_list`
   instead of building a `TextModel` rope. `LineIndex::line_ranges` resolves a
   visible screen with one block lookup; the old per-row `line_text` path

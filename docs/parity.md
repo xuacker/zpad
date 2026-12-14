@@ -66,7 +66,8 @@ means not started. Build from Linux first.
 - [x] `F11` (View: Toggle Fullscreen) calls the window's fullscreen toggle;
       it is also available from the menu and command palette.
 - [x] Settings cover theme, soft wrap, auto-save, the large-file view
-      threshold (default 50 MB, 1–200 MB), font settings, line numbers, tab
+      threshold (default 20 MB, aligned with the read-only threshold, 1–200
+      MB), font settings, line numbers, tab
       size/spaces, indent detection/guides, whitespace, auto-close, default
       EOL/encoding, hidden files, preview tabs, session restore, drafts,
       close confirmation, sticky scroll, word/Tab autocomplete, multi-cursor
@@ -199,7 +200,7 @@ means not started. Build from Linux first.
       (`Ctrl+Shift+E`); editing remains byte-based. Multi-byte characters
       use `·` for continuation bytes and `.` for invalid/control bytes.
 - [x] Files at or above the configured large-file view threshold (default
-      50 MB, 1–200 MB) route to the mmap virtual view before the 200 MB
+      20 MB, 1–200 MB) route to the mmap virtual view before the 200 MB
       reader. UTF-8/BOM maps directly. GBK/GB18030/BIG5/UTF-16 files up to
       1 GiB are streamed with bounded buffers into a cached UTF-8 file
       (`<data>/cache/large-utf8`, keyed by path+length+mtime+encoding,
@@ -313,9 +314,10 @@ means not started. Build from Linux first.
       128 KB per diagram, 64 diagrams per preview, a 64-job queue, a
       96 MB/64-entry cache and a 780x2048 logical raster cap. No Node.js,
       Chromium, ELK layout or standalone resvg dependency is used.
-- [x] Search: one panel serves the current file, all open tabs or the entire
-      workspace, with case/word/regex and an automatic hex/wildcard
-      interpreter (`48 8B ?? ?? 89`, `0x48 0x8B`, optional `0x` toggle).
+- [x] Search: one panel serves the current file, the current selection, all
+      open tabs or the entire workspace, with case/word/regex and an
+      automatic hex/wildcard interpreter (`48 8B ?? ?? 89`, `0x48 0x8B`,
+      optional `0x` toggle).
       Current text, large-file, Qem and hex documents all produce a Find All
       result list; queries can span lines (Ctrl+Enter or paste). Caps are
       200/file and 2000 total, results grouped by file header, scans off the
@@ -332,7 +334,9 @@ means not started. Build from Linux first.
       order for deterministic caps, and serialize decoded files over 4 MB so
       large files do not multiply peak memory by the thread count. Applying
       revalidates size/mtime, preserves each file's encoding, skips dirty
-      open documents and writes atomically.
+      open documents and writes atomically. The panel's Mark All button (and
+      the Search: Mark All Results command) turns the hits in the active file
+      into bookmark lines.
 - [x] Text tools: JSON format/minify, INI format, XML pretty-print, HTML
       format/minify, YAML and TOML formatting, YAML/TOML to JSON, recursive
       JSON key sorting, URL encode/decode, Unicode escape/unescape, Unix
@@ -351,17 +355,35 @@ means not started. Build from Linux first.
       palette and application menu: sort asc/desc, delete duplicate lines,
       join, trim trailing whitespace, delete/move/copy lines, and
       upper/lower/title case. The engine action supplies one undo entry.
+- [x] Column sequence insertion (Ctrl+Alt+N): for each cursor row or every
+      line of one range selection, inserts a number sequence with a
+      start value, step, base 2/8/10/16, zero padding, prefix, suffix and
+      per-line repeat count. The whole insertion is one undo step; large,
+      Qem and hex documents are refused.
+- [x] Bookmarks: gutter marks in five colors per document, toggle at the
+      cursor, next/previous (F2/Shift+F2), clear, cycle color, copy/cut/delete
+      marked lines and invert marks. Decorations are model-backed, so their
+      rows move with edits; clicking a marked gutter row jumps to it. Search
+      results can be marked in one click.
+- [x] Navigation history: back/forward (Alt+←/→) across tab switches,
+      search hits, Go to Line and bookmark jumps, restoring the editor
+      selections and scroll, the large-view line, the Qem cursor or the hex
+      offset.
 - [x] Go to Line (Ctrl+G) works in editable and read-only large-file tabs.
+      The command line accepts `zpad file:line[:column]` and
+      `zpad +line file`, including through the single-instance forwarder.
 - [x] Snippets panel: search over name/prefix/description/body, group
       filtering, create/rename/delete groups, create/edit/delete snippets
       with a four-field form, caret navigation (arrows/Home/End/Delete) and
       insertion at every cursor as one undo step with indentation
       alignment and read-only/large document refusal.
 - [x] Text diff: opens gpui-monaco's DiffEditor between two chosen open
-      documents, with A/B dropdown pickers, a 1 MB/20k-line limit per side,
-      changed-line and word-level highlighting, Ignore whitespace and Ignore
-      case switches, ↑/↓ hunk navigation, change count, the identical-text
-      shortcut, and Copy/Export unified patch (three context lines).
+      documents, or from the command palette between the active tab and a
+      picked/recent file. It has A/B dropdown pickers, a 1 MB/20k-line limit
+      per side, changed-line and word-level highlighting, Ignore whitespace,
+      Ignore case and Ignore blank lines switches, ↑/↓ hunk navigation,
+      change count, the identical-text shortcut, and Copy/Export unified
+      patch (three context lines).
 - [x] Vim mode is explicitly out of scope: the user requested no Vim mode.
 - [x] A command registry/palette and application menu expose quick open,
       Save All/Close All/Reopen Closed/Duplicate, split view, snippets,
@@ -440,7 +462,7 @@ means not started. Build from Linux first.
       literal, 270–283 ms for 100 patterns, 67–90 ms regex, 0.1 ms for a
       2000-hit cap.
 - [x] Large-file read-only virtual view: files at or above the configured
-      threshold (default 50 MB) use `zpad-text` mmap + background block line index + GPUI `uniform_list`;
+      threshold (default 20 MB) use `zpad-text` mmap + background block line index + GPUI `uniform_list`;
       only visible rows are rendered, the tab/status/session integrate it,
       save/undo/tools/diff/preview are refused, and grouped search scans the
       snapshot through `zpad-search`. Selection/copy, Shift+wheel horizontal

@@ -1092,6 +1092,7 @@ fn issue_169552_both_leading_and_trailing_whitespace_diffs() {
 fn legacy_lines_diff_converts_line_changes() {
     let options = DiffOptions {
         ignore_trim_whitespace: false,
+        ignore_blank_lines: false,
         max_computation_time_ms: 0,
         compute_moves: true,
         extend_to_subwords: false,

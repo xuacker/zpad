@@ -179,7 +179,7 @@ records would all have to change, and the normal editing path would pay for
 a backend it does not need.
 
 The accepted trade-off is a read-only virtual view for files at or above
-the configured threshold (default 50 MB, range 1–200 MB):
+the configured threshold (default 20 MB, range 1–200 MB):
 
 - The existing `TextModel`/`Rope` path remains byte-for-byte the normal
   editing path. There is no storage enum, no Piece Table and no extra
@@ -650,6 +650,40 @@ Second performance pass, after async open and persistence landed.
   as child `Entity` views). The debounced notify removes the per-keystroke
   rebuild; splitting would also isolate scroll/preview/tab chrome updates and
   remains the next architectural step.
+
+## Editor workflow features (2026-12-14)
+
+A second feature pass modeled on notepad--'s strongest text workflows, kept
+inside the Rust workspace (no plugins, scripting or C ABI).
+
+- **Column sequence fill.** A four-step prompt collects start, step, base
+  (2/8/10/16), zero padding, prefix, suffix and repeat. Multiple cursors
+  contribute their own row/column; one range selection fills every line at
+  its left column. One `TextModel::edit` call makes the whole fill a single
+  undo step. Only the editable text backend accepts it.
+- **Bookmarks.** Each document keeps a list of model decoration ids, so
+  ranges move through edits instead of sticking to stale line numbers. The
+  decoration draws a colored gutter bar, a `●` in the line decoration area
+  and a colored line number (five cycling colors). Toggle/next/previous/
+  clear/cycle, copy/cut/delete marked lines and invert are commands; search
+  results can be turned into marks with Mark All. Text documents only.
+- **Navigation history.** Every tab switch, search reveal, Go to Line and
+  bookmark jump records the previous editor selections and scroll (or the
+  large-view line, Qem cursor/hex offset) before moving. Alt+Left/Right
+  restores it; applying an entry suppresses recording.
+- **Selection search.** `SearchScope::Selection` snapshots the selected text,
+  searches it synchronously (2 MB cap), and maps hit byte offsets and
+  line/column back to the document before the normal result list handles
+  them. Mark All consumes those rows.
+- **Diff commands and blank lines.** Compare Open Tabs, Compare with File and
+  Compare with Recent are palette/menu commands; the file and recent flows
+  open the target normally and hand it to the existing DiffEditor. A new
+  `ignore_blank_lines` option filters whitespace-only lines before the diff
+  and maps every changed range and inner change back to the original line
+  numbers, so the displayed rows remain correct.
+- **CLI location.** `zpad file:line[:column]`, `zpad +line file` and the
+  single-instance forwarder set a pending location that is applied when the
+  matching document finishes opening.
 
 ## Decision
 

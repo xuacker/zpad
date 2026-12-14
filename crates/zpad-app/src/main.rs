@@ -11,8 +11,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyView, App, AppContext, ClickEvent, ClipboardItem, Context, DispatchPhase, Entity,
     ExternalPaths, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, ScrollDelta, ScrollStrategy, ScrollWheelEvent, Subscription, UniformListScrollHandle,
-    Window, WindowOptions, actions, canvas, div, point, px, rgba, uniform_list,
+    Pixels, Point, Render, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString,
+    Subscription, UniformListScrollHandle, Window, WindowOptions, actions, canvas, div, point, px,
+    rgba, uniform_list,
 };
 use gpui_monaco::cursor::Selection;
 use gpui_monaco::cursor::{AutoClosingEditStrategy, AutoClosingStrategy};
@@ -27,7 +28,10 @@ use gpui_monaco::options::{
 };
 use gpui_monaco::providers::MarkdownString;
 use gpui_monaco::text::PointUtf16;
-use gpui_monaco::{CodeEditor, DiffEditor, ModelOptions, TextModel, TextModelEvent};
+use gpui_monaco::{
+    CodeEditor, CodeEditorEvent, DecorationId, DecorationOptions, DiffEditor, EndOfLinePreference,
+    ModelOptions, TextModel, TextModelEvent,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use zpad_core::encoding::{self, Encoding};
@@ -112,6 +116,12 @@ const LARGE_UTF8_SAMPLE_BYTES: usize = 1 << 20;
 /// syntax highlighting and the features that scan the whole buffer.
 const DEGRADE_BYTES: u64 = 20 << 20;
 const DEGRADE_LINES: usize = 300_000;
+
+/// Five bookmark colors, cycled as new marks are added.
+const BOOKMARK_COLORS: u8 = 5;
+const MAX_INVERT_MARKS: usize = 5_000;
+const MAX_MARK_RESULTS: usize = 2_000;
+const MAX_SEQUENCE_LINES: usize = 10_000;
 
 /// The concrete family for the editor. An empty setting means the app's
 /// built-in monospace choice.
@@ -274,6 +284,7 @@ enum SidebarTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchScope {
     CurrentFile,
+    Selection,
     OpenFiles,
     Workspace,
 }
@@ -296,6 +307,33 @@ struct ContextMenu {
     y: f32,
 }
 
+/// Parameters for inserting a generated text/number sequence into a column
+/// or a line range. The prompt chain fills one stage at a time.
+#[derive(Clone)]
+struct SequenceConfig {
+    start: i128,
+    step: i128,
+    base: u32,
+    pad: usize,
+    prefix: String,
+    suffix: String,
+    repeat: usize,
+}
+
+impl Default for SequenceConfig {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            step: 1,
+            base: 10,
+            pad: 0,
+            prefix: String::new(),
+            suffix: String::new(),
+            repeat: 1,
+        }
+    }
+}
+
 enum PromptKind {
     NewFile(PathBuf),
     NewFolder(PathBuf),
@@ -308,6 +346,7 @@ enum PromptKind {
     InsertCharacter,
     HexByte { doc_index: usize, offset: usize },
     HexGoto,
+    Sequence { config: SequenceConfig, stage: u8 },
 }
 
 struct Prompt {
@@ -358,6 +397,46 @@ struct DecisionDialog {
     message: String,
     buttons: Vec<&'static str>,
     kind: DialogKind,
+}
+
+#[derive(Clone, Copy)]
+struct Bookmark {
+    decoration: DecorationId,
+    color: u8,
+}
+
+/// One entry of the editor navigation history. Text documents keep the
+/// cursor selections and pixel scroll; the other backends keep the position
+/// their own engine understands.
+#[derive(Clone)]
+enum NavPosition {
+    Text {
+        selections: Vec<Selection>,
+        scroll: Point<Pixels>,
+    },
+    Large {
+        line: usize,
+    },
+    Qem {
+        line: usize,
+        column: usize,
+    },
+    Hex {
+        offset: usize,
+    },
+}
+
+#[derive(Clone)]
+struct NavEntry {
+    doc_id: u64,
+    position: NavPosition,
+}
+
+/// A compare request waiting for its file to finish opening.
+#[derive(Clone)]
+struct PendingCompare {
+    base_doc: u64,
+    target: PathBuf,
 }
 
 #[derive(Clone)]
@@ -778,10 +857,26 @@ enum CommandId {
     DocumentStatistics,
     CharacterPanel,
     CommandPalette,
+    CompareOpenTabs,
+    CompareWithFile,
+    CompareWithRecent,
+    InsertSequence,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
+    ClearBookmarks,
+    CopyMarkedLines,
+    CutMarkedLines,
+    DeleteMarkedLines,
+    InvertMarks,
+    CycleBookmarkColor,
+    MarkSearchResults,
+    NavigateBack,
+    NavigateForward,
 }
 
 impl CommandId {
-    const ALL: [CommandId; 61] = [
+    const ALL: [CommandId; 77] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -843,6 +938,22 @@ impl CommandId {
         CommandId::DocumentStatistics,
         CommandId::CharacterPanel,
         CommandId::CommandPalette,
+        CommandId::CompareOpenTabs,
+        CommandId::CompareWithFile,
+        CommandId::CompareWithRecent,
+        CommandId::InsertSequence,
+        CommandId::ToggleBookmark,
+        CommandId::NextBookmark,
+        CommandId::PrevBookmark,
+        CommandId::ClearBookmarks,
+        CommandId::CopyMarkedLines,
+        CommandId::CutMarkedLines,
+        CommandId::DeleteMarkedLines,
+        CommandId::InvertMarks,
+        CommandId::CycleBookmarkColor,
+        CommandId::MarkSearchResults,
+        CommandId::NavigateBack,
+        CommandId::NavigateForward,
     ];
 
     fn label(self) -> &'static str {
@@ -908,6 +1019,22 @@ impl CommandId {
             CommandId::DocumentStatistics => "Tools: Document Statistics",
             CommandId::CharacterPanel => "Tools: Character Panel",
             CommandId::CommandPalette => "View: Command Palette",
+            CommandId::CompareOpenTabs => "Compare: Compare Open Tabs",
+            CommandId::CompareWithFile => "Compare: Compare with File…",
+            CommandId::CompareWithRecent => "Compare: Compare with Recent…",
+            CommandId::InsertSequence => "Edit: Insert Column Sequence…",
+            CommandId::ToggleBookmark => "Bookmarks: Toggle",
+            CommandId::NextBookmark => "Bookmarks: Next",
+            CommandId::PrevBookmark => "Bookmarks: Previous",
+            CommandId::ClearBookmarks => "Bookmarks: Clear",
+            CommandId::CopyMarkedLines => "Bookmarks: Copy Marked Lines",
+            CommandId::CutMarkedLines => "Bookmarks: Cut Marked Lines",
+            CommandId::DeleteMarkedLines => "Bookmarks: Delete Marked Lines",
+            CommandId::InvertMarks => "Bookmarks: Invert Marks",
+            CommandId::CycleBookmarkColor => "Bookmarks: Cycle Color",
+            CommandId::MarkSearchResults => "Search: Mark All Results",
+            CommandId::NavigateBack => "Go: Back",
+            CommandId::NavigateForward => "Go: Forward",
         }
     }
 
@@ -974,6 +1101,22 @@ impl CommandId {
             CommandId::DocumentStatistics => "document-statistics",
             CommandId::CharacterPanel => "character-panel",
             CommandId::CommandPalette => "command-palette",
+            CommandId::CompareOpenTabs => "compare-open-tabs",
+            CommandId::CompareWithFile => "compare-with-file",
+            CommandId::CompareWithRecent => "compare-with-recent",
+            CommandId::InsertSequence => "insert-column-sequence",
+            CommandId::ToggleBookmark => "toggle-bookmark",
+            CommandId::NextBookmark => "next-bookmark",
+            CommandId::PrevBookmark => "prev-bookmark",
+            CommandId::ClearBookmarks => "clear-bookmarks",
+            CommandId::CopyMarkedLines => "copy-marked-lines",
+            CommandId::CutMarkedLines => "cut-marked-lines",
+            CommandId::DeleteMarkedLines => "delete-marked-lines",
+            CommandId::InvertMarks => "invert-marks",
+            CommandId::CycleBookmarkColor => "cycle-bookmark-color",
+            CommandId::MarkSearchResults => "mark-search-results",
+            CommandId::NavigateBack => "navigate-back",
+            CommandId::NavigateForward => "navigate-forward",
         }
     }
 
@@ -1013,6 +1156,14 @@ impl CommandId {
             CommandId::CopyLineDown => "shift-alt-down",
             CommandId::MoveLineUp => "alt-up",
             CommandId::MoveLineDown => "alt-down",
+            CommandId::ToggleBookmark => "ctrl-f2",
+            CommandId::NextBookmark => "f2",
+            CommandId::PrevBookmark => "shift-f2",
+            CommandId::ClearBookmarks => "ctrl-shift-f2",
+            CommandId::InsertSequence => "ctrl-alt-n",
+            CommandId::CompareOpenTabs => "ctrl-alt-d",
+            CommandId::NavigateBack => "alt-left",
+            CommandId::NavigateForward => "alt-right",
             _ => "",
         }
     }
@@ -1057,6 +1208,14 @@ impl CommandId {
             CommandId::DeleteLine => "Ctrl+Shift+K",
             CommandId::JoinLines => "Ctrl+J",
             CommandId::CommandPalette => "Ctrl+Shift+P",
+            CommandId::ToggleBookmark => "Ctrl+F2",
+            CommandId::NextBookmark => "F2",
+            CommandId::PrevBookmark => "Shift+F2",
+            CommandId::ClearBookmarks => "Ctrl+Shift+F2",
+            CommandId::InsertSequence => "Ctrl+Alt+N",
+            CommandId::CompareOpenTabs => "Ctrl+Alt+D",
+            CommandId::NavigateBack => "Alt+←",
+            CommandId::NavigateForward => "Alt+→",
             _ => "",
         }
     }
@@ -1339,6 +1498,8 @@ struct DocumentState {
     draft_since: Option<Instant>,
     suppress_edit_events: bool,
     autosave_conflict: bool,
+    /// Gutter-click subscriptions keyed by the editor that emits them.
+    bookmark_subscriptions: Vec<(gpui::EntityId, Subscription)>,
 }
 
 impl DocumentState {
@@ -1783,6 +1944,22 @@ struct ZPad {
     diff_identical: bool,
     diff_ignore_whitespace: bool,
     diff_ignore_case: bool,
+    diff_ignore_blank_lines: bool,
+    /// Per-document gutter bookmarks/marks, addressed by stable document id.
+    bookmarks: HashMap<u64, Vec<Bookmark>>,
+    /// Next color for a newly toggled bookmark.
+    bookmark_color: u8,
+    nav_back: Vec<NavEntry>,
+    nav_forward: Vec<NavEntry>,
+    /// Set while applying a history entry so it is not recorded again.
+    nav_suppress: bool,
+    /// A line/column requested on the command line, applied when its file
+    /// finishes opening.
+    cli_goto: Option<(PathBuf, u32, u32)>,
+    /// Compare that waits for a file being opened (picker or recent list).
+    pending_compare: Option<PendingCompare>,
+    /// The recent-files overlay was opened to pick a compare target.
+    compare_recent: bool,
     status: String,
     startup_ms: f64,
     /// One-shot maintenance (cache pruning, starter snippets) deferred past
@@ -1831,6 +2008,7 @@ impl ZPad {
         persist: Arc<Persist>,
         restored: session::Session,
         initial: Option<PathBuf>,
+        initial_goto: Option<(u32, u32)>,
         instance_rx: Option<Receiver<Vec<String>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2031,6 +2209,18 @@ impl ZPad {
             diff_identical: false,
             diff_ignore_whitespace: true,
             diff_ignore_case: false,
+            diff_ignore_blank_lines: false,
+            bookmarks: HashMap::new(),
+            bookmark_color: 0,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            nav_suppress: false,
+            cli_goto: initial
+                .clone()
+                .zip(initial_goto)
+                .map(|(path, (line, column))| (path, line, column)),
+            pending_compare: None,
+            compare_recent: false,
             status: String::new(),
             startup_ms: START.elapsed().as_secs_f64() * 1000.0,
             startup_maintenance: true,
@@ -2496,6 +2686,9 @@ impl ZPad {
         transient: bool,
         cx: &mut Context<Self>,
     ) -> usize {
+        if self.active_tab().is_some() {
+            self.record_navigation(cx);
+        }
         let pane = self.focused_pane;
         let doc = self.push_document_shell_in_pane(path, transient, pane, cx);
         self.set_pane_active(pane, self.tabs.len() - 1);
@@ -2535,6 +2728,7 @@ impl ZPad {
             draft_since: None,
             suppress_edit_events: false,
             autosave_conflict: false,
+            bookmark_subscriptions: Vec::new(),
         });
         let doc = self.docs.len() - 1;
         doc_slot.set(doc);
@@ -2607,6 +2801,8 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let doc_id = self.docs[doc_index].id;
+        self.bookmarks.remove(&doc_id);
         let size = buffer.len() as u64;
         let uri = path
             .as_ref()
@@ -2642,6 +2838,12 @@ impl ZPad {
         let editor = cx.new(|cx| CodeEditor::new(model.clone(), window, cx));
         let options = editor_options_for(&settings, read_only, degrade);
         editor.update(cx, |editor, cx| editor.update_options(options, cx));
+        let bookmark_subscription = self.gutter_bookmark_subscription(&editor, doc_id, cx);
+        if let Some(doc) = self.docs.get_mut(doc_index) {
+            doc.bookmark_subscriptions.clear();
+            doc.bookmark_subscriptions
+                .push((editor.entity_id(), bookmark_subscription));
+        }
 
         let doc_slot = self
             .docs
@@ -3365,6 +3567,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let doc_id = self.docs[doc_index].id;
+        self.bookmarks.remove(&doc_id);
+        self.docs[doc_index].bookmark_subscriptions.clear();
         let snapshot = large.source.snapshot().clone();
         let focus = large.focus.clone();
         {
@@ -3488,6 +3693,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let doc_id = self.docs[doc_index].id;
+        self.bookmarks.remove(&doc_id);
+        self.docs[doc_index].bookmark_subscriptions.clear();
         let size = opened.size;
         let modified = opened.modified;
         let path = opened.path;
@@ -3648,6 +3856,8 @@ impl ZPad {
             }
             self.settings.record_recent(&path);
             self.persist.settings(&self.settings);
+            self.apply_pending_goto(doc, &path, window, cx);
+            self.finish_pending_compare_for(doc, &path, window, cx);
             return;
         }
         if transient && self.settings.preview_tabs {
@@ -3827,6 +4037,10 @@ impl ZPad {
             OpenOutcome::Hex { opened, draft } => {
                 self.finish_hex(doc_index, opened, draft, window, cx);
             }
+        }
+        if let Some(path) = self.docs.get(doc_index).and_then(|doc| doc.path.clone()) {
+            self.apply_pending_goto(doc_index, &path, window, cx);
+            self.finish_pending_compare_for(doc_index, &path, window, cx);
         }
         cx.notify();
     }
@@ -4050,6 +4264,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let doc_id = self.docs[doc_index].id;
+        self.bookmarks.remove(&doc_id);
+        self.docs[doc_index].bookmark_subscriptions.clear();
         let focus = cx.focus_handle();
         let scroll = UniformListScrollHandle::new();
         let qem = match QemState::open(path.to_path_buf(), encoding, focus, scroll) {
@@ -5267,6 +5484,11 @@ impl ZPad {
         self.diff_b = None;
         self.diff_picker = None;
         unused.sort_unstable_by(|a, b| b.cmp(a));
+        for index in &unused {
+            if let Some(doc) = self.docs.get(*index) {
+                self.bookmarks.remove(&doc.id);
+            }
+        }
         for index in unused {
             self.docs.remove(index);
             for tab in &mut self.tabs {
@@ -5378,6 +5600,9 @@ impl ZPad {
         }
         let pane = self.tabs[index].pane;
         let old_doc = self.active_tab().map(|tab| tab.doc);
+        if old_doc.is_some_and(|doc| doc != self.tabs[index].doc) {
+            self.record_navigation(cx);
+        }
         self.focused_pane = pane;
         self.set_pane_active(pane, index);
         // A tab restored lazily reads its file on first activation.
@@ -5422,12 +5647,20 @@ impl ZPad {
             || self.docs[doc_index].is_large()
             || self.docs[doc_index].line_count > DEGRADE_LINES
             || self.docs[doc_index].size > DEGRADE_BYTES;
+        let doc_id = self.docs[doc_index].id;
         let editor = self.docs[doc_index].model().cloned().map(|model| {
             let editor = cx.new(|cx| CodeEditor::new(model, window, cx));
             let options = editor_options_for(&self.settings, read_only, degrade);
             editor.update(cx, |editor, cx| editor.update_options(options, cx));
             editor
         });
+        if let Some(editor) = editor.as_ref() {
+            let subscription = self.gutter_bookmark_subscription(editor, doc_id, cx);
+            if let Some(doc) = self.docs.get_mut(doc_index) {
+                doc.bookmark_subscriptions
+                    .push((editor.entity_id(), subscription));
+            }
+        }
         let tab_id = self.next_tab;
         self.next_tab += 1;
         self.tabs.push(Tab {
@@ -5561,6 +5794,20 @@ impl ZPad {
             .and_then(|secondary| self.tabs.get(secondary))
             .map(|tab| tab.id);
         let removed = self.tabs.remove(index);
+        let removed_editor = removed.editor.as_ref().map(|editor| editor.entity_id());
+        if let Some(editor_id) = removed_editor {
+            let still_used = self.tabs.iter().any(|tab| {
+                tab.doc == removed.doc
+                    && tab
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.entity_id() == editor_id)
+            });
+            if !still_used && let Some(doc) = self.docs.get_mut(removed.doc) {
+                doc.bookmark_subscriptions
+                    .retain(|(id, _)| *id != editor_id);
+            }
+        }
         self.active = primary_id
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
             .filter(|index| self.tabs[*index].pane == PaneKind::Primary)
@@ -6716,6 +6963,7 @@ impl ZPad {
     }
 
     fn open_recent(&mut self, cx: &mut Context<Self>) {
+        self.compare_recent = false;
         let before = self.settings.recent_files.len() + self.settings.recent_dirs.len();
         self.settings
             .recent_files
@@ -6743,6 +6991,7 @@ impl ZPad {
 
     fn open_recent_dir(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.show_recent = false;
+        self.compare_recent = false;
         if path.is_dir() {
             self.open_workspace(path, cx);
             let _ = window;
@@ -6758,7 +7007,14 @@ impl ZPad {
 
     fn open_recent_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.show_recent = false;
+        let compare = std::mem::take(&mut self.compare_recent);
         if path.is_file() {
+            if compare && let Some(tab) = self.active_tab() {
+                self.pending_compare = Some(PendingCompare {
+                    base_doc: self.docs[tab.doc].id,
+                    target: path.clone(),
+                });
+            }
             self.open_any(path, window, cx);
         } else {
             self.status = format!("{} no longer exists", path.display());
@@ -7906,7 +8162,10 @@ impl ZPad {
                     self.search_scope = SearchScope::CurrentFile;
                     self.open_search_panel(cx);
                     self.status = "Type a query, then choose Replace…".into();
-                } else if self.search_scope == SearchScope::OpenFiles {
+                } else if matches!(
+                    self.search_scope,
+                    SearchScope::OpenFiles | SearchScope::Selection
+                ) {
                     self.status = "Choose Current or Workspace scope before replacing".into();
                 } else {
                     self.begin_prompt(PromptKind::SearchReplace, String::new(), cx);
@@ -7931,6 +8190,25 @@ impl ZPad {
                 }
             }
             CommandId::CommandPalette => self.open_command_palette(cx),
+            CommandId::CompareOpenTabs => self.open_diff(window, cx),
+            CommandId::CompareWithFile => self.compare_with_file(window, cx),
+            CommandId::CompareWithRecent => {
+                self.open_recent(cx);
+                self.compare_recent = true;
+            }
+            CommandId::InsertSequence => self.begin_sequence(cx),
+            CommandId::ToggleBookmark => self.toggle_bookmark(cx),
+            CommandId::NextBookmark => self.goto_bookmark(true, window, cx),
+            CommandId::PrevBookmark => self.goto_bookmark(false, window, cx),
+            CommandId::ClearBookmarks => self.clear_bookmarks(cx),
+            CommandId::CopyMarkedLines => self.copy_marked_lines(false, window, cx),
+            CommandId::CutMarkedLines => self.copy_marked_lines(true, window, cx),
+            CommandId::DeleteMarkedLines => self.delete_marked_lines(window, cx),
+            CommandId::InvertMarks => self.invert_marks(cx),
+            CommandId::CycleBookmarkColor => self.cycle_bookmark_color(cx),
+            CommandId::MarkSearchResults => self.mark_search_results(cx),
+            CommandId::NavigateBack => self.navigate_history(false, window, cx),
+            CommandId::NavigateForward => self.navigate_history(true, window, cx),
             _ => {
                 if let Some(action) = command.action_name() {
                     self.trigger_editor_action(action, window, cx);
@@ -8317,10 +8595,12 @@ impl ZPad {
             prompt.kind,
             PromptKind::HexByte { .. } | PromptKind::HexGoto
         );
+        let is_sequence = matches!(prompt.kind, PromptKind::Sequence { .. });
         if !is_size
             && !is_line
             && !is_replace
             && !is_hex
+            && !is_sequence
             && (name.is_empty()
                 || name == "."
                 || name == ".."
@@ -8457,11 +8737,15 @@ impl ZPad {
                     Err(_) => Err("Enter a decimal offset or 0x-prefixed hex".into()),
                 }
             }
+            PromptKind::Sequence { config, stage } => {
+                self.apply_sequence_stage(config, *stage, &name, cx)
+            }
             PromptKind::GotoLine => match name.parse::<usize>() {
                 Ok(number) if number > 0 => {
                     let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
                         return;
                     };
+                    self.record_navigation(cx);
                     let line = number - 1;
                     if let Some(shared) = self
                         .docs
@@ -8551,6 +8835,772 @@ impl ZPad {
                 ..prompt
             });
         }
+        cx.notify();
+    }
+
+    fn begin_sequence(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.status = "Open an editable text file first".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[tab.doc].is_large()
+            || self.docs[tab.doc].is_qem()
+            || self.docs[tab.doc].is_hex()
+            || self.docs[tab.doc].read_only
+        {
+            self.status = "Column sequences need an editable text document".into();
+            cx.notify();
+            return;
+        }
+        self.begin_prompt(
+            PromptKind::Sequence {
+                config: SequenceConfig::default(),
+                stage: 0,
+            },
+            String::new(),
+            cx,
+        );
+    }
+
+    fn apply_sequence_stage(
+        &mut self,
+        config: &SequenceConfig,
+        stage: u8,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut config = config.clone();
+        match stage {
+            0 => {
+                config.start = if value.is_empty() {
+                    1
+                } else {
+                    value
+                        .parse::<i128>()
+                        .map_err(|_| "Enter an integer start value".to_string())?
+                };
+            }
+            1 => {
+                config.step = if value.is_empty() {
+                    1
+                } else {
+                    value
+                        .parse::<i128>()
+                        .map_err(|_| "Enter an integer step".to_string())?
+                };
+            }
+            2 => {
+                config.base = if value.is_empty() {
+                    10
+                } else {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| "Base must be 2, 8, 10 or 16".to_string())?
+                };
+                if !matches!(config.base, 2 | 8 | 10 | 16) {
+                    return Err("Base must be 2, 8, 10 or 16".into());
+                }
+            }
+            _ => {
+                let (pad, prefix, suffix, repeat) = parse_sequence_format(value)?;
+                config.pad = pad;
+                config.prefix = prefix;
+                config.suffix = suffix;
+                config.repeat = repeat;
+                self.insert_column_sequence(&config, cx)?;
+                return Ok(());
+            }
+        }
+        self.begin_prompt(
+            PromptKind::Sequence {
+                config,
+                stage: stage.saturating_add(1),
+            },
+            String::new(),
+            cx,
+        );
+        Ok(())
+    }
+
+    fn insert_column_sequence(
+        &mut self,
+        config: &SequenceConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(tab) = self.active_tab() else {
+            return Err("Open an editable text file first".into());
+        };
+        let doc_index = tab.doc;
+        if self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+            || self.docs[doc_index].read_only
+        {
+            return Err("Column sequences need an editable text document".into());
+        }
+        let Some(editor) = tab.editor.clone() else {
+            return Err("This tab has no text editor".into());
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return Err("This document has no text model".into());
+        };
+        let selections = editor.read(cx).selections();
+        let (edits, count) = {
+            let model = model.read(cx);
+            sequence_edits(model, &selections, config)?
+        };
+        model
+            .update(cx, |model, cx| model.edit(edits, cx))
+            .map_err(|err| err.to_string())?;
+        self.status = format!(
+            "Inserted sequence into {count} line{}",
+            if count == 1 { "" } else { "s" }
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    /// Captures the active tab's cursor/scroll for Alt+Left/Right navigation.
+    fn capture_navigation(&self, cx: &Context<Self>) -> Option<NavEntry> {
+        let tab = self.active_tab()?;
+        let doc = self.docs.get(tab.doc)?;
+        let position = if let Some(editor) = tab.editor.as_ref() {
+            let editor = editor.read(cx);
+            NavPosition::Text {
+                selections: editor.selections(),
+                scroll: editor.scroll_position(),
+            }
+        } else if let Some(large) = doc.large() {
+            NavPosition::Large {
+                line: large.top_line(self.large_row_height()),
+            }
+        } else if let Some(qem) = doc.qem() {
+            let cursor = qem.borrow().cursor();
+            NavPosition::Qem {
+                line: cursor.line0(),
+                column: cursor.col0(),
+            }
+        } else {
+            NavPosition::Hex {
+                offset: doc.hex()?.cursor,
+            }
+        };
+        Some(NavEntry {
+            doc_id: doc.id,
+            position,
+        })
+    }
+
+    fn record_navigation(&mut self, cx: &Context<Self>) {
+        if self.nav_suppress {
+            return;
+        }
+        let Some(entry) = self.capture_navigation(cx) else {
+            return;
+        };
+        if let Some(last) = self.nav_back.last()
+            && last.doc_id == entry.doc_id
+            && let (
+                NavPosition::Text {
+                    selections: previous,
+                    ..
+                },
+                NavPosition::Text { selections, .. },
+            ) = (&last.position, &entry.position)
+            && previous == selections
+        {
+            return;
+        }
+        self.nav_back.push(entry);
+        if self.nav_back.len() > 50 {
+            self.nav_back.remove(0);
+        }
+        self.nav_forward.clear();
+    }
+
+    fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = if forward {
+            self.nav_forward.pop()
+        } else {
+            self.nav_back.pop()
+        };
+        let Some(entry) = entry else {
+            self.status = if forward {
+                "No forward navigation history".into()
+            } else {
+                "No back navigation history".into()
+            };
+            cx.notify();
+            return;
+        };
+        if let Some(current) = self.capture_navigation(cx) {
+            if forward {
+                self.nav_back.push(current);
+            } else {
+                self.nav_forward.push(current);
+            }
+        }
+        self.nav_suppress = true;
+        self.apply_navigation(&entry, window, cx);
+        self.nav_suppress = false;
+        self.status.clear();
+        cx.notify();
+    }
+
+    fn apply_navigation(&mut self, entry: &NavEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.doc_index_by_id(entry.doc_id) else {
+            return;
+        };
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.doc == doc_index && tab.pane == self.focused_pane)
+            .or_else(|| self.tabs.iter().position(|tab| tab.doc == doc_index))
+        else {
+            return;
+        };
+        self.activate_tab(tab_index, self.tabs[tab_index].pane, window, cx);
+        match &entry.position {
+            NavPosition::Text { selections, scroll } => {
+                if let Some(editor) = self.tabs[tab_index].editor.clone() {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_selections(selections, cx);
+                        editor.set_scroll_position(*scroll, cx);
+                    });
+                    window.focus(&editor.focus_handle(cx), cx);
+                }
+            }
+            NavPosition::Large { line } => {
+                if let Some(large) = self.docs[doc_index].large() {
+                    large.scroll_to_line(*line as u64);
+                    Self::schedule_large_repaint(cx);
+                }
+            }
+            NavPosition::Qem { line, column } => {
+                if let Some(shared) = self.docs[doc_index].qem().cloned() {
+                    let mut qem = shared.borrow_mut();
+                    qem.set_cursor(qem_engine::QemPosition::new(*line, *column), false);
+                    qem.scroll_to_line(*line);
+                    drop(qem);
+                    self.docs[doc_index].line_count = shared.borrow().row_count();
+                }
+            }
+            NavPosition::Hex { offset } => {
+                if let Some(hex) = self.docs[doc_index].hex_mut() {
+                    hex.cursor = (*offset).min(hex.bytes.len().saturating_sub(1));
+                    hex.clear_selection();
+                    hex.scroll
+                        .scroll_to_item(hex.cursor / 16, ScrollStrategy::Center);
+                }
+            }
+        }
+    }
+
+    fn gutter_bookmark_subscription(
+        &mut self,
+        editor: &Entity<CodeEditor>,
+        doc_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(
+            editor,
+            move |this: &mut Self, editor: Entity<CodeEditor>, event: &CodeEditorEvent, cx| {
+                if let CodeEditorEvent::GutterLineDecorationClicked(row) = event {
+                    let row = *row as usize;
+                    let editor_id = editor.entity_id();
+                    // The editor emits this from its mouse-down handler;
+                    // defer navigation so the editor is never updated
+                    // reentrantly from its own event.
+                    let _ = this;
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.gutter_bookmark_clicked(doc_id, row, editor_id, cx);
+                        });
+                    })
+                    .detach();
+                }
+            },
+        )
+    }
+
+    /// A click on the line-decoration strip jumps to a bookmark when that
+    /// row has one; otherwise the click is left to the editor's own gutter
+    /// behavior.
+    fn gutter_bookmark_clicked(
+        &mut self,
+        doc_id: u64,
+        row: usize,
+        editor_id: gpui::EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.doc_index_by_id(doc_id) else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        if !self.bookmark_rows(doc_id, &model, cx).contains(&row) {
+            return;
+        }
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| {
+                tab.doc == doc_index
+                    && tab
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.entity_id() == editor_id)
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.doc == doc_index && tab.editor.is_some())
+            })
+        else {
+            return;
+        };
+        self.record_navigation(cx);
+        let Some(editor) = self.tabs[tab_index].editor.clone() else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(&[Selection::collapsed(PointUtf16::new(row as u32, 0))], cx);
+            editor.reveal_position_in_center(PointUtf16::new(row as u32, 0), cx);
+        });
+        self.status = format!("Line {}", row + 1);
+        cx.notify();
+    }
+
+    fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.status = "Open an editable text file first".into();
+            cx.notify();
+            return;
+        };
+        let doc_index = tab.doc;
+        if self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+        {
+            self.status = "Bookmarks are available in editable text documents".into();
+            cx.notify();
+            return;
+        }
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let row = editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|selection| selection.head.row as usize)
+            .unwrap_or(0);
+        let doc_id = self.docs[doc_index].id;
+        let existing = self.bookmarks.get(&doc_id).and_then(|marks| {
+            marks
+                .iter()
+                .find(|mark| bookmark_row(&model, mark.decoration, cx) == Some(row))
+                .copied()
+        });
+        if let Some(mark) = existing {
+            model.update(cx, |model, cx| {
+                model.delta_decorations(None, &[mark.decoration], Vec::new(), cx);
+            });
+            if let Some(marks) = self.bookmarks.get_mut(&doc_id) {
+                marks.retain(|item| item.decoration != mark.decoration);
+            }
+            self.status = format!("Removed bookmark on line {}", row + 1);
+        } else {
+            let color = self.bookmark_color;
+            match add_bookmark_rows(&model, &[row], color, cx) {
+                Ok(ids) => {
+                    self.bookmarks.entry(doc_id).or_default().extend(
+                        ids.into_iter()
+                            .map(|decoration| Bookmark { decoration, color }),
+                    );
+                    self.bookmark_color = (self.bookmark_color + 1) % BOOKMARK_COLORS;
+                    self.status = format!("Bookmarked line {}", row + 1);
+                }
+                Err(err) => self.status = err,
+            }
+        }
+        cx.notify();
+    }
+
+    fn goto_bookmark(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Bookmarks are available in editable text documents".into();
+            cx.notify();
+            return;
+        };
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let current = editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|selection| selection.head.row as usize)
+            .unwrap_or(0);
+        let doc_id = self.docs[doc_index].id;
+        let mut rows = self.bookmark_rows(doc_id, &model, cx);
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            self.status = "No bookmarks in this document".into();
+            cx.notify();
+            return;
+        }
+        let row = if next {
+            rows.iter()
+                .copied()
+                .find(|row| *row > current)
+                .unwrap_or(rows[0])
+        } else {
+            rows.iter()
+                .copied()
+                .rev()
+                .find(|row| *row < current)
+                .unwrap_or(*rows.last().unwrap())
+        };
+        self.record_navigation(cx);
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(&[Selection::collapsed(PointUtf16::new(row as u32, 0))], cx);
+            editor.reveal_position_in_center(PointUtf16::new(row as u32, 0), cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        self.status = format!("Line {}", row + 1);
+        cx.notify();
+    }
+
+    fn bookmark_rows(
+        &self,
+        doc_id: u64,
+        model: &Entity<TextModel>,
+        cx: &Context<Self>,
+    ) -> Vec<usize> {
+        self.bookmarks
+            .get(&doc_id)
+            .map(|marks| {
+                marks
+                    .iter()
+                    .filter_map(|mark| bookmark_row(model, mark.decoration, cx))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear_bookmarks(&mut self, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Bookmarks are available in editable text documents".into();
+            cx.notify();
+            return;
+        };
+        let ids: Vec<DecorationId> = self
+            .bookmarks
+            .remove(&doc_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mark| mark.decoration)
+            .collect();
+        if !ids.is_empty() {
+            model.update(cx, |model, cx| {
+                model.delta_decorations(None, &ids, Vec::new(), cx);
+            });
+        }
+        self.status = "Cleared bookmarks".into();
+        cx.notify();
+    }
+
+    fn copy_marked_lines(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Bookmarks are available in editable text documents".into();
+            cx.notify();
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let mut rows = self.bookmark_rows(doc_id, &model, cx);
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            self.status = "No bookmarks in this document".into();
+            cx.notify();
+            return;
+        }
+        let text = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            rows.iter()
+                .map(|row| rope.line(*row as u32))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if cut {
+            self.delete_marked_rows(&model, &rows, cx);
+            self.status = format!("Cut {} marked lines", rows.len());
+        } else {
+            self.status = format!("Copied {} marked lines", rows.len());
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    fn delete_marked_lines(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let mut rows = self.bookmark_rows(doc_id, &model, cx);
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            self.status = "No bookmarks in this document".into();
+            cx.notify();
+            return;
+        }
+        self.delete_marked_rows(&model, &rows, cx);
+        self.status = format!("Deleted {} marked lines", rows.len());
+        cx.notify();
+    }
+
+    fn delete_marked_rows(
+        &mut self,
+        model: &Entity<TextModel>,
+        rows: &[usize],
+        cx: &mut Context<Self>,
+    ) {
+        let mut edits = Vec::with_capacity(rows.len());
+        {
+            let model = model.read(cx);
+            let line_count = model.line_count();
+            for &row in rows {
+                let row = row.min(line_count.saturating_sub(1) as usize);
+                let start = model.offset_at(PointUtf16::new(row as u32, 0));
+                let end = if (row as u32 + 1) < line_count {
+                    model.offset_at(PointUtf16::new(row as u32 + 1, 0))
+                } else {
+                    model.offset_at(PointUtf16::new(
+                        row as u32,
+                        model.line_len_utf16(row as u32),
+                    ))
+                };
+                if end > start {
+                    edits.push((start..end, String::new()));
+                }
+            }
+        }
+        edits.sort_by_key(|(range, _)| range.start);
+        let _ = model.update(cx, |model, cx| model.edit(edits, cx));
+        self.clear_bookmarks(cx);
+    }
+
+    fn invert_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Bookmarks are available in editable text documents".into();
+            cx.notify();
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let mut marked = self.bookmark_rows(doc_id, &model, cx);
+        marked.sort_unstable();
+        let line_count = model.read(cx).line_count() as usize;
+        if line_count > MAX_INVERT_MARKS {
+            self.status = format!("Invert is limited to {MAX_INVERT_MARKS} lines in this document");
+            cx.notify();
+            return;
+        }
+        let rows: Vec<usize> = (0..line_count)
+            .filter(|row| marked.binary_search(row).is_err())
+            .collect();
+        self.clear_bookmarks(cx);
+        match add_bookmark_rows(&model, &rows, self.bookmark_color, cx) {
+            Ok(ids) => {
+                self.bookmarks
+                    .entry(doc_id)
+                    .or_default()
+                    .extend(ids.into_iter().map(|decoration| Bookmark {
+                        decoration,
+                        color: self.bookmark_color,
+                    }));
+                self.status = format!("Inverted marks ({} lines)", rows.len());
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
+    fn cycle_bookmark_color(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let row = editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|selection| selection.head.row as usize)
+            .unwrap_or(0);
+        let doc_id = self.docs[doc_index].id;
+        let Some(index) = self.bookmarks.get(&doc_id).and_then(|marks| {
+            marks
+                .iter()
+                .position(|mark| bookmark_row(&model, mark.decoration, cx) == Some(row))
+        }) else {
+            self.status = "No bookmark on this line".into();
+            cx.notify();
+            return;
+        };
+        let color = (self.bookmarks[&doc_id][index].color + 1) % BOOKMARK_COLORS;
+        let id = self.bookmarks[&doc_id][index].decoration;
+        model.update(cx, |model, cx| {
+            model.change_decoration_options(id, bookmark_options(color), cx);
+        });
+        if let Some(marks) = self.bookmarks.get_mut(&doc_id) {
+            marks[index].color = color;
+        }
+        self.status = "Changed bookmark color".into();
+        cx.notify();
+    }
+
+    fn mark_search_results(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Mark All needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let path = self.docs[doc_index].path.clone();
+        let mut rows: Vec<usize> = self
+            .search_rows
+            .iter()
+            .filter_map(|row| {
+                let hit = row.hit.as_ref()?;
+                let same = match &row.target {
+                    SearchTarget::Doc(doc) => *doc == doc_index,
+                    SearchTarget::Path(candidate) => path.as_ref() == Some(candidate),
+                };
+                same.then_some(hit.line)
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.truncate(MAX_MARK_RESULTS);
+        if rows.is_empty() {
+            self.status = "No search results in the current file".into();
+            cx.notify();
+            return;
+        }
+        let existing = self.bookmark_rows(doc_id, &model, cx);
+        rows.retain(|row| !existing.contains(row));
+        let count = rows.len();
+        match add_bookmark_rows(&model, &rows, self.bookmark_color, cx) {
+            Ok(ids) => {
+                self.bookmarks
+                    .entry(doc_id)
+                    .or_default()
+                    .extend(ids.into_iter().map(|decoration| Bookmark {
+                        decoration,
+                        color: self.bookmark_color,
+                    }));
+                self.bookmark_color = (self.bookmark_color + 1) % BOOKMARK_COLORS;
+                self.status = format!("Marked {count} search result lines");
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
+    fn apply_pending_goto(
+        &mut self,
+        doc_index: usize,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, line, column)) = self.cli_goto.clone() else {
+            return;
+        };
+        if !same_path(path, &target) {
+            return;
+        }
+        self.cli_goto = None;
+        let row = line.saturating_sub(1);
+        if let Some(shared) = self.docs[doc_index].qem().cloned() {
+            let mut qem = shared.borrow_mut();
+            qem.set_cursor(
+                qem_engine::QemPosition::new(row as usize, column as usize),
+                false,
+            );
+            qem.scroll_to_line(row as usize);
+            drop(qem);
+            self.docs[doc_index].line_count = shared.borrow().row_count();
+            cx.notify();
+            return;
+        }
+        if let Some(large) = self.docs[doc_index].large() {
+            large.scroll_to_line(row as u64);
+            Self::schedule_large_repaint(cx);
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.doc == doc_index)
+            .and_then(|tab| tab.editor.clone())
+        else {
+            self.cli_goto = Some((target, line, column));
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model() else {
+            return;
+        };
+        let (row, column) = {
+            let model = model.read(cx);
+            let row = row.min(model.line_count().saturating_sub(1));
+            (row, column.min(model.line_len_utf16(row)))
+        };
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(&[Selection::collapsed(PointUtf16::new(row, column))], cx);
+            editor.reveal_position_in_center(PointUtf16::new(row, column), cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        self.status = format!("Line {}, Col {}", row + 1, column + 1);
         cx.notify();
     }
 
@@ -12340,10 +13390,92 @@ impl ZPad {
             cx.notify();
             return;
         }
-        self.diff_a = Some(active_doc);
-        self.diff_b = Some(other_doc);
+        self.open_diff_between(active_doc, other_doc, window, cx);
+    }
+
+    fn open_diff_between(
+        &mut self,
+        a: usize,
+        b: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_a = Some(a);
+        self.diff_b = Some(b);
         self.show_diff = true;
         self.build_diff(window, cx);
+    }
+
+    fn compare_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.status = "Open a text document first".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[tab.doc].is_large()
+            || self.docs[tab.doc].is_qem()
+            || self.docs[tab.doc].is_hex()
+        {
+            self.status = "Compare needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let base_doc = self.docs[tab.doc].id;
+        if let Some(index) = self.focused_index() {
+            // Keep the comparison base from being evicted as a preview tab
+            // while the target opens.
+            self.tabs[index].transient = false;
+        }
+        self.pending_compare = Some(PendingCompare {
+            base_doc,
+            target: path.clone(),
+        });
+        self.status = "Opening comparison file…".into();
+        self.open_path(path, window, cx);
+    }
+
+    fn finish_pending_compare_for(
+        &mut self,
+        doc_index: usize,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_compare.clone() else {
+            return;
+        };
+        if !same_path(path, &pending.target) {
+            return;
+        }
+        if self
+            .docs
+            .get(doc_index)
+            .is_none_or(DocumentState::is_pending)
+        {
+            // The open executor will call us again when this document lands.
+            return;
+        }
+        self.pending_compare = None;
+        let Some(base_index) = self.doc_index_by_id(pending.base_doc) else {
+            self.status = "The original comparison document was closed".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+        {
+            self.status = "Large, Qem and hex documents cannot be compared".into();
+            cx.notify();
+            return;
+        }
+        self.open_diff_between(base_index, doc_index, window, cx);
     }
 
     fn build_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12399,10 +13531,12 @@ impl ZPad {
         let diff = cx.new(|cx| DiffEditor::new(old, new, window, cx));
         let ignore_whitespace = self.diff_ignore_whitespace;
         let ignore_case = self.diff_ignore_case;
+        let ignore_blank_lines = self.diff_ignore_blank_lines;
         diff.update(cx, |diff, cx| {
             let mut options = diff.options().clone();
             options.ignore_trim_whitespace = ignore_whitespace;
             options.ignore_case = ignore_case;
+            options.ignore_blank_lines = ignore_blank_lines;
             diff.update_options(options, cx);
         });
         self.diff = Some(diff);
@@ -12412,11 +13546,13 @@ impl ZPad {
     fn update_diff_options(&mut self, cx: &mut Context<Self>) {
         let ignore_whitespace = self.diff_ignore_whitespace;
         let ignore_case = self.diff_ignore_case;
+        let ignore_blank_lines = self.diff_ignore_blank_lines;
         if let Some(diff) = self.diff.clone() {
             diff.update(cx, |diff, cx| {
                 let mut options = diff.options().clone();
                 options.ignore_trim_whitespace = ignore_whitespace;
                 options.ignore_case = ignore_case;
+                options.ignore_blank_lines = ignore_blank_lines;
                 diff.update_options(options, cx);
             });
         }
@@ -12424,10 +13560,10 @@ impl ZPad {
     }
 
     fn toggle_diff_option(&mut self, which: u8, cx: &mut Context<Self>) {
-        if which == 0 {
-            self.diff_ignore_whitespace = !self.diff_ignore_whitespace;
-        } else {
-            self.diff_ignore_case = !self.diff_ignore_case;
+        match which {
+            0 => self.diff_ignore_whitespace = !self.diff_ignore_whitespace,
+            1 => self.diff_ignore_case = !self.diff_ignore_case,
+            _ => self.diff_ignore_blank_lines = !self.diff_ignore_blank_lines,
         }
         self.update_diff_options(cx);
     }
@@ -12832,6 +13968,123 @@ impl ZPad {
         true
     }
 
+    /// Searches inside the current editor selection. The text is bounded by
+    /// the selection, so this can stay synchronous and reuse the same result
+    /// rows as the other scopes.
+    fn run_selection_search(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.search_scope != SearchScope::Selection {
+            return false;
+        }
+        if self.search_hex {
+            self.search_busy = false;
+            self.search_error = "Hex search is not available in a selection".into();
+            self.status = self.search_error.clone();
+            cx.notify();
+            return true;
+        }
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.search_busy = false;
+            self.status = "Open a file to search".into();
+            cx.notify();
+            return true;
+        };
+        if self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+        {
+            self.search_busy = false;
+            self.status = "Selection search needs an editable text document".into();
+            cx.notify();
+            return true;
+        }
+        let Some(editor) = self.active_tab().and_then(|tab| tab.editor.clone()) else {
+            self.search_busy = false;
+            self.status = "This tab has no text editor".into();
+            cx.notify();
+            return true;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return true;
+        };
+        let selection = editor
+            .read(cx)
+            .selections()
+            .into_iter()
+            .find(|selection| selection.anchor != selection.head);
+        let Some(selection) = selection else {
+            self.search_busy = false;
+            self.status = "Select the text to search first".into();
+            cx.notify();
+            return true;
+        };
+        let (start, end) = if (selection.anchor.row, selection.anchor.column)
+            <= (selection.head.row, selection.head.column)
+        {
+            (selection.anchor, selection.head)
+        } else {
+            (selection.head, selection.anchor)
+        };
+        let query = self.search_query.clone();
+        self.settings.record_search(&query);
+        self.persist.settings(&self.settings);
+        let searcher = match search::Searcher::new(&query, self.search_options()) {
+            Ok(searcher) => searcher,
+            Err(err) => {
+                self.search_busy = false;
+                self.search_error = err.to_string();
+                self.status = self.search_error.clone();
+                cx.notify();
+                return true;
+            }
+        };
+        let hit_rows = {
+            let model = model.read(cx);
+            // The model stores LF in its rope; searching the LF form keeps
+            // byte offsets aligned with `offset_at` for CRLF documents.
+            let text = model.value_in_range(start..end, EndOfLinePreference::Lf);
+            if text.len() > 2 << 20 {
+                self.search_busy = false;
+                self.status = "Selection search is limited to 2 MB".into();
+                cx.notify();
+                return true;
+            }
+            let base_offset = model.offset_at(start);
+            let rope = model.buffer().rope();
+            let target = SearchTarget::Doc(doc_index);
+            let mut rows = Vec::new();
+            for hit in searcher.search(&text, 2000) {
+                let doc_start = base_offset + hit.start;
+                let doc_end = base_offset + hit.end;
+                let start = model.position_at(doc_start);
+                let line_text = rope.line(start.row);
+                rows.push(SearchRow::hit(
+                    target.clone(),
+                    search::Hit {
+                        start: doc_start,
+                        end: doc_end,
+                        line: start.row as usize,
+                        column: start.column as usize,
+                    },
+                    clip_preview(&line_text, hit.column),
+                ));
+            }
+            rows
+        };
+        let count = hit_rows.len();
+        let mut rows = Vec::with_capacity(count + 1);
+        rows.push(SearchRow::header(SearchTarget::Doc(doc_index), count));
+        rows.extend(hit_rows);
+        self.search_busy = false;
+        self.search_cancel = None;
+        self.search_rows = rows;
+        self.search_sel = usize::from(self.search_rows.len() > 1);
+        self.search_truncated = count >= 2000;
+        self.search_skipped = 0;
+        self.status = format!("{count} matches in selection");
+        cx.notify();
+        true
+    }
+
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.stop_search();
         self.search_rows.clear();
@@ -12843,6 +14096,9 @@ impl ZPad {
             self.search_busy = false;
             self.status.clear();
             cx.notify();
+            return;
+        }
+        if self.run_selection_search(cx) {
             return;
         }
         if self.run_current_search(cx) {
@@ -13617,6 +14873,9 @@ impl ZPad {
             return;
         };
         let pane = self.tabs[tab_index].pane;
+        if self.active_tab().is_some_and(|tab| tab.doc == doc_index) {
+            self.record_navigation(cx);
+        }
         self.activate_tab(tab_index, pane, window, cx);
         if let Some(shared) = self.docs[doc_index].qem().cloned() {
             let mut qem = shared.borrow_mut();
@@ -14566,8 +15825,25 @@ impl Render for ZPad {
             }
         }
         let forwarded = std::mem::take(&mut self.pending_instance_paths);
-        for path in forwarded {
-            self.open_any(PathBuf::from(path), window, cx);
+        let mut forwarded = forwarded.into_iter().peekable();
+        while let Some(item) = forwarded.next() {
+            if let Some(line) = item
+                .strip_prefix('+')
+                .and_then(|line| line.parse::<u32>().ok())
+            {
+                if let Some(path) = forwarded.next() {
+                    self.cli_goto = Some((PathBuf::from(&path), line.max(1), 1));
+                    self.open_any(PathBuf::from(path), window, cx);
+                }
+                continue;
+            }
+            let (path, goto) = parse_cli_args(vec![std::ffi::OsString::from(item)]);
+            if let (Some(path), Some((line, column))) = (&path, goto) {
+                self.cli_goto = Some((path.clone(), line, column));
+            }
+            if let Some(path) = path {
+                self.open_any(path, window, cx);
+            }
         }
         self.ensure_function_list(cx);
         let document_statistics = if self.show_statistics {
@@ -15568,6 +16844,16 @@ impl Render for ZPad {
                                                 cx,
                                                 |this, cx| this.toggle_diff_option(1, cx),
                                             ))
+                                            .child(diff_toggle_button(
+                                                "diff-ignore-blank",
+                                                "Ignore blank",
+                                                self.diff_ignore_blank_lines,
+                                                t.muted,
+                                                t.accent,
+                                                t.border,
+                                                cx,
+                                                |this, cx| this.toggle_diff_option(2, cx),
+                                            ))
                                             .child(div().flex_1())
                                             .child(diff_side_button(
                                                 "diff-copy-patch",
@@ -15774,6 +17060,10 @@ impl Render for ZPad {
                             offset: *offset,
                         },
                         PromptKind::HexGoto => PromptKind::HexGoto,
+                        PromptKind::Sequence { config, stage } => PromptKind::Sequence {
+                            config: config.clone(),
+                            stage: *stage,
+                        },
                     },
                     value: prompt.value.clone(),
                     error: prompt.error.clone(),
@@ -18389,6 +19679,7 @@ fn search_overlay(
                         3 => this.search_scope = SearchScope::CurrentFile,
                         4 => this.search_scope = SearchScope::OpenFiles,
                         5 => this.search_scope = SearchScope::Workspace,
+                        7 => this.search_scope = SearchScope::Selection,
                         _ => this.search_hex = !this.search_hex,
                     }
                     this.search_input_changed(cx);
@@ -18440,6 +19731,7 @@ fn search_overlay(
                         .justify_between()
                         .child(div().text_size(px(15.)).child(match scope {
                             SearchScope::CurrentFile => "Search Current File",
+                            SearchScope::Selection => "Search Selection",
                             SearchScope::OpenFiles => "Search Open Files",
                             SearchScope::Workspace => "Search Workspace",
                         }))
@@ -18515,6 +19807,13 @@ fn search_overlay(
                             3,
                         ))
                         .child(toggle(
+                            "search-scope-selection",
+                            "Selection",
+                            scope == SearchScope::Selection,
+                            cx,
+                            7,
+                        ))
+                        .child(toggle(
                             "search-scope-open",
                             "Open Files",
                             scope == SearchScope::OpenFiles,
@@ -18569,10 +19868,37 @@ fn search_overlay(
                                     .child("Expand"),
                             )
                         })
-                        .when(scope != SearchScope::OpenFiles && !query.is_empty(), |el| {
+                        .when(
+                            !matches!(scope, SearchScope::OpenFiles | SearchScope::Selection)
+                                && !query.is_empty(),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("search-replace-button")
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .bg(rgba(border))
+                                        .hover(move |style| style.bg(rgba(hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.begin_prompt(
+                                                PromptKind::SearchReplace,
+                                                String::new(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Replace…"),
+                                )
+                            },
+                        )
+                        .when(!rows.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .id("search-replace-button")
+                                    .id("search-mark-all")
                                     .h(px(22.))
                                     .px(px(8.))
                                     .flex()
@@ -18583,13 +19909,9 @@ fn search_overlay(
                                     .bg(rgba(border))
                                     .hover(move |style| style.bg(rgba(hover)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.begin_prompt(
-                                            PromptKind::SearchReplace,
-                                            String::new(),
-                                            cx,
-                                        );
+                                        this.mark_search_results(cx);
                                     }))
-                                    .child("Replace…"),
+                                    .child("Mark All"),
                             )
                         })
                         .child(div().flex_1())
@@ -20886,6 +22208,7 @@ fn recent_overlay(
         .bg(gpui::rgba(0x00000055))
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_recent = false;
+            this.compare_recent = false;
             cx.notify();
         }))
         .child(
@@ -20938,6 +22261,7 @@ fn recent_overlay(
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_recent = false;
+                                    this.compare_recent = false;
                                     cx.notify();
                                 }))
                                 .child("Close"),
@@ -20985,6 +22309,7 @@ fn app_menu_overlay(
                 CommandId::SearchWorkspace,
                 CommandId::SearchReplace,
                 CommandId::SearchHistory,
+                CommandId::MarkSearchResults,
             ][..],
         ),
         (
@@ -20992,6 +22317,16 @@ fn app_menu_overlay(
             &[
                 CommandId::InsertSnippet,
                 CommandId::GoToLine,
+                CommandId::InsertSequence,
+                CommandId::ToggleBookmark,
+                CommandId::NextBookmark,
+                CommandId::PrevBookmark,
+                CommandId::ClearBookmarks,
+                CommandId::CopyMarkedLines,
+                CommandId::CutMarkedLines,
+                CommandId::DeleteMarkedLines,
+                CommandId::InvertMarks,
+                CommandId::CycleBookmarkColor,
                 CommandId::SortLinesAscending,
                 CommandId::SortLinesDescending,
                 CommandId::DeleteDuplicateLines,
@@ -21020,6 +22355,11 @@ fn app_menu_overlay(
                 CommandId::ToggleFunctionList,
                 CommandId::ToggleMinimap,
                 CommandId::ToggleIndentGuides,
+                CommandId::CompareOpenTabs,
+                CommandId::CompareWithFile,
+                CommandId::CompareWithRecent,
+                CommandId::NavigateBack,
+                CommandId::NavigateForward,
                 CommandId::Fullscreen,
                 CommandId::Settings,
             ][..],
@@ -21214,6 +22554,12 @@ fn prompt_overlay(
         PromptKind::InsertCharacter => "Insert Character",
         PromptKind::HexByte { .. } => "Edit byte",
         PromptKind::HexGoto => "Go to hex offset",
+        PromptKind::Sequence { stage, .. } => match stage {
+            0 => "Column sequence · start",
+            1 => "Column sequence · step",
+            2 => "Column sequence · base",
+            _ => "Column sequence · format",
+        },
     };
     let placeholder = match &prompt.kind {
         PromptKind::LargeFileViewMb => format!(
@@ -21237,6 +22583,12 @@ fn prompt_overlay(
             format!("Hex value at 0x{offset:X} (1–2 digits)")
         }
         PromptKind::HexGoto => "Decimal offset or 0x…".to_string(),
+        PromptKind::Sequence { stage, .. } => match stage {
+            0 => "Start value (empty = 1)".to_string(),
+            1 => "Step (empty = 1)".to_string(),
+            2 => "Base: 2, 8, 10 or 16 (empty = 10)".to_string(),
+            _ => "pad|prefix|suffix|repeat (empty = 0|||1)".to_string(),
+        },
         _ => "Type a name".to_string(),
     };
     let mut panel = div()
@@ -22268,6 +23620,243 @@ fn font_picker_overlay(
                 .child(div().text_size(px(16.)).child("Font family"))
                 .child(list),
         )
+}
+
+/// Parses `[+line] [file[:line[:column]]]`. An existing path always wins over
+/// the `:line` shorthand, so a Unix file name containing a colon still opens.
+fn parse_cli_args(args: Vec<std::ffi::OsString>) -> (Option<PathBuf>, Option<(u32, u32)>) {
+    let Some(first) = args.first() else {
+        return (None, None);
+    };
+    let first = first.to_string_lossy();
+    if let Some(line) = first
+        .strip_prefix('+')
+        .and_then(|line| line.parse::<u32>().ok())
+    {
+        let path = args.get(1).map(PathBuf::from);
+        return (path, Some((line.max(1), 1)));
+    }
+    let path = PathBuf::from(first.as_ref());
+    if path.exists() {
+        return (Some(path), None);
+    }
+    if let Some((path, line, column)) = parse_path_line(&first) {
+        return (Some(path), Some((line, column)));
+    }
+    (Some(path), None)
+}
+
+fn parse_path_line(raw: &str) -> Option<(PathBuf, u32, u32)> {
+    let (rest, last) = raw.rsplit_once(':')?;
+    if last.is_empty() || !last.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let last = last.parse::<u32>().ok()?;
+    if let Some((path, line)) = rest.rsplit_once(':')
+        && !path.is_empty()
+        && !line.is_empty()
+        && line.chars().all(|ch| ch.is_ascii_digit())
+    {
+        let line = line.parse::<u32>().ok()?;
+        return Some((PathBuf::from(path), line.max(1), last.max(1)));
+    }
+    Some((PathBuf::from(rest), last.max(1), 1))
+}
+
+fn bookmark_color_hsla(index: u8) -> gpui::Hsla {
+    let color = match index % BOOKMARK_COLORS {
+        0 => 0x4fc1ff,
+        1 => 0xf14c4c,
+        2 => 0x89d185,
+        3 => 0xe8a33d,
+        _ => 0xc586fc,
+    };
+    gpui::rgb(color).into()
+}
+
+fn bookmark_options(index: u8) -> DecorationOptions {
+    let color = bookmark_color_hsla(index);
+    DecorationOptions {
+        gutter_bar: Some(color),
+        lines_decoration_text: Some((SharedString::from("●"), color)),
+        line_number_color: Some(color),
+        is_whole_line: true,
+        show_if_collapsed: true,
+        ..DecorationOptions::default()
+    }
+}
+
+fn bookmark_row(model: &Entity<TextModel>, id: DecorationId, cx: &Context<ZPad>) -> Option<usize> {
+    let model = model.read(cx);
+    let decoration = model.decoration(id)?;
+    Some(model.position_at(decoration.range.start).row as usize)
+}
+
+fn add_bookmark_rows(
+    model: &Entity<TextModel>,
+    rows: &[usize],
+    color: u8,
+    cx: &mut Context<ZPad>,
+) -> Result<Vec<DecorationId>, String> {
+    let mut rows = rows.to_vec();
+    rows.sort_unstable();
+    rows.dedup();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = bookmark_options(color);
+    let decorations: Vec<(std::ops::Range<usize>, DecorationOptions)> = {
+        let model = model.read(cx);
+        let line_count = model.line_count();
+        if line_count == 0 {
+            return Err("The document has no lines".into());
+        }
+        let total = model.buffer().rope().len();
+        rows.iter()
+            .map(|row| {
+                let row = (*row).min(line_count.saturating_sub(1) as usize) as u32;
+                let start = model.offset_at(PointUtf16::new(row, 0));
+                let line_end = model.offset_at(PointUtf16::new(row, model.line_len_utf16(row)));
+                let end = if line_end > start {
+                    line_end
+                } else {
+                    (start + 1).min(total)
+                };
+                (start..end, options.clone())
+            })
+            .collect()
+    };
+    Ok(model.update(cx, |model, cx| {
+        model.delta_decorations(None, &[], decorations, cx)
+    }))
+}
+
+/// Formats one sequence value. Negative values keep a leading `-` outside the
+/// zero padding; base 16 is uppercase like notepad--'s column fill.
+fn format_sequence_value(value: i128, base: u32, pad: usize) -> String {
+    let digits = match base {
+        2 => format!("{:b}", value.unsigned_abs()),
+        8 => format!("{:o}", value.unsigned_abs()),
+        16 => format!("{:X}", value.unsigned_abs()),
+        _ => value.unsigned_abs().to_string(),
+    };
+    let digits = if digits.len() < pad {
+        format!("{digits:0>pad$}")
+    } else {
+        digits
+    };
+    if value < 0 {
+        format!("-{digits}")
+    } else {
+        digits
+    }
+}
+
+/// Parses `pad|prefix|suffix|repeat`; empty fields keep their defaults.
+fn parse_sequence_format(value: &str) -> Result<(usize, String, String, usize), String> {
+    if value.is_empty() {
+        return Ok((0, String::new(), String::new(), 1));
+    }
+    let fields: Vec<&str> = value.splitn(4, '|').collect();
+    if fields.len() < 4 {
+        return Err("Use pad|prefix|suffix|repeat, e.g. 3|item-||1".into());
+    }
+    let pad = if fields[0].is_empty() {
+        0
+    } else {
+        fields[0]
+            .parse::<usize>()
+            .map_err(|_| "Pad must be a non-negative integer".to_string())?
+    };
+    if pad > 64 {
+        return Err("Pad must be at most 64".into());
+    }
+    let repeat = if fields[3].is_empty() {
+        1
+    } else {
+        fields[3]
+            .parse::<usize>()
+            .map_err(|_| "Repeat must be a positive integer".to_string())?
+    };
+    if !(1..=1000).contains(&repeat) {
+        return Err("Repeat must be between 1 and 1000".into());
+    }
+    Ok((pad, fields[1].to_string(), fields[2].to_string(), repeat))
+}
+
+/// Builds the insertion edits for a sequence fill. Kept separate from the
+/// command so the row/column mapping and formatting are unit-testable.
+type SequenceEdits = Vec<(std::ops::Range<usize>, String)>;
+
+fn sequence_edits(
+    model: &TextModel,
+    selections: &[Selection],
+    config: &SequenceConfig,
+) -> Result<(SequenceEdits, usize), String> {
+    let targets = sequence_targets(selections);
+    if targets.is_empty() {
+        return Err("Place the cursor or select the target lines first".into());
+    }
+    if targets.len() > MAX_SEQUENCE_LINES {
+        return Err(format!(
+            "Sequence insertion is limited to {MAX_SEQUENCE_LINES} lines"
+        ));
+    }
+    let estimated_bytes = targets
+        .len()
+        .saturating_mul(config.prefix.len() + config.suffix.len() + config.pad + 32)
+        .saturating_mul(config.repeat.max(1));
+    if estimated_bytes > 16 << 20 {
+        return Err("The generated sequence would exceed 16 MB".into());
+    }
+    let mut edits = Vec::with_capacity(targets.len());
+    let mut value = config.start;
+    for &(row, column) in &targets {
+        let row = row.min(model.line_count().saturating_sub(1));
+        let column = column.min(model.line_len_utf16(row));
+        let offset = model.offset_at(PointUtf16::new(row, column));
+        let item = format_sequence_value(value, config.base, config.pad);
+        let text =
+            format!("{}{}{}", config.prefix, item, config.suffix).repeat(config.repeat.max(1));
+        edits.push((offset..offset, text));
+        value = value.saturating_add(config.step);
+    }
+    Ok((edits, targets.len()))
+}
+
+/// Target `(row, column)` pairs for a sequence insertion. Multiple cursors
+/// use their own rows/columns; one range selection covers all its lines.
+fn sequence_targets(selections: &[Selection]) -> Vec<(u32, u32)> {
+    let mut targets = Vec::new();
+    if selections.len() > 1 {
+        for selection in selections {
+            targets.push((selection.head.row, selection.head.column));
+        }
+    } else if let Some(selection) = selections.first() {
+        let first = selection.anchor.row.min(selection.head.row);
+        let last = selection.anchor.row.max(selection.head.row);
+        let column = selection.anchor.column.min(selection.head.column);
+        for row in first..=last {
+            targets.push((row, column));
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if absolute(a) == absolute(b) {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn effective_shortcut_for(settings: &Settings, command: CommandId) -> Option<String> {
@@ -23724,7 +25313,7 @@ fn main() {
         session::Session::default()
     };
 
-    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let (initial, initial_goto) = parse_cli_args(std::env::args_os().skip(1).collect());
     let forwarded = single_instance::forwarded_args(std::env::args().skip(1));
     let mut instance_rx = single_instance::acquire(&data_dir, &forwarded);
     let dark = zpad_theme::resolve(&settings.theme, true).dark;
@@ -23777,6 +25366,7 @@ fn main() {
                     persist_for_ui.clone(),
                     restored.clone(),
                     initial.clone(),
+                    initial_goto,
                     instance_rx.take(),
                     window,
                     cx,
@@ -25001,5 +26591,125 @@ mod tests {
             sequential.as_secs_f64() * 1000.0
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn column_sequence_targets_follow_ranges_and_cursors() {
+        let range =
+            sequence_targets(&[Selection::new(PointUtf16::new(1, 3), PointUtf16::new(3, 5))]);
+        assert_eq!(range, vec![(1, 3), (2, 3), (3, 3)]);
+
+        let cursors = sequence_targets(&[
+            Selection::collapsed(PointUtf16::new(0, 2)),
+            Selection::collapsed(PointUtf16::new(2, 4)),
+        ]);
+        assert_eq!(cursors, vec![(0, 2), (2, 4)]);
+
+        assert!(sequence_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn sequence_edits_follow_line_columns() {
+        let model = TextModel::new("a\nbb\nccc");
+        let config = SequenceConfig {
+            start: 1,
+            step: 1,
+            base: 10,
+            pad: 2,
+            prefix: String::new(),
+            suffix: String::new(),
+            repeat: 1,
+        };
+        let selections = [Selection::new(PointUtf16::new(0, 1), PointUtf16::new(2, 1))];
+        let (edits, count) = sequence_edits(&model, &selections, &config).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            edits
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["01", "02", "03"]
+        );
+        assert_eq!(
+            edits
+                .iter()
+                .map(|(range, _)| range.start)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 6]
+        );
+    }
+
+    #[test]
+    fn sequence_values_format_bases_and_padding() {
+        assert_eq!(format_sequence_value(7, 2, 0), "111");
+        assert_eq!(format_sequence_value(8, 8, 3), "010");
+        assert_eq!(format_sequence_value(255, 16, 4), "00FF");
+        assert_eq!(format_sequence_value(-42, 10, 4), "-0042");
+        assert_eq!(format_sequence_value(12, 10, 0), "12");
+    }
+
+    #[test]
+    fn sequence_format_parses_affixes_and_repeat() {
+        assert_eq!(
+            parse_sequence_format("3|item-|!|2").unwrap(),
+            (3, "item-".into(), "!".into(), 2)
+        );
+        assert_eq!(
+            parse_sequence_format("").unwrap(),
+            (0, String::new(), String::new(), 1)
+        );
+        assert!(parse_sequence_format("1|only-two").is_err());
+        assert!(parse_sequence_format("0|||0").is_err());
+    }
+
+    #[test]
+    fn command_metadata_and_default_shortcuts_are_valid() {
+        let mut ids = HashSet::new();
+        for command in CommandId::ALL {
+            assert!(!command.label().is_empty());
+            assert!(ids.insert(command.id()), "duplicate id {}", command.id());
+            let accelerator = command.default_accelerator();
+            if !accelerator.is_empty() {
+                assert!(
+                    gpui::Keystroke::parse(accelerator).is_ok(),
+                    "invalid accelerator {accelerator}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_ignore_blank_lines_keeps_original_rows() {
+        use gpui_monaco::diff::{DiffOptions, compute_diff};
+        let options = DiffOptions {
+            ignore_blank_lines: true,
+            ..DiffOptions::default()
+        };
+        let diff = compute_diff(&["a", "", "b", "", "c"], &["a", "b", "x", "c"], &options);
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].original.to_string(), "[5,5)");
+        assert_eq!(diff.changes[0].modified.to_string(), "[3,4)");
+
+        let blank_only = compute_diff(&["", "  "], &["a"], &options);
+        assert_eq!(blank_only.changes.len(), 1);
+        assert_eq!(blank_only.changes[0].original.to_string(), "[1,1)");
+        assert_eq!(blank_only.changes[0].modified.to_string(), "[1,2)");
+    }
+
+    #[test]
+    fn cli_paths_accept_line_and_column() {
+        assert_eq!(
+            parse_path_line("/tmp/a.txt:12:3").unwrap(),
+            (PathBuf::from("/tmp/a.txt"), 12, 3)
+        );
+        assert_eq!(
+            parse_path_line("/tmp/a.txt:12").unwrap(),
+            (PathBuf::from("/tmp/a.txt"), 12, 1)
+        );
+        assert!(parse_path_line("/tmp/a.txt").is_none());
+
+        let (path, goto) = parse_cli_args(vec!["+9".into(), "/tmp/a.txt".into()]);
+        assert_eq!(path, Some(PathBuf::from("/tmp/a.txt")));
+        assert_eq!(goto, Some((9, 1)));
     }
 }

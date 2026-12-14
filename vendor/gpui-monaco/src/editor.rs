@@ -89,6 +89,9 @@ pub enum CodeEditorEvent {
     Focused,
     /// The editor lost focus (Monaco `onDidBlurEditorText`).
     Blurred,
+    /// The user clicked the line-decoration strip in the gutter. `row` is
+    /// 0-based. Hosts use this for bookmark/mark navigation.
+    GutterLineDecorationClicked(u32),
     /// Go to definition led to another model: the host should open it.
     /// Not emitted when an opener from
     /// [`register_editor_opener`](crate::register_editor_opener) opened it.
@@ -6063,6 +6066,16 @@ impl CodeEditor {
         let in_gutter = event.position.x < layout.text_bounds.left();
         // Monaco `_onMouseDown`: in the gutter, only the line numbers select
         // (with `selectOnLineNumbers`).
+        // The line-decoration strip is host-owned (bookmarks, marks). Report
+        // the clicked row so the app can navigate without consuming other
+        // gutter gestures such as folding.
+        if in_gutter
+            && event.button == MouseButton::Left
+            && mouse.target.kind == crate::mouse_target::MouseTargetKind::GutterLineDecorations
+            && let Some(position) = mouse.target.position
+        {
+            cx.emit(CodeEditorEvent::GutterLineDecorationClicked(position.row));
+        }
         if in_gutter
             && !(self.options.select_on_line_numbers
                 && mouse.target.kind == crate::mouse_target::MouseTargetKind::GutterLineNumbers)

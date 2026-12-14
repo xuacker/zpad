@@ -80,6 +80,17 @@ The current shell has:
 - Optional auto-save after 1.2 s of idle editing. It skips read-only, large
   and untitled documents, pauses on external metadata conflicts and writes
   atomically through the same path as manual saves.
+- Column sequence insertion (`Ctrl+Alt+N`) fills every cursor row or every
+  line of a range with a configurable start/step/base/padding/prefix/suffix/
+  repeat sequence as one undo step. Five-color gutter bookmarks support
+  next/previous, clear, copy/cut/delete marked lines and invert; search
+  results can be marked in one action. Back/forward (`Alt+←/→`) restores
+  tab, cursor and scroll; the CLI accepts `file:line[:column]` and
+  `+line file`.
+- The unified search panel adds an in-selection scope and a Mark All action.
+  Text diff is available from the palette as Compare Open Tabs, Compare with
+  File and Compare with Recent, and can ignore whitespace, case or blank
+  lines.
 - A lazy workspace tree (with a filename filter that keeps matching files and
   their ancestor folders) and 33 language associations: the bundled
   tree-sitter grammars plus official tree-sitter grammars for Go, Python,
@@ -88,9 +99,10 @@ The current shell has:
   C, C++, Go, Rust, Python, Java, PHP and Shell expose Function List symbols
   through tree-sitter tags, with fixtures in `testdata/functions/`.
 - Files at or above the configurable large-file threshold (default
-  50 MB, 1–200 MB) open in a read-only mmap virtual view: only the
-  visible rows are rendered, the full line index is built in the background,
-  and grouped search scans the snapshot without copying it. Non-UTF-8 files
+  20 MB, aligned with the read-only threshold) open in a read-only mmap
+  virtual view: only the visible rows are rendered, the full line index is
+  built in the background, and grouped search scans the snapshot without
+  copying it. Non-UTF-8 files
   are converted once into the cached UTF-8 form first (see above). The view
   supports line/range selection and Ctrl+C, Shift+wheel horizontal
   scrolling, and a debounced find-in-file bar with match navigation.
@@ -302,7 +314,7 @@ testdata/              fixtures (generated large files are git-ignored)
 two-level line checkpoints, and 1 GiB benchmarks. `zpad-search` adds literal,
 Aho-Corasick and regex search over immutable snapshots with cancellation and
 version checks. The app routes files at or above the configurable threshold
-(default 50 MB) to a read-only virtual view in
+(default 20 MB) to a read-only virtual view in
 `crates/zpad-app/src/large_file.rs`; normal files never enter that path. Piece Table editing of large files is not part of this phase; the
 trade-off is recorded in `docs/decisions.md`.
 

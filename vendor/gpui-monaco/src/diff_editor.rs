@@ -141,6 +141,8 @@ pub struct DiffEditorOptions {
     pub split_view_default_ratio: f32,
     /// Ignore leading and trailing whitespace changes (default `true`).
     pub ignore_trim_whitespace: bool,
+    /// Ignore whitespace-only lines when comparing (default `false`).
+    pub ignore_blank_lines: bool,
     /// Compare lines case-insensitively (default `false`). Columns and the
     /// displayed text keep the original casing; only the comparison folds.
     pub ignore_case: bool,
@@ -279,6 +281,7 @@ impl Default for DiffEditorOptions {
             enable_split_view_resizing: true,
             split_view_default_ratio: 0.5,
             ignore_trim_whitespace: true,
+            ignore_blank_lines: false,
             ignore_case: false,
             max_computation_time_ms: 5000,
             render_indicators: true,
@@ -378,34 +381,41 @@ pub(crate) fn compute_document_diff<S: AsRef<str>>(
         if is_empty(modified) {
             return (LinesDiff::default(), true);
         }
-        let line_count = modified.len();
-        let last_column = modified[line_count - 1].as_ref().encode_utf16().count() + 1;
-        let change = DetailedLineRangeMapping::new(
-            LineRange::new(1, 2),
-            LineRange::new(1, line_count + 1),
-            vec![RangeMapping::new(
-                crate::diff::Range::new(1, 1, 1, 1),
-                crate::diff::Range::new(1, 1, line_count, last_column),
-            )],
-        );
-        let diff = LinesDiff {
-            changes: vec![change],
-            moves: Vec::new(),
-            hit_timeout: false,
-        };
-        return (diff, false);
+        // With blank-line filtering the fast path would report a change for
+        // a modified side made only of blank lines; let the filtered diff
+        // decide instead.
+        if !options.ignore_blank_lines {
+            let line_count = modified.len();
+            let last_column = modified[line_count - 1].as_ref().encode_utf16().count() + 1;
+            let change = DetailedLineRangeMapping::new(
+                LineRange::new(1, 2),
+                LineRange::new(1, line_count + 1),
+                vec![RangeMapping::new(
+                    crate::diff::Range::new(1, 1, 1, 1),
+                    crate::diff::Range::new(1, 1, line_count, last_column),
+                )],
+            );
+            let diff = LinesDiff {
+                changes: vec![change],
+                moves: Vec::new(),
+                hit_timeout: false,
+            };
+            return (diff, false);
+        }
     }
     let diff = match algorithm {
         DiffAlgorithm::Advanced => compute_diff(original, modified, options),
         DiffAlgorithm::Legacy => compute_legacy_diff(original, modified, options),
     };
     // Monaco's worker: `identical` when there are no changes and the
-    // texts are equal.
+    // texts are equal. With `ignore_blank_lines`, equal after dropping
+    // whitespace-only lines is identical for this comparison.
     let identical = diff.changes.is_empty()
-        && original
-            .iter()
-            .map(AsRef::as_ref)
-            .eq(modified.iter().map(AsRef::as_ref));
+        && (options.ignore_blank_lines
+            || original
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(modified.iter().map(AsRef::as_ref)));
     (diff, identical)
 }
 
@@ -2978,6 +2988,7 @@ impl DiffEditor {
     pub fn update_options(&mut self, mut options: DiffEditorOptions, cx: &mut Context<Self>) {
         options.split_view_default_ratio = clamp_split_view_ratio(options.split_view_default_ratio);
         let recompute = options.ignore_trim_whitespace != self.options.ignore_trim_whitespace
+            || options.ignore_blank_lines != self.options.ignore_blank_lines
             || options.ignore_case != self.options.ignore_case
             || options.max_computation_time_ms != self.options.max_computation_time_ms
             || options.show_moves != self.options.show_moves
@@ -4014,6 +4025,7 @@ impl DiffEditor {
         let ignore_case = self.options.ignore_case;
         let options = DiffOptions {
             ignore_trim_whitespace: self.options.ignore_trim_whitespace,
+            ignore_blank_lines: self.options.ignore_blank_lines,
             max_computation_time_ms: self.options.max_computation_time_ms,
             compute_moves: self.options.show_moves,
             extend_to_subwords: false,

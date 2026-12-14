@@ -79,6 +79,14 @@ pub fn forwarded_args(args: impl Iterator<Item = String>) -> Vec<String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     args.filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
         .map(|arg| {
+            // Keep the `+line` cursor argument for the receiving instance;
+            // turning it into an absolute path would lose its meaning.
+            if arg
+                .strip_prefix('+')
+                .is_some_and(|line| !line.is_empty() && line.chars().all(|ch| ch.is_ascii_digit()))
+            {
+                return arg;
+            }
             let path = Path::new(&arg);
             if path.is_absolute() {
                 arg

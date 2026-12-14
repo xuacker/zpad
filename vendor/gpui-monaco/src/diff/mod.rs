@@ -46,6 +46,9 @@ pub struct DiffOptions {
     /// Treat lines that differ only in leading/trailing whitespace as equal
     /// (no character-level changes are reported for such differences).
     pub ignore_trim_whitespace: bool,
+    /// Ignore whitespace-only lines entirely. Changes are mapped back to the
+    /// original line numbers, so navigation still points at the real text.
+    pub ignore_blank_lines: bool,
     /// The time budget in milliseconds; 0 means no limit. When it runs out
     /// the remaining work falls back to coarse results and
     /// [`LinesDiff::hit_timeout`] is set.
@@ -63,6 +66,7 @@ impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             ignore_trim_whitespace: true,
+            ignore_blank_lines: false,
             max_computation_time_ms: 5000,
             compute_moves: false,
             extend_to_subwords: false,
@@ -139,11 +143,153 @@ pub fn compute_diff<S: AsRef<str>>(
     modified: &[S],
     options: &DiffOptions,
 ) -> LinesDiff {
-    computer::compute_diff(
-        &to_utf16_lines(original),
-        &to_utf16_lines(modified),
+    if !options.ignore_blank_lines {
+        return computer::compute_diff(
+            &to_utf16_lines(original),
+            &to_utf16_lines(modified),
+            options,
+        );
+    }
+    let (original_lines, original_map) = without_blank_lines(original);
+    let (modified_lines, modified_map) = without_blank_lines(modified);
+    let mut diff = computer::compute_diff(
+        &to_utf16_lines(&original_lines),
+        &to_utf16_lines(&modified_lines),
         options,
+    );
+    remap_blank_lines(
+        &mut diff,
+        &original_map,
+        original.len(),
+        &modified_map,
+        modified.len(),
+    );
+    diff
+}
+
+/// Filters whitespace-only lines and remembers the original 0-based row of
+/// every kept line.
+fn without_blank_lines<S: AsRef<str>>(lines: &[S]) -> (Vec<String>, Vec<usize>) {
+    let mut kept = Vec::new();
+    let mut map = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        if !line.as_ref().trim().is_empty() {
+            kept.push(line.as_ref().to_string());
+            map.push(row);
+        }
+    }
+    (kept, map)
+}
+
+/// Maps a 1-based line number in the filtered text back to the original text.
+fn original_line(line: usize, map: &[usize], total: usize) -> usize {
+    if line == 0 || map.is_empty() {
+        return 1;
+    }
+    map.get(line - 1)
+        .map(|row| row + 1)
+        .unwrap_or(total + 1)
+}
+
+fn remap_line_range(range: LineRange, map: &[usize], total: usize) -> LineRange {
+    if map.is_empty() {
+        return LineRange::new(1, 1);
+    }
+    let start = original_line(range.start_line_number, map, total);
+    let end = if range.end_line_number_exclusive > range.start_line_number {
+        map.get(range.end_line_number_exclusive.saturating_sub(2))
+            .map(|row| row + 2)
+            .unwrap_or(total + 1)
+            .max(start)
+    } else {
+        start
+    };
+    LineRange::new(start, end)
+}
+
+fn remap_range(range: Range, map: &[usize], total: usize) -> Range {
+    Range::new(
+        original_line(range.start_line_number, map, total),
+        range.start_column,
+        original_line(range.end_line_number, map, total),
+        range.end_column,
     )
+}
+
+fn remap_mapping(
+    mapping: &DetailedLineRangeMapping,
+    original_map: &[usize],
+    original_total: usize,
+    modified_map: &[usize],
+    modified_total: usize,
+) -> DetailedLineRangeMapping {
+    DetailedLineRangeMapping::new(
+        remap_line_range(mapping.original, original_map, original_total),
+        remap_line_range(mapping.modified, modified_map, modified_total),
+        mapping
+            .inner_changes
+            .iter()
+            .map(|inner| {
+                RangeMapping::new(
+                    remap_range(inner.original_range, original_map, original_total),
+                    remap_range(inner.modified_range, modified_map, modified_total),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn remap_blank_lines(
+    diff: &mut LinesDiff,
+    original_map: &[usize],
+    original_total: usize,
+    modified_map: &[usize],
+    modified_total: usize,
+) {
+    diff.changes = diff
+        .changes
+        .iter()
+        .map(|change| {
+            remap_mapping(
+                change,
+                original_map,
+                original_total,
+                modified_map,
+                modified_total,
+            )
+        })
+        .collect();
+    diff.moves = diff
+        .moves
+        .iter()
+        .map(|moved| MovedText {
+            line_range_mapping: LineRangeMapping::new(
+                remap_line_range(
+                    moved.line_range_mapping.original,
+                    original_map,
+                    original_total,
+                ),
+                remap_line_range(
+                    moved.line_range_mapping.modified,
+                    modified_map,
+                    modified_total,
+                ),
+            ),
+            changes: moved
+                .changes
+                .iter()
+                .map(|change| {
+                    remap_mapping(
+                        change,
+                        original_map,
+                        original_total,
+                        modified_map,
+                        modified_total,
+                    )
+                })
+                .collect(),
+        })
+        .collect();
 }
 
 /// Computes the diff from `original` to `modified` with Monaco's legacy
@@ -171,9 +317,26 @@ pub fn compute_legacy_diff<S: AsRef<str>>(
     modified: &[S],
     options: &DiffOptions,
 ) -> LinesDiff {
-    legacy::compute_legacy_diff(
-        &to_utf16_lines(original),
-        &to_utf16_lines(modified),
+    if !options.ignore_blank_lines {
+        return legacy::compute_legacy_diff(
+            &to_utf16_lines(original),
+            &to_utf16_lines(modified),
+            options,
+        );
+    }
+    let (original_lines, original_map) = without_blank_lines(original);
+    let (modified_lines, modified_map) = without_blank_lines(modified);
+    let mut diff = legacy::compute_legacy_diff(
+        &to_utf16_lines(&original_lines),
+        &to_utf16_lines(&modified_lines),
         options,
-    )
+    );
+    remap_blank_lines(
+        &mut diff,
+        &original_map,
+        original.len(),
+        &modified_map,
+        modified.len(),
+    );
+    diff
 }
