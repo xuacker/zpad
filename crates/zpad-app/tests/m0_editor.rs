@@ -2,9 +2,11 @@
 //! fold, and diff on Linux, all through gpui's test window.
 
 use gpui::{
-    AppContext as _, Entity, EntityInputHandler, Focusable, TestAppContext, VisualTestContext,
+    AppContext as _, Entity, EntityInputHandler, Focusable, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, point, px,
 };
 use gpui_monaco::cursor::Selection;
+use gpui_monaco::options::MultiCursorModifier;
 use gpui_monaco::text::PointUtf16;
 use gpui_monaco::{CodeEditor, DiffEditor, TextModel};
 
@@ -142,5 +144,85 @@ fn find_finds_matches_and_scrolls(cx: &mut TestAppContext) {
     assert_eq!(
         editor.read_with(cx, |editor, _| editor.scroll_position().y),
         gpui::px(120.)
+    );
+}
+
+#[gpui::test]
+fn block_mode_ctrl_drag_selects_a_rectangle_and_ctrl_click_adds_a_cursor(cx: &mut TestAppContext) {
+    let (editor, cx) = setup("abcdef\nabcdef\nabcdef", cx);
+    editor.update(cx, |editor, cx| {
+        let mut options = editor.options().clone();
+        options.multi_cursor_modifier = MultiCursorModifier::CtrlCmd;
+        editor.update_options(options, cx);
+        editor.set_block_selection_mode(true, cx);
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    };
+    draw(cx);
+    let at = |cx: &mut VisualTestContext, row, column| {
+        editor
+            .read_with(cx, |editor, _| {
+                editor.scrolled_visible_position(PointUtf16::new(row, column))
+            })
+            .unwrap()
+            + point(px(1.), px(2.))
+    };
+    let ctrl = if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    };
+    let start = at(cx, 0, 1);
+    let end = at(cx, 2, 4);
+    cx.simulate_mouse_down(start, MouseButton::Left, ctrl);
+    cx.simulate_mouse_move(point(start.x + px(3.), start.y), MouseButton::Left, ctrl);
+    cx.simulate_mouse_move(end, MouseButton::Left, ctrl);
+    cx.simulate_mouse_up(end, MouseButton::Left, ctrl);
+    let selections = editor.read_with(cx, |editor, _| editor.selections());
+    assert_eq!(selections.len(), 3);
+    for (row, selection) in selections.iter().enumerate() {
+        assert_eq!(selection.start().row as usize, row);
+        assert_eq!(selection.start().column, 1);
+        assert_eq!(selection.end().column, 4);
+    }
+
+    // A Ctrl click (no drag) still adds a cursor instead of starting a block.
+    editor.update(cx, |editor, cx| {
+        editor.set_selections(&[Selection::collapsed(PointUtf16::new(0, 0))], cx)
+    });
+    draw(cx);
+    let click = at(cx, 1, 2);
+    cx.simulate_mouse_down(click, MouseButton::Left, ctrl);
+    cx.simulate_mouse_up(click, MouseButton::Left, ctrl);
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.selections().len()),
+        2
+    );
+
+    // With block mode off, Ctrl+drag keeps the normal cursor-plus-selection
+    // behavior (two cursors after the down and drag).
+    editor.update(cx, |editor, cx| {
+        editor.set_block_selection_mode(false, cx);
+        editor.set_selections(&[Selection::collapsed(PointUtf16::new(0, 0))], cx);
+    });
+    draw(cx);
+    let start = at(cx, 0, 1);
+    let end = at(cx, 2, 4);
+    cx.simulate_mouse_down(start, MouseButton::Left, ctrl);
+    cx.simulate_mouse_move(end, MouseButton::Left, ctrl);
+    cx.simulate_mouse_up(end, MouseButton::Left, ctrl);
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.selections().len()),
+        2
     );
 }

@@ -685,6 +685,31 @@ inside the Rust workspace (no plugins, scripting or C ABI).
   single-instance forwarder set a pending location that is applied when the
   matching document finishes opening.
 
+## Block selection mode (2026-12-14)
+
+The editor already had Monaco's column selection (one cursor per row, block
+copy/paste metadata, middle/Ctrl+Shift drag). ZPad now promotes it to an
+explicit mode instead of relying on the global `column_selection` setting.
+
+- `Ctrl+Shift+B` toggles `block_mode`; the status bar shows `▦ BLOCK` and
+  the rectangle's row × column size. Escape collapses to the primary cursor
+  and exits; switching tabs or opening a new tab also exits.
+- `Ctrl+click` still adds a cursor. In block mode a `Ctrl+drag` records the
+  press position (model position + visible column) and calls
+  `column_select_between`, so the rectangle starts at the press rather than
+  the current primary cursor. Plain or Alt drag remains a normal selection;
+  middle drag and Ctrl+Shift drag keep their existing behavior.
+- The editor's drag-and-drop gesture is disabled for the Ctrl block drag, so
+  dragging over an existing selection does not move text.
+- Typing/backspace/delete and the existing block clipboard paths work on the
+  per-row cursors. New commands collapse each row to its left or right edge
+  (Insert at Left / Append at Right), delete the selected block as one
+  `TextModel::edit`, and indent/outdent through the existing multi-cursor
+  line actions.
+- Only editable `TextModel` documents accept block edits. Short or empty
+  lines clamp to their line end; virtual spaces, a rectangle outline and
+  wrapped-view block semantics remain future work.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

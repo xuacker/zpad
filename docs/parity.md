@@ -355,6 +355,15 @@ means not started. Build from Linux first.
       palette and application menu: sort asc/desc, delete duplicate lines,
       join, trim trailing whitespace, delete/move/copy lines, and
       upper/lower/title case. The engine action supplies one undo entry.
+- [x] Block selection mode (`Ctrl+Shift+B`): `Ctrl+click` still adds a
+      cursor, while `Ctrl+drag` selects a rectangle from the press point;
+      `Ctrl+Shift+drag` and middle-drag keep their existing column-selection
+      behavior. The status bar shows `▦ BLOCK rows×columns`; Esc collapses to
+      the primary cursor and exits, and tab switches exit the mode. Typing,
+      Backspace/Delete, copy/cut/paste (with block clipboard metadata),
+      Insert at Left/Append at Right, Delete, Indent and Outdent operate on
+      every row. Large/Qem/hex and read-only text cannot be edited; short
+      lines clamp to their line end rather than receiving virtual spaces.
 - [x] Column sequence insertion (Ctrl+Alt+N): for each cursor row or every
       line of one range selection, inserts a number sequence with a
       start value, step, base 2/8/10/16, zero padding, prefix, suffix and

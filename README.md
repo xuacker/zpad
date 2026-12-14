@@ -80,6 +80,11 @@ The current shell has:
 - Optional auto-save after 1.2 s of idle editing. It skips read-only, large
   and untitled documents, pauses on external metadata conflicts and writes
   atomically through the same path as manual saves.
+- Block selection mode (`Ctrl+Shift+B`) turns `Ctrl+drag` into a rectangular
+  block selection; typing, delete, copy/cut/paste, Insert at Left/Append at
+  Right and indent/outdent work across its rows. `Esc` exits the mode and
+  tab switches leave it. Short lines clamp to the line end (no virtual
+  spaces).
 - Column sequence insertion (`Ctrl+Alt+N`) fills every cursor row or every
   line of a range with a configurable start/step/base/padding/prefix/suffix/
   repeat sequence as one undo step. Five-color gutter bookmarks support

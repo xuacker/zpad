@@ -144,6 +144,7 @@ impl CodeEditor {
         let start = !self.options.read_only
             && self.options.drag_and_drop
             && !self.options.column_selection
+            && !(self.block_selection_mode() && modifiers.secondary() && !modifiers.alt)
             && !modifiers.alt
             && click_count < 2
             && !selection.is_empty()

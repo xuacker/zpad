@@ -594,6 +594,9 @@ struct MouseSelection {
     /// The mouse went down on injected text (an inlay hint), where a
     /// double click selects nothing (Monaco `onInjectedText`).
     on_injected_text: bool,
+    /// Block mode's Ctrl/Cmd+drag anchor: model position and visible column
+    /// where the press started.
+    block_anchor: Option<(PointUtf16, u32)>,
 }
 
 /// Monaco `MouseDownState`'s click counting: the platform's click count,
@@ -694,6 +697,8 @@ pub struct CodeEditor {
     pub(crate) options: EditorOptions,
     /// The options as the host set them.
     user_options: EditorOptions,
+    /// Host block-selection mode: Ctrl/Cmd+drag selects a rectangle.
+    block_selection_mode: bool,
     pub(crate) zoom_gesture: Option<crate::font_zoom::ZoomGesture>,
     /// Check for unusual line terminators before the next frame.
     pub(crate) unusual_line_terminators_pending: bool,
@@ -1150,6 +1155,7 @@ impl CodeEditor {
                 crate::font_zoom::editor_zoom_level(cx),
             ),
             user_options: EditorOptions::default(),
+            block_selection_mode: false,
             zoom_gesture: None,
             unusual_line_terminators_pending: true,
             unicode_highlights: Default::default(),
@@ -1535,6 +1541,20 @@ impl CodeEditor {
     )]
     pub fn options(&self) -> &EditorOptions {
         &self.user_options
+    }
+
+    /// Whether Ctrl/Cmd+drag starts a rectangular block selection.
+    pub fn block_selection_mode(&self) -> bool {
+        self.block_selection_mode
+    }
+
+    /// Enables or disables host block selection. The editor keeps its
+    /// existing selections; only the mouse gesture changes.
+    pub fn set_block_selection_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.block_selection_mode != enabled {
+            self.block_selection_mode = enabled;
+            cx.notify();
+        }
     }
 
     /// The options the editor runs with (Monaco `getOptions`, and
@@ -3375,7 +3395,7 @@ impl CodeEditor {
 
     /// Whether `modifiers` add a cursor on click (Monaco
     /// `multiCursorModifier`).
-    fn is_add_cursor_modifier(&self, modifiers: &gpui::Modifiers) -> bool {
+    pub(crate) fn is_add_cursor_modifier(&self, modifiers: &gpui::Modifiers) -> bool {
         match self.options.multi_cursor_modifier {
             crate::options::MultiCursorModifier::Alt => modifiers.alt,
             crate::options::MultiCursorModifier::CtrlCmd => modifiers.secondary(),
@@ -5746,6 +5766,7 @@ impl CodeEditor {
             middle_button: true,
             modifiers: event.modifiers,
             on_injected_text: false,
+            block_anchor: None,
         });
         self.dispatch_mouse(position, event.position, event.modifiers.shift, true, cx);
     }
@@ -6084,12 +6105,18 @@ impl CodeEditor {
         }
         // Monaco `MouseDownOperation.start`: the gesture, dispatched now
         // (extending the selection with Shift) and on every drag step.
+        let block_anchor = (!in_gutter
+            && self.block_selection_mode
+            && event.modifiers.secondary()
+            && !event.modifiers.alt)
+        .then(|| (position, self.mouse_visible_column(event.position)));
         self.mouse_selection = Some(MouseSelection {
             count,
             started_on_line_numbers: in_gutter,
             middle_button: false,
             modifiers: event.modifiers,
             on_injected_text: self.inlay_hint_part_at(event.position).is_some(),
+            block_anchor,
         });
         self.prev_edit_kind = None;
         self.dispatch_mouse(position, event.position, event.modifiers.shift, true, cx);
@@ -6135,6 +6162,7 @@ impl CodeEditor {
                     middle_button: event.button == MouseButton::Middle,
                     modifiers: event.modifiers,
                     on_injected_text: false,
+                    block_anchor: None,
                 });
                 self.prev_edit_kind = None;
                 self.dispatch_mouse(position, event.position, event.modifiers.shift, true, cx);
@@ -6197,12 +6225,13 @@ impl CodeEditor {
         let Some(state) = self.mouse_selection.as_ref() else {
             return;
         };
-        let (count, on_line_numbers, middle, modifiers, on_injected_text) = (
+        let (count, on_line_numbers, middle, modifiers, on_injected_text, block_anchor) = (
             state.count,
             state.started_on_line_numbers,
             state.middle_button,
             state.modifiers,
             state.on_injected_text,
+            state.block_anchor,
         );
         let multi = self.is_add_cursor_modifier(&modifiers);
         let config = self.cursor_config(cx);
@@ -6225,9 +6254,25 @@ impl CodeEditor {
                 cursor::column_select_to(&config, model, cursors, view, visible_column, extend)
             });
         };
+        let column_from = |this: &mut Self, anchor: (PointUtf16, u32)| {
+            let visible_column = this.mouse_visible_column(mouse);
+            let view = PointUtf16::new(this.mouse_view_line(position, mouse), 0);
+            this.on_view_lines(|model, cursors| {
+                cursor::column_select_between(
+                    &config,
+                    model,
+                    cursors,
+                    anchor.0,
+                    anchor.1,
+                    view,
+                    visible_column,
+                )
+            });
+        };
         enum Next {
             States(Vec<SingleCursorState>),
             Column(bool),
+            Block((PointUtf16, u32)),
             SelectAll,
             Nothing,
         }
@@ -6290,6 +6335,11 @@ impl CodeEditor {
         } else if multi {
             if self.has_non_multicursor_modifier(&modifiers) {
                 Next::Nothing
+            } else if self.block_selection_mode
+                && in_selection_mode
+                && let Some(anchor) = block_anchor
+            {
+                Next::Block(anchor)
             } else if modifiers.shift {
                 Next::Column(true)
             } else if in_selection_mode {
@@ -6302,7 +6352,15 @@ impl CodeEditor {
                 keep_on_wrapped = Some(states.len() - 1);
                 Next::States(states)
             }
-        } else if in_selection_mode && (modifiers.alt || self.options.column_selection) {
+        } else if in_selection_mode
+            && self.block_selection_mode
+            && let Some(anchor) = block_anchor
+        {
+            Next::Block(anchor)
+        } else if in_selection_mode
+            && !self.block_selection_mode
+            && (modifiers.alt || self.options.column_selection)
+        {
             Next::Column(true)
         } else {
             reveal_kind = Some(true);
@@ -6316,10 +6374,11 @@ impl CodeEditor {
                 in_selection_mode,
             )])
         };
-        let column_select = matches!(next, Next::Column(_));
+        let column_select = matches!(next, Next::Column(_) | Next::Block(_));
         match next {
             Next::States(states) => self.cursors.validated_states(model, states),
             Next::Column(extend) => column(self, extend),
+            Next::Block(anchor) => column_from(self, anchor),
             Next::SelectAll => cursor::select_all(self.snapshot.rope(), &mut self.cursors),
             Next::Nothing => return,
         }

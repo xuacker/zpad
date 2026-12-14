@@ -57,7 +57,9 @@ pub use auto_indent_paste::auto_indent_on_paste;
 pub(crate) use brackets::match_or_enclosing;
 pub use brackets::{enclosing_brackets, match_bracket, matching_bracket, next_bracket};
 pub use collection::{CursorCollection, SelectionStartKind, SingleCursorState};
-pub use column::{ColumnSelectCommand, ColumnSelectData, column_select, column_select_to};
+pub use column::{
+    ColumnSelectCommand, ColumnSelectData, column_select, column_select_between, column_select_to,
+};
 pub use comment::{CommentOptions, CommentsAt, LineCommentType, block_comment, line_comment};
 pub use composition::{CompositionOutcome, CompositionState, composition_end_with_language};
 pub(crate) use edit::{

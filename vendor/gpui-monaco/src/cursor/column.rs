@@ -188,6 +188,33 @@ pub fn column_select(
     apply(config, model, cursors, data);
 }
 
+/// Column selection between an explicit anchor and the mouse. Used by the
+/// host block mode, whose Ctrl/Cmd+drag anchor is the press position.
+pub fn column_select_between(
+    config: &CursorConfig,
+    model: &impl CursorModel,
+    cursors: &mut CursorCollection,
+    from: Position,
+    from_visible_column: u32,
+    to: Position,
+    to_visible_column: u32,
+) {
+    let model: &dyn CursorModel = model;
+    let to = validate_position(model, to);
+    let from = validate_position(model, from);
+    apply(
+        config,
+        model,
+        cursors,
+        ColumnSelectData {
+            from_row: from.row,
+            from_visible_column,
+            to_row: to.row,
+            to_visible_column,
+        },
+    );
+}
+
 /// Column selection with the mouse (Monaco `columnSelect`, Shift+Alt+drag).
 /// `to` is the position under the mouse and `mouse_visible_column` the
 /// 0-based visible column under it (which may be past the line end). With

@@ -873,10 +873,16 @@ enum CommandId {
     MarkSearchResults,
     NavigateBack,
     NavigateForward,
+    ToggleBlockSelection,
+    BlockInsertLeft,
+    BlockAppendRight,
+    BlockDelete,
+    BlockIndent,
+    BlockOutdent,
 }
 
 impl CommandId {
-    const ALL: [CommandId; 77] = [
+    const ALL: [CommandId; 83] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -954,6 +960,12 @@ impl CommandId {
         CommandId::MarkSearchResults,
         CommandId::NavigateBack,
         CommandId::NavigateForward,
+        CommandId::ToggleBlockSelection,
+        CommandId::BlockInsertLeft,
+        CommandId::BlockAppendRight,
+        CommandId::BlockDelete,
+        CommandId::BlockIndent,
+        CommandId::BlockOutdent,
     ];
 
     fn label(self) -> &'static str {
@@ -1035,6 +1047,12 @@ impl CommandId {
             CommandId::MarkSearchResults => "Search: Mark All Results",
             CommandId::NavigateBack => "Go: Back",
             CommandId::NavigateForward => "Go: Forward",
+            CommandId::ToggleBlockSelection => "Edit: Toggle Block Selection",
+            CommandId::BlockInsertLeft => "Block: Insert at Left",
+            CommandId::BlockAppendRight => "Block: Append at Right",
+            CommandId::BlockDelete => "Block: Delete",
+            CommandId::BlockIndent => "Block: Indent",
+            CommandId::BlockOutdent => "Block: Outdent",
         }
     }
 
@@ -1117,6 +1135,12 @@ impl CommandId {
             CommandId::MarkSearchResults => "mark-search-results",
             CommandId::NavigateBack => "navigate-back",
             CommandId::NavigateForward => "navigate-forward",
+            CommandId::ToggleBlockSelection => "toggle-block-selection",
+            CommandId::BlockInsertLeft => "block-insert-left",
+            CommandId::BlockAppendRight => "block-append-right",
+            CommandId::BlockDelete => "block-delete",
+            CommandId::BlockIndent => "block-indent",
+            CommandId::BlockOutdent => "block-outdent",
         }
     }
 
@@ -1164,6 +1188,7 @@ impl CommandId {
             CommandId::CompareOpenTabs => "ctrl-alt-d",
             CommandId::NavigateBack => "alt-left",
             CommandId::NavigateForward => "alt-right",
+            CommandId::ToggleBlockSelection => "ctrl-shift-b",
             _ => "",
         }
     }
@@ -1216,6 +1241,7 @@ impl CommandId {
             CommandId::CompareOpenTabs => "Ctrl+Alt+D",
             CommandId::NavigateBack => "Alt+←",
             CommandId::NavigateForward => "Alt+→",
+            CommandId::ToggleBlockSelection => "Ctrl+Shift+B",
             _ => "",
         }
     }
@@ -1945,6 +1971,8 @@ struct ZPad {
     diff_ignore_whitespace: bool,
     diff_ignore_case: bool,
     diff_ignore_blank_lines: bool,
+    /// Explicit block-selection mode for the active editable text tab.
+    block_mode: bool,
     /// Per-document gutter bookmarks/marks, addressed by stable document id.
     bookmarks: HashMap<u64, Vec<Bookmark>>,
     /// Next color for a newly toggled bookmark.
@@ -2210,6 +2238,7 @@ impl ZPad {
             diff_ignore_whitespace: true,
             diff_ignore_case: false,
             diff_ignore_blank_lines: false,
+            block_mode: false,
             bookmarks: HashMap::new(),
             bookmark_color: 0,
             nav_back: Vec::new(),
@@ -2611,7 +2640,8 @@ impl ZPad {
             (doc.line_count, doc.size)
         };
         format!(
-            "{} · Ln {}, Col {}{} · {} lines · {} bytes{}",
+            "{}{} · Ln {}, Col {}{} · {} lines · {} bytes{}",
+            self.block_status_label(cx),
             doc.path
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -2688,6 +2718,9 @@ impl ZPad {
     ) -> usize {
         if self.active_tab().is_some() {
             self.record_navigation(cx);
+            if self.block_mode {
+                self.exit_block_mode(true, cx);
+            }
         }
         let pane = self.focused_pane;
         let doc = self.push_document_shell_in_pane(path, transient, pane, cx);
@@ -2837,7 +2870,10 @@ impl ZPad {
         }
         let editor = cx.new(|cx| CodeEditor::new(model.clone(), window, cx));
         let options = editor_options_for(&settings, read_only, degrade);
-        editor.update(cx, |editor, cx| editor.update_options(options, cx));
+        editor.update(cx, |editor, cx| {
+            editor.update_options(options, cx);
+            editor.set_block_selection_mode(self.block_mode, cx);
+        });
         let bookmark_subscription = self.gutter_bookmark_subscription(&editor, doc_id, cx);
         if let Some(doc) = self.docs.get_mut(doc_index) {
             doc.bookmark_subscriptions.clear();
@@ -3567,6 +3603,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_mode {
+            self.exit_block_mode(false, cx);
+        }
         let doc_id = self.docs[doc_index].id;
         self.bookmarks.remove(&doc_id);
         self.docs[doc_index].bookmark_subscriptions.clear();
@@ -3693,6 +3732,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_mode {
+            self.exit_block_mode(false, cx);
+        }
         let doc_id = self.docs[doc_index].id;
         self.bookmarks.remove(&doc_id);
         self.docs[doc_index].bookmark_subscriptions.clear();
@@ -4264,6 +4306,9 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.block_mode {
+            self.exit_block_mode(false, cx);
+        }
         let doc_id = self.docs[doc_index].id;
         self.bookmarks.remove(&doc_id);
         self.docs[doc_index].bookmark_subscriptions.clear();
@@ -5214,6 +5259,9 @@ impl ZPad {
         }
         let doc_index = self.tabs[index].doc;
         let closed_path = self.docs[doc_index].path.clone();
+        if self.focused_index() == Some(index) && self.block_mode {
+            self.exit_block_mode(true, cx);
+        }
         self.remove_tab_at(index);
         if let Some(path) = closed_path {
             self.closed_tabs.push(path);
@@ -5600,8 +5648,12 @@ impl ZPad {
         }
         let pane = self.tabs[index].pane;
         let old_doc = self.active_tab().map(|tab| tab.doc);
+        let switched = self.focused_index().is_some_and(|current| current != index);
         if old_doc.is_some_and(|doc| doc != self.tabs[index].doc) {
             self.record_navigation(cx);
+        }
+        if switched && self.block_mode {
+            self.exit_block_mode(true, cx);
         }
         self.focused_pane = pane;
         self.set_pane_active(pane, index);
@@ -5648,10 +5700,14 @@ impl ZPad {
             || self.docs[doc_index].line_count > DEGRADE_LINES
             || self.docs[doc_index].size > DEGRADE_BYTES;
         let doc_id = self.docs[doc_index].id;
+        let block_mode = self.block_mode;
         let editor = self.docs[doc_index].model().cloned().map(|model| {
             let editor = cx.new(|cx| CodeEditor::new(model, window, cx));
             let options = editor_options_for(&self.settings, read_only, degrade);
-            editor.update(cx, |editor, cx| editor.update_options(options, cx));
+            editor.update(cx, |editor, cx| {
+                editor.update_options(options, cx);
+                editor.set_block_selection_mode(block_mode, cx);
+            });
             editor
         });
         if let Some(editor) = editor.as_ref() {
@@ -6460,6 +6516,10 @@ impl ZPad {
             self.show_statistics = false;
             self.show_characters = false;
             cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.block_mode {
+            self.exit_block_mode(true, cx);
             return true;
         }
         false
@@ -8209,6 +8269,30 @@ impl ZPad {
             CommandId::MarkSearchResults => self.mark_search_results(cx),
             CommandId::NavigateBack => self.navigate_history(false, window, cx),
             CommandId::NavigateForward => self.navigate_history(true, window, cx),
+            CommandId::ToggleBlockSelection => self.toggle_block_selection(cx),
+            CommandId::BlockInsertLeft => self.block_insert(false, window, cx),
+            CommandId::BlockAppendRight => self.block_insert(true, window, cx),
+            CommandId::BlockDelete => self.block_delete(cx),
+            CommandId::BlockIndent => {
+                if self
+                    .active_tab()
+                    .is_some_and(|tab| self.block_edit_ready(tab.doc))
+                {
+                    self.trigger_editor_action("editor.action.indentLines", window, cx);
+                } else {
+                    self.status = "Block editing needs an editable text document".into();
+                }
+            }
+            CommandId::BlockOutdent => {
+                if self
+                    .active_tab()
+                    .is_some_and(|tab| self.block_edit_ready(tab.doc))
+                {
+                    self.trigger_editor_action("editor.action.outdentLines", window, cx);
+                } else {
+                    self.status = "Block editing needs an editable text document".into();
+                }
+            }
             _ => {
                 if let Some(action) = command.action_name() {
                     self.trigger_editor_action(action, window, cx);
@@ -9119,6 +9203,10 @@ impl ZPad {
                         });
                     })
                     .detach();
+                } else if this.block_mode && matches!(event, CodeEditorEvent::SelectionsChanged(_))
+                {
+                    // Keep the status bar's block size live while dragging.
+                    cx.notify();
                 }
             },
         )
@@ -9543,6 +9631,158 @@ impl ZPad {
             Err(err) => self.status = err,
         }
         cx.notify();
+    }
+
+    fn set_editors_block_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.editor.clone())
+            .collect();
+        for editor in editors {
+            editor.update(cx, |editor, cx| {
+                editor.set_block_selection_mode(enabled, cx);
+            });
+        }
+    }
+
+    fn toggle_block_selection(&mut self, cx: &mut Context<Self>) {
+        if self.block_mode {
+            self.exit_block_mode(true, cx);
+            return;
+        }
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open an editable text file first".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+            || self.docs[doc_index].model().is_none()
+        {
+            self.status = "Block selection is available in editable text documents".into();
+            cx.notify();
+            return;
+        }
+        self.block_mode = true;
+        self.set_editors_block_mode(true, cx);
+        self.status = "Block selection on · Ctrl+drag a rectangle · Esc exits".into();
+        cx.notify();
+    }
+
+    /// Leaves block mode. With `collapse`, the block cursors are collapsed
+    /// to the primary one, as Escape does in a visual block.
+    fn exit_block_mode(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        if !self.block_mode {
+            return;
+        }
+        self.block_mode = false;
+        self.set_editors_block_mode(false, cx);
+        if collapse && let Some(editor) = self.active_editor() {
+            let head = editor
+                .read(cx)
+                .selections()
+                .first()
+                .map(|selection| selection.head)
+                .unwrap_or(PointUtf16::zero());
+            editor.update(cx, |editor, cx| {
+                editor.set_selections(&[Selection::collapsed(head)], cx);
+            });
+        }
+        self.status.clear();
+        cx.notify();
+    }
+
+    /// Collapses each row of a block selection to its left or right edge so
+    /// typing becomes a block insert/append.
+    fn block_status_label(&self, cx: &App) -> String {
+        if !self.block_mode {
+            return String::new();
+        }
+        let Some(editor) = self.active_editor() else {
+            return "▦ BLOCK · ".into();
+        };
+        let selections = editor.read(cx).selections();
+        match block_selection_dimensions(&selections) {
+            Some((rows, columns)) => format!("▦ BLOCK {rows}×{columns} · "),
+            None => "▦ BLOCK · ".into(),
+        }
+    }
+
+    fn block_insert(&mut self, append: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            self.status = "Open an editable text file first".into();
+            cx.notify();
+            return;
+        };
+        let doc_index = tab.doc;
+        if !self.block_edit_ready(doc_index) {
+            self.status = "Block editing needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let selections = editor.read(cx).selections();
+        if selections.is_empty() || (selections.len() == 1 && selections[0].is_empty()) {
+            self.status = "Select a rectangular block first (Ctrl+drag)".into();
+            cx.notify();
+            return;
+        }
+        let targets = block_insert_targets(&selections, append);
+        editor.update(cx, |editor, cx| editor.set_selections(&targets, cx));
+        window.focus(&editor.focus_handle(cx), cx);
+        self.status = format!(
+            "Block {} at {} lines · type to insert · Esc exits block mode",
+            if append { "append" } else { "insert" },
+            targets.len()
+        );
+        cx.notify();
+    }
+
+    fn block_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        if !self.block_edit_ready(doc_index) {
+            self.status = "Block editing needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(editor) = tab.editor.clone() else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let selections = editor.read(cx).selections();
+        let (edits, targets) = block_delete_edits(model.read(cx), &selections);
+        if edits.is_empty() {
+            self.status = "Select a rectangular block first (Ctrl+drag)".into();
+            cx.notify();
+            return;
+        }
+        if let Err(err) = model.update(cx, |model, cx| model.edit(edits, cx)) {
+            self.status = format!("Block delete failed: {err}");
+            cx.notify();
+            return;
+        }
+        editor.update(cx, |editor, cx| editor.set_selections(&targets, cx));
+        self.status = format!("Deleted block selection ({} lines)", targets.len());
+        cx.notify();
+    }
+
+    fn block_edit_ready(&self, doc_index: usize) -> bool {
+        self.docs.get(doc_index).is_some_and(|doc| {
+            doc.model().is_some()
+                && !doc.is_large()
+                && !doc.is_qem()
+                && !doc.is_hex()
+                && !doc.read_only
+        })
     }
 
     fn apply_pending_goto(
@@ -22318,6 +22558,12 @@ fn app_menu_overlay(
                 CommandId::InsertSnippet,
                 CommandId::GoToLine,
                 CommandId::InsertSequence,
+                CommandId::ToggleBlockSelection,
+                CommandId::BlockInsertLeft,
+                CommandId::BlockAppendRight,
+                CommandId::BlockDelete,
+                CommandId::BlockIndent,
+                CommandId::BlockOutdent,
                 CommandId::ToggleBookmark,
                 CommandId::NextBookmark,
                 CommandId::PrevBookmark,
@@ -23782,6 +24028,66 @@ fn parse_sequence_format(value: &str) -> Result<(usize, String, String, usize), 
         return Err("Repeat must be between 1 and 1000".into());
     }
     Ok((pad, fields[1].to_string(), fields[2].to_string(), repeat))
+}
+
+fn block_selection_dimensions(selections: &[Selection]) -> Option<(usize, usize)> {
+    let mut rows = 0usize;
+    let mut min_column = u32::MAX;
+    let mut max_column = 0u32;
+    for selection in selections {
+        if selection.is_empty() {
+            continue;
+        }
+        rows += 1;
+        for point in [selection.start(), selection.end()] {
+            min_column = min_column.min(point.column);
+            max_column = max_column.max(point.column);
+        }
+    }
+    (rows > 0).then(|| {
+        (
+            rows,
+            usize::try_from(max_column.saturating_sub(min_column)).unwrap_or(usize::MAX),
+        )
+    })
+}
+
+fn block_insert_targets(selections: &[Selection], append: bool) -> Vec<Selection> {
+    selections
+        .iter()
+        .map(|selection| {
+            Selection::collapsed(if append {
+                selection.end()
+            } else {
+                selection.start()
+            })
+        })
+        .collect()
+}
+
+/// The model edits for a block delete, plus the collapsed cursor at each
+/// row's start after the deletion.
+fn block_delete_edits(
+    model: &TextModel,
+    selections: &[Selection],
+) -> (SequenceEdits, Vec<Selection>) {
+    let mut edits = Vec::new();
+    let mut targets = Vec::new();
+    for selection in selections {
+        if selection.is_empty() {
+            continue;
+        }
+        let start = selection.start();
+        let end = selection.end();
+        let start_offset = model.offset_at(start);
+        let end_offset = model.offset_at(end);
+        if end_offset > start_offset {
+            edits.push((start_offset..end_offset, String::new()));
+            targets.push(Selection::collapsed(start));
+        }
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    (edits, targets)
 }
 
 /// Builds the insertion edits for a sequence fill. Kept separate from the
@@ -26606,6 +26912,51 @@ mod tests {
         assert_eq!(cursors, vec![(0, 2), (2, 4)]);
 
         assert!(sequence_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn block_targets_and_dimensions_follow_selections() {
+        let selections = [
+            Selection::new(PointUtf16::new(0, 1), PointUtf16::new(0, 4)),
+            Selection::new(PointUtf16::new(1, 2), PointUtf16::new(1, 5)),
+            Selection::collapsed(PointUtf16::new(2, 0)),
+        ];
+        let inserts = block_insert_targets(&selections, false);
+        assert_eq!(
+            inserts.iter().map(|s| s.head).collect::<Vec<_>>(),
+            vec![
+                PointUtf16::new(0, 1),
+                PointUtf16::new(1, 2),
+                PointUtf16::new(2, 0)
+            ]
+        );
+        let appends = block_insert_targets(&selections, true);
+        assert_eq!(
+            appends.iter().map(|s| s.head).collect::<Vec<_>>(),
+            vec![
+                PointUtf16::new(0, 4),
+                PointUtf16::new(1, 5),
+                PointUtf16::new(2, 0)
+            ]
+        );
+        assert_eq!(block_selection_dimensions(&selections), Some((2, 4)));
+        assert_eq!(block_selection_dimensions(&[]), None);
+    }
+
+    #[test]
+    fn block_delete_edits_skip_empty_rows() {
+        let model = TextModel::new("abc\ndef\n");
+        let selections = [
+            Selection::new(PointUtf16::new(0, 1), PointUtf16::new(0, 3)),
+            Selection::collapsed(PointUtf16::new(1, 1)),
+            Selection::new(PointUtf16::new(1, 0), PointUtf16::new(1, 2)),
+        ];
+        let (edits, targets) = block_delete_edits(&model, &selections);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].0, 1..3);
+        assert_eq!(edits[1].0, 4..6);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(block_selection_dimensions(&selections), Some((2, 3)));
     }
 
     #[test]
