@@ -781,6 +781,58 @@ static id key for every row, restoring all On/Off and cycle settings pills
   a transient `Saved` badge. Secondary items (font group, language, version)
   step aside below 900/960/1180 logical pixels so narrow windows stay legible.
 
+## Navigation, file workflow and four-pane editing (2026-12-15)
+
+- **Tab/window shortcuts.** `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle tabs in the
+  focused pane, `Ctrl+PageUp/PageDown` step to the adjacent tab, `Alt+1..9`
+  and `Ctrl+1..9` select by index, `Ctrl+Q` quits with an unsaved-changes
+  prompt (Yes saves asynchronously, then exits), `Ctrl+Shift+W` closes the
+  focused split pane and `F11` toggles distraction-free mode, hiding toolbar,
+  tab bars, status bar and sidebar while global shortcuts keep working.
+- **File workflow.** CLI parsing accepts several files, directories (opened
+  as the workspace), `file://` URLs with percent decoding and `+line` /
+  `file:line[:column]` locations; the single-instance forwarder preserves
+  `file://` URLs. `File: Reload from Disk (Revert)` confirms before replacing
+  unsaved changes. Tab context menus offer close/others/right, copy path,
+  reveal in file manager, split right/down, move to the next pane and
+  pin/unpin. Recent files/folders show relative times (`3 min ago`,
+  `Yesterday`), timestamp/delete metadata is persisted, missing entries are
+  pruned with their names reported, and session restore reports the missing
+  session file basenames.
+- **Four panes.** The old fixed two-pane fields became a nested split tree
+  (`PaneLayout::Split` with stable split ids and per-split ratios) supporting
+  up to four leaves with independent tab collections, active tabs and scroll
+  handles. `Split Right/Down` splits the focused leaf, `Ctrl+Alt+arrows`
+  moves focus to the geometrically adjacent leaf, tabs drag into any pane
+  (tab strip or pane body), and `Close Pane` / the tab-bar close button
+  collapses its leaf and its parent split. The session schema adds `panes`
+  and a nested `layout` tree while leaving the old left/right fields for
+  backward compatibility and migration of the legacy shared-tab session.
+- **Block selection.** Block-mode copy now builds a strict rectangle over
+  view lines: `block_copy_rows` normalizes row order and visible columns,
+  slices with tab/CJK-aware visible-column mapping, and pads short/empty rows
+  to the common width. Selection painting uses one uniform rectangle (virtual
+  cells past line ends) and cut skips empty row selections instead of
+  deleting whole lines. With soft wrap enabled, selection rows are visual
+  view lines (each wrapped segment participates) rather than model rows;
+  this is the documented semantic choice. Tests cover short rows, reversed
+  drags, wrap segments, CJK boundaries and tabs.
+- **Markdown preview sync.** Preview toggling now shows the editor and
+  preview side by side. Editor `ScrollChanged` events push the normalized
+  scroll ratio into the preview scroll handle continuously, and the preview
+  wheel handler mirrors its offset ratio back into the editor while
+  suppressing echo updates via the last-synced ratio.
+- **Status bar and saving.** Word/char counts are computed off the UI thread
+  by the shared stats worker/cache and invalidated by model version. The
+  active path is middle-truncated and click-to-copies; tab strips expose
+  left/right scroll controls and consume horizontal wheel scrolling. Text
+  menu adds Undo/Redo/Select Line/Select All and ZPad host actions for
+  bookmark, hex and Markdown preview. Atomic writes follow symlinks to their
+  target (keeping the link in place), preserve all 12 permission bits
+  including setuid/setgid/sticky, treat permission-readonly files as
+  read-only on open and save (prompting Save As), and report read-only edit
+  attempts in the status bar.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

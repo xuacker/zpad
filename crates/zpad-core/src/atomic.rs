@@ -21,12 +21,24 @@ pub fn write_atomic_with(
     default_mode: u32,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<()> {
+    // Follow symlinks to their target before creating the temp file: renaming
+    // over the link itself would replace the symlink with a regular file.
+    let resolved = resolve_write_target(path);
+    let path = resolved.as_path();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("create parent dir {}", parent.display()))?;
 
-    let mode = fs::metadata(path)
-        .map(|meta| permissions_mode(&meta))
+    let existing = fs::metadata(path).ok();
+    if existing
+        .as_ref()
+        .is_some_and(|meta| meta.permissions().readonly())
+    {
+        anyhow::bail!("{} is read-only", path.display());
+    }
+    let mode = existing
+        .as_ref()
+        .map(permissions_mode)
         .unwrap_or(default_mode);
 
     let temp = temp_path(path);
@@ -50,6 +62,31 @@ pub fn write_atomic_with(
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Resolves a symlink chain to the path that should actually be written.
+/// Dangling links resolve to their target path, which is then created.
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&current) {
+                Ok(link) => {
+                    current = if link.is_absolute() {
+                        link
+                    } else {
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(link)
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    current
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -114,6 +151,54 @@ mod tests {
         write_atomic(&path, b"new", 0o644).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_symlink_without_replacing_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, b"old").unwrap();
+        symlink("real.txt", &link).unwrap();
+        write_atomic(&link, b"new", 0o644).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("real.txt"));
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("special.sh");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o6755)).unwrap();
+        write_atomic(&path, b"new", 0o644).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o6755);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_overwrite_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.txt");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = write_atomic(&path, b"new", 0o644).unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

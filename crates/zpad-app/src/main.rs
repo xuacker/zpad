@@ -609,6 +609,13 @@ struct ContextMenu {
     y: f32,
 }
 
+#[derive(Clone, Copy)]
+struct TabContextMenu {
+    tab_id: u64,
+    x: f32,
+    y: f32,
+}
+
 /// Parameters for inserting a generated text/number sequence into a column
 /// or a line range. The prompt chain fills one stage at a time.
 #[derive(Clone)]
@@ -682,6 +689,10 @@ enum DialogKind {
         size: u64,
         modified: SystemTime,
     },
+    ReloadFromDisk {
+        doc_id: u64,
+    },
+    Quit,
     CloseTab {
         tab_id: u64,
     },
@@ -1081,19 +1092,270 @@ enum Tool {
     NumberLines,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitAxis {
     Horizontal,
     Vertical,
 }
 
-/// Which editor pane a tab belongs to. Both panes keep independent tab
-/// collections and active tabs; a document may be open in both at once.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Which editor pane a tab belongs to. Up to four panes keep independent
+/// tab collections and active tabs; a document may be open in several panes
+/// at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum PaneKind {
     #[default]
     Primary,
     Secondary,
+    Tertiary,
+    Quaternary,
+}
+
+impl PaneKind {
+    const ALL: [PaneKind; 4] = [
+        PaneKind::Primary,
+        PaneKind::Secondary,
+        PaneKind::Tertiary,
+        PaneKind::Quaternary,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            PaneKind::Primary => 0,
+            PaneKind::Secondary => 1,
+            PaneKind::Tertiary => 2,
+            PaneKind::Quaternary => 3,
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        PaneKind::ALL[index.min(3)]
+    }
+}
+
+type PaneRect = (f32, f32, f32, f32);
+
+/// Nested split tree. Each leaf owns one pane; splits carry their own ratio
+/// and stable id so a divider can be dragged independently.
+#[derive(Clone, Debug)]
+enum PaneLayout {
+    Leaf(PaneKind),
+    Split {
+        id: u32,
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<PaneLayout>,
+        second: Box<PaneLayout>,
+    },
+}
+
+impl PaneLayout {
+    fn leaves(&self, out: &mut Vec<PaneKind>) {
+        match self {
+            PaneLayout::Leaf(pane) => out.push(*pane),
+            PaneLayout::Split { first, second, .. } => {
+                first.leaves(out);
+                second.leaves(out);
+            }
+        }
+    }
+
+    fn leaf_panes(&self) -> Vec<PaneKind> {
+        let mut out = Vec::new();
+        self.leaves(&mut out);
+        out
+    }
+
+    fn contains(&self, pane: PaneKind) -> bool {
+        match self {
+            PaneLayout::Leaf(candidate) => *candidate == pane,
+            PaneLayout::Split { first, second, .. } => {
+                first.contains(pane) || second.contains(pane)
+            }
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        target: PaneKind,
+        axis: SplitAxis,
+        new_pane: PaneKind,
+        id: u32,
+    ) -> bool {
+        match self {
+            PaneLayout::Leaf(pane) if *pane == target => {
+                let old = PaneLayout::Leaf(*pane);
+                *self = PaneLayout::Split {
+                    id,
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(old),
+                    second: Box::new(PaneLayout::Leaf(new_pane)),
+                };
+                true
+            }
+            PaneLayout::Leaf(_) => false,
+            PaneLayout::Split { first, second, .. } => {
+                first.split_leaf(target, axis, new_pane, id)
+                    || second.split_leaf(target, axis, new_pane, id)
+            }
+        }
+    }
+
+    fn remove_leaf(self, target: PaneKind) -> Option<PaneLayout> {
+        match self {
+            PaneLayout::Leaf(pane) => (pane != target).then_some(PaneLayout::Leaf(pane)),
+            PaneLayout::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.remove_leaf(target), second.remove_leaf(target)) {
+                (Some(first), Some(second)) => Some(PaneLayout::Split {
+                    id,
+                    axis,
+                    ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn set_ratio(&mut self, id: u32, ratio: f32) -> bool {
+        match self {
+            PaneLayout::Leaf(_) => false,
+            PaneLayout::Split {
+                id: split_id,
+                ratio: current,
+                first,
+                second,
+                ..
+            } => {
+                if *split_id == id {
+                    *current = ratio.clamp(0.2, 0.8);
+                    true
+                } else {
+                    first.set_ratio(id, ratio) || second.set_ratio(id, ratio)
+                }
+            }
+        }
+    }
+
+    fn split_axis_ratio(&self, id: u32) -> Option<(SplitAxis, f32)> {
+        match self {
+            PaneLayout::Leaf(_) => None,
+            PaneLayout::Split {
+                id: split_id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if *split_id == id {
+                    Some((*axis, *ratio))
+                } else {
+                    first
+                        .split_axis_ratio(id)
+                        .or_else(|| second.split_axis_ratio(id))
+                }
+            }
+        }
+    }
+
+    fn entry_rects(&self, x: f32, y: f32, w: f32, h: f32, out: &mut Vec<(PaneKind, PaneRect)>) {
+        match self {
+            PaneLayout::Leaf(pane) => out.push((*pane, (x, y, w, h))),
+            PaneLayout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => match axis {
+                SplitAxis::Horizontal => {
+                    let first_w = w * *ratio;
+                    first.entry_rects(x, y, first_w, h, out);
+                    second.entry_rects(x + first_w, y, w - first_w, h, out);
+                }
+                SplitAxis::Vertical => {
+                    let first_h = h * *ratio;
+                    first.entry_rects(x, y, w, first_h, out);
+                    second.entry_rects(x, y + first_h, w, h - first_h, out);
+                }
+            },
+        }
+    }
+
+    fn split_rect(
+        &self,
+        target: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        match self {
+            PaneLayout::Leaf(_) => None,
+            PaneLayout::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if *id == target {
+                    return Some((x, y, w, h));
+                }
+                match axis {
+                    SplitAxis::Horizontal => {
+                        let first_w = w * *ratio;
+                        first
+                            .split_rect(target, x, y, first_w, h)
+                            .or_else(|| second.split_rect(target, x + first_w, y, w - first_w, h))
+                    }
+                    SplitAxis::Vertical => {
+                        let first_h = h * *ratio;
+                        first
+                            .split_rect(target, x, y, w, first_h)
+                            .or_else(|| second.split_rect(target, x, y + first_h, w, h - first_h))
+                    }
+                }
+            }
+        }
+    }
+
+    fn rename_leaf(&mut self, from: PaneKind, to: PaneKind) {
+        match self {
+            PaneLayout::Leaf(pane) => {
+                if *pane == from {
+                    *pane = to;
+                }
+            }
+            PaneLayout::Split { first, second, .. } => {
+                first.rename_leaf(from, to);
+                second.rename_leaf(from, to);
+            }
+        }
+    }
+
+    fn root_ratio(&self) -> f32 {
+        match self {
+            PaneLayout::Leaf(_) => 0.5,
+            PaneLayout::Split { ratio, .. } => *ratio,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplitDrag {
+    id: u32,
+    axis: SplitAxis,
+    start_ratio: f32,
+    start_x: f32,
+    start_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1109,6 +1371,18 @@ enum CommandId {
     RecentFiles,
     CloseTab,
     CloseAll,
+    NextTab,
+    PrevTab,
+    SelectTab1,
+    SelectTab2,
+    SelectTab3,
+    SelectTab4,
+    SelectTab5,
+    SelectTab6,
+    SelectTab7,
+    SelectTab8,
+    SelectTab9,
+    Quit,
     ReopenClosedTab,
     DuplicateTab,
     TogglePinTab,
@@ -1117,6 +1391,7 @@ enum CommandId {
     SplitRight,
     SplitDown,
     CloseSplit,
+    ClosePane,
     ToggleSplit,
     ToggleCodeOutline,
     ToggleFunctionList,
@@ -1142,6 +1417,9 @@ enum CommandId {
     GoToLine,
     ToggleSidebar,
     Fullscreen,
+    ToggleDistractionFree,
+    ReloadFromDisk,
+    RevealActive,
     Settings,
     SortLinesAscending,
     SortLinesDescending,
@@ -1184,7 +1462,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 83] = [
+    const ALL: [CommandId; 99] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -1196,6 +1474,18 @@ impl CommandId {
         CommandId::RecentFiles,
         CommandId::CloseTab,
         CommandId::CloseAll,
+        CommandId::NextTab,
+        CommandId::PrevTab,
+        CommandId::SelectTab1,
+        CommandId::SelectTab2,
+        CommandId::SelectTab3,
+        CommandId::SelectTab4,
+        CommandId::SelectTab5,
+        CommandId::SelectTab6,
+        CommandId::SelectTab7,
+        CommandId::SelectTab8,
+        CommandId::SelectTab9,
+        CommandId::Quit,
         CommandId::ReopenClosedTab,
         CommandId::DuplicateTab,
         CommandId::TogglePinTab,
@@ -1204,6 +1494,7 @@ impl CommandId {
         CommandId::SplitRight,
         CommandId::SplitDown,
         CommandId::CloseSplit,
+        CommandId::ClosePane,
         CommandId::ToggleSplit,
         CommandId::ToggleCodeOutline,
         CommandId::ToggleFunctionList,
@@ -1229,6 +1520,9 @@ impl CommandId {
         CommandId::GoToLine,
         CommandId::ToggleSidebar,
         CommandId::Fullscreen,
+        CommandId::ToggleDistractionFree,
+        CommandId::ReloadFromDisk,
+        CommandId::RevealActive,
         CommandId::Settings,
         CommandId::SortLinesAscending,
         CommandId::SortLinesDescending,
@@ -1283,6 +1577,18 @@ impl CommandId {
             CommandId::RecentFiles => "File: Open Recent…",
             CommandId::CloseTab => "File: Close Tab",
             CommandId::CloseAll => "File: Close All",
+            CommandId::NextTab => "View: Next Tab",
+            CommandId::PrevTab => "View: Previous Tab",
+            CommandId::SelectTab1 => "View: Select Tab 1",
+            CommandId::SelectTab2 => "View: Select Tab 2",
+            CommandId::SelectTab3 => "View: Select Tab 3",
+            CommandId::SelectTab4 => "View: Select Tab 4",
+            CommandId::SelectTab5 => "View: Select Tab 5",
+            CommandId::SelectTab6 => "View: Select Tab 6",
+            CommandId::SelectTab7 => "View: Select Tab 7",
+            CommandId::SelectTab8 => "View: Select Tab 8",
+            CommandId::SelectTab9 => "View: Select Tab 9",
+            CommandId::Quit => "File: Quit",
             CommandId::ReopenClosedTab => "File: Reopen Closed Tab",
             CommandId::DuplicateTab => "File: Duplicate Tab",
             CommandId::TogglePinTab => "File: Toggle Pinned Tab",
@@ -1291,6 +1597,7 @@ impl CommandId {
             CommandId::SplitRight => "View: Split Right",
             CommandId::SplitDown => "View: Split Down",
             CommandId::CloseSplit => "View: Close Split",
+            CommandId::ClosePane => "View: Close Pane",
             CommandId::ToggleSplit => "View: Toggle Split",
             CommandId::ToggleCodeOutline => "View: Toggle Code Outline",
             CommandId::ToggleFunctionList => "View: Toggle Function List",
@@ -1316,6 +1623,9 @@ impl CommandId {
             CommandId::GoToLine => "Go to Line…",
             CommandId::ToggleSidebar => "View: Toggle Sidebar",
             CommandId::Fullscreen => "View: Toggle Fullscreen",
+            CommandId::ToggleDistractionFree => "View: Toggle Distraction-Free Mode",
+            CommandId::ReloadFromDisk => "File: Reload from Disk (Revert)",
+            CommandId::RevealActive => "File: Reveal Active File in File Manager",
             CommandId::Settings => "View: Settings",
             CommandId::SortLinesAscending => "Edit: Sort Lines Ascending",
             CommandId::SortLinesDescending => "Edit: Sort Lines Descending",
@@ -1371,6 +1681,18 @@ impl CommandId {
             CommandId::RecentFiles => "recent-files",
             CommandId::CloseTab => "close-tab",
             CommandId::CloseAll => "close-all",
+            CommandId::NextTab => "next-tab",
+            CommandId::PrevTab => "prev-tab",
+            CommandId::SelectTab1 => "select-tab-1",
+            CommandId::SelectTab2 => "select-tab-2",
+            CommandId::SelectTab3 => "select-tab-3",
+            CommandId::SelectTab4 => "select-tab-4",
+            CommandId::SelectTab5 => "select-tab-5",
+            CommandId::SelectTab6 => "select-tab-6",
+            CommandId::SelectTab7 => "select-tab-7",
+            CommandId::SelectTab8 => "select-tab-8",
+            CommandId::SelectTab9 => "select-tab-9",
+            CommandId::Quit => "quit",
             CommandId::ReopenClosedTab => "reopen-closed-tab",
             CommandId::DuplicateTab => "duplicate-tab",
             CommandId::TogglePinTab => "toggle-pin-tab",
@@ -1379,6 +1701,7 @@ impl CommandId {
             CommandId::SplitRight => "split-right",
             CommandId::SplitDown => "split-down",
             CommandId::CloseSplit => "close-split",
+            CommandId::ClosePane => "close-pane",
             CommandId::ToggleSplit => "toggle-split",
             CommandId::ToggleCodeOutline => "toggle-code-outline",
             CommandId::ToggleFunctionList => "toggle-function-list",
@@ -1404,6 +1727,9 @@ impl CommandId {
             CommandId::GoToLine => "goto-line",
             CommandId::ToggleSidebar => "toggle-sidebar",
             CommandId::Fullscreen => "fullscreen",
+            CommandId::ToggleDistractionFree => "toggle-distraction-free",
+            CommandId::ReloadFromDisk => "reload-from-disk",
+            CommandId::RevealActive => "reveal-active",
             CommandId::Settings => "settings",
             CommandId::SortLinesAscending => "sort-lines-ascending",
             CommandId::SortLinesDescending => "sort-lines-descending",
@@ -1450,14 +1776,32 @@ impl CommandId {
         match self {
             CommandId::NewFile => "secondary-n",
             CommandId::OpenFile => "secondary-o",
+            CommandId::OpenFolder => "secondary-shift-o",
             CommandId::SaveFile => "secondary-s",
             CommandId::SaveAs => "secondary-shift-s",
             CommandId::SaveAll => "secondary-alt-s",
             CommandId::CloseTab => "secondary-w",
+            CommandId::NextTab => "ctrl-tab",
+            CommandId::PrevTab => "ctrl-shift-tab",
+            CommandId::SelectTab1 => "alt-1",
+            CommandId::SelectTab2 => "alt-2",
+            CommandId::SelectTab3 => "alt-3",
+            CommandId::SelectTab4 => "alt-4",
+            CommandId::SelectTab5 => "alt-5",
+            CommandId::SelectTab6 => "alt-6",
+            CommandId::SelectTab7 => "alt-7",
+            CommandId::SelectTab8 => "alt-8",
+            CommandId::SelectTab9 => "alt-9",
+            CommandId::Quit => "secondary-q",
             CommandId::ReopenClosedTab => "secondary-shift-t",
             CommandId::QuickOpen => "secondary-p",
             CommandId::SplitRight => "ctrl-\\",
             CommandId::SplitDown => "ctrl-shift-\\",
+            CommandId::ClosePane => "secondary-shift-w",
+            CommandId::ToggleDistractionFree => "f11",
+            CommandId::Fullscreen => "shift-f11",
+            CommandId::ReloadFromDisk => "secondary-shift-r",
+            CommandId::RevealActive => "ctrl-shift-e",
             CommandId::ToggleHex => "ctrl-shift-h",
             CommandId::ToggleIndentGuides => "ctrl-alt-i",
             CommandId::ToggleCodeOutline => "ctrl-alt-o",
@@ -1499,6 +1843,24 @@ impl CommandId {
         match self {
             CommandId::NewFile => "Ctrl+N",
             CommandId::OpenFile => "Ctrl+O",
+            CommandId::OpenFolder => "Ctrl+Shift+O",
+            CommandId::NextTab => "Ctrl+Tab",
+            CommandId::PrevTab => "Ctrl+Shift+Tab",
+            CommandId::SelectTab1 => "Alt+1",
+            CommandId::SelectTab2 => "Alt+2",
+            CommandId::SelectTab3 => "Alt+3",
+            CommandId::SelectTab4 => "Alt+4",
+            CommandId::SelectTab5 => "Alt+5",
+            CommandId::SelectTab6 => "Alt+6",
+            CommandId::SelectTab7 => "Alt+7",
+            CommandId::SelectTab8 => "Alt+8",
+            CommandId::SelectTab9 => "Alt+9",
+            CommandId::Quit => "Ctrl+Q",
+            CommandId::ClosePane => "Ctrl+Shift+W",
+            CommandId::ReloadFromDisk => "Ctrl+Shift+R",
+            CommandId::RevealActive => "Ctrl+Shift+E",
+            CommandId::ToggleDistractionFree => "F11",
+            CommandId::Fullscreen => "Shift+F11",
             CommandId::SaveFile => "Ctrl+S",
             CommandId::SaveAs => "Ctrl+Shift+S",
             CommandId::SaveAll => "Ctrl+Alt+S",
@@ -1523,7 +1885,6 @@ impl CommandId {
             CommandId::FindOpenFiles => "Ctrl+Shift+F",
             CommandId::GoToLine => "Ctrl+G",
             CommandId::ToggleSidebar => "Ctrl+B",
-            CommandId::Fullscreen => "F11",
             CommandId::Settings => "Ctrl+,",
             CommandId::SearchWorkspace => "",
             CommandId::SearchReplace => "",
@@ -1972,6 +2333,24 @@ fn snapshot_counts(
     )
 }
 
+/// Returns `(ratio, max_scroll_px)` for an editor view, using the last
+/// layout's viewport height so the ratio reaches 1 at the true scroll bottom.
+fn editor_scroll_metrics(editor: &Entity<CodeEditor>, cx: &App) -> Option<(f32, f32)> {
+    let editor = editor.read(cx);
+    let scroll_height = f32::from(editor.scroll_height()?);
+    let viewport = editor
+        .layout_info()
+        .map(|info| f32::from(info.height))
+        .unwrap_or(0.0);
+    let max = (scroll_height - viewport).max(0.0);
+    let ratio = if max > 0.5 {
+        (f32::from(editor.scroll_position().y) / max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some((ratio, max))
+}
+
 struct Tab {
     id: u64,
     doc: usize,
@@ -1994,6 +2373,8 @@ struct Tab {
     code_outline: Vec<gpui_monaco::providers::DocumentSymbol>,
     /// A source/preview scroll ratio waiting for the preview layout.
     preview_sync: Option<f32>,
+    /// Last ratio both the editor and the preview were synchronized to.
+    preview_scroll_ratio: f32,
     /// Scroll position restored from the session while the document is still
     /// opening; applied once the backend is installed.
     pending_scroll: Option<f32>,
@@ -2135,13 +2516,15 @@ struct ZPad {
     docs: Vec<DocumentState>,
     tabs: Vec<Tab>,
     active: usize,
-    split: Option<SplitAxis>,
+    layout: PaneLayout,
+    next_split: u32,
     secondary: Option<usize>,
+    tertiary: Option<usize>,
+    quaternary: Option<usize>,
     split_ratio: f32,
     focused_pane: PaneKind,
-    split_dragging: bool,
-    tab_scroll: gpui::ScrollHandle,
-    secondary_scroll: gpui::ScrollHandle,
+    split_dragging: Option<SplitDrag>,
+    pane_scrolls: [gpui::ScrollHandle; 4],
     next_doc: u64,
     next_tab: u64,
     next_untitled: u32,
@@ -2208,6 +2591,7 @@ struct ZPad {
     font_wheel_accum: f32,
     font_wheel_last: Option<Instant>,
     context_menu: Option<ContextMenu>,
+    tab_context: Option<TabContextMenu>,
     prompt: Option<Prompt>,
     dialog: Option<DecisionDialog>,
     /// Text documents waiting for a background reload after an external
@@ -2275,6 +2659,16 @@ struct ZPad {
     diff_ignore_blank_lines: bool,
     /// Explicit block-selection mode for the active editable text tab.
     block_mode: bool,
+    /// Set by a context-menu host action; consumed at the start of render
+    /// where a `Window` is available to create the hex view.
+    pending_hex_toggle: bool,
+    /// Session-restore missing-file notice kept visible until the user edits
+    /// or opens something else (finish_text clears the transient status).
+    session_notice: Option<String>,
+    /// A quit confirmation chose Save; quit once the batch finishes.
+    pending_quit: bool,
+    /// Number of asynchronous document saves currently in flight.
+    saves_in_flight: usize,
     /// Per-document gutter bookmarks/marks, addressed by stable document id.
     bookmarks: HashMap<u64, Vec<Bookmark>>,
     /// Next color for a newly toggled bookmark.
@@ -2283,9 +2677,9 @@ struct ZPad {
     nav_forward: Vec<NavEntry>,
     /// Set while applying a history entry so it is not recorded again.
     nav_suppress: bool,
-    /// A line/column requested on the command line, applied when its file
-    /// finishes opening.
-    cli_goto: Option<(PathBuf, u32, u32)>,
+    /// Line/column requests from the command line, applied when their files
+    /// finish opening.
+    cli_goto: Vec<(PathBuf, u32, u32)>,
     /// Compare that waits for a file being opened (picker or recent list).
     pending_compare: Option<PendingCompare>,
     /// The recent-files overlay was opened to pick a compare target.
@@ -2329,6 +2723,9 @@ struct ZPad {
     languages_requested: bool,
     first_frame_logged: bool,
     saved_flash_until: Option<Instant>,
+    /// F11 distraction-free mode hides the toolbar, tab bars, status bar and
+    /// sidebar while keyboard shortcuts continue to work.
+    distraction_free: bool,
     window_state_dirty: bool,
     window_state_persisted_at: Instant,
 }
@@ -2340,8 +2737,7 @@ impl ZPad {
         data_dir: PathBuf,
         persist: Arc<Persist>,
         restored: session::Session,
-        initial: Option<PathBuf>,
-        initial_goto: Option<(u32, u32)>,
+        initial: Vec<CliTarget>,
         instance_rx: Option<Receiver<Vec<String>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2398,13 +2794,20 @@ impl ZPad {
             docs: Vec::new(),
             tabs: Vec::new(),
             active: 0,
-            split: None,
+            layout: PaneLayout::Leaf(PaneKind::Primary),
+            next_split: 1,
             secondary: None,
+            tertiary: None,
+            quaternary: None,
             split_ratio: 0.5,
             focused_pane: PaneKind::Primary,
-            split_dragging: false,
-            tab_scroll: gpui::ScrollHandle::new(),
-            secondary_scroll: gpui::ScrollHandle::new(),
+            split_dragging: None,
+            pane_scrolls: [
+                gpui::ScrollHandle::new(),
+                gpui::ScrollHandle::new(),
+                gpui::ScrollHandle::new(),
+                gpui::ScrollHandle::new(),
+            ],
             next_doc: 1,
             next_tab: 1,
             next_untitled: 1,
@@ -2480,6 +2883,7 @@ impl ZPad {
             font_wheel_accum: 0.0,
             font_wheel_last: None,
             context_menu: None,
+            tab_context: None,
             prompt: None,
             dialog: None,
             pending_reloads: Vec::new(),
@@ -2544,15 +2948,16 @@ impl ZPad {
             diff_ignore_case: false,
             diff_ignore_blank_lines: false,
             block_mode: false,
+            pending_hex_toggle: false,
+            session_notice: None,
+            pending_quit: false,
+            saves_in_flight: 0,
             bookmarks: HashMap::new(),
             bookmark_color: 0,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_suppress: false,
-            cli_goto: initial
-                .clone()
-                .zip(initial_goto)
-                .map(|(path, (line, column))| (path, line, column)),
+            cli_goto: Vec::new(),
             pending_compare: None,
             compare_recent: false,
             status: String::new(),
@@ -2581,6 +2986,7 @@ impl ZPad {
             languages_requested: false,
             first_frame_logged: false,
             saved_flash_until: None,
+            distraction_free: false,
             window_state_dirty: false,
             window_state_persisted_at: Instant::now(),
         };
@@ -2590,126 +2996,22 @@ impl ZPad {
         }
         this.watch_workspace(cx);
         if restore_session {
-            let mut missing = 0usize;
-            this.focused_pane = PaneKind::Primary;
-            let mut left_indices = Vec::new();
-            let active_left = usize::try_from(restored.left.active).unwrap_or(0);
-            for (position, tab) in restored.left.tabs.iter().enumerate() {
-                let Some(path) = tab.path.as_ref() else {
-                    continue;
-                };
-                let path = PathBuf::from(path);
-                // The active tab and documents with an unsaved draft load
-                // immediately; the rest stay deferred until first activation.
-                // Deferred tabs skip the existence stat here: the worker
-                // reports a missing file on activation, and a large session
-                // does not pay one stat per tab before the first frame.
-                let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
-                let load = position == active_left || has_draft;
-                if load && !path.is_file() {
-                    missing += 1;
-                    continue;
-                }
-                let index = if load {
-                    this.open_path(path.clone(), window, cx);
-                    this.focused_index()
+            let missing_names = this.restore_session_tabs(&restored, true, window, cx);
+            if !missing_names.is_empty() {
+                let preview = missing_names
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = missing_names.len().saturating_sub(4);
+                let notice = if more > 0 {
+                    format!("Missing: {preview}, +{more}")
                 } else {
-                    this.push_deferred_document(path.clone(), PaneKind::Primary, cx);
-                    Some(this.tabs.len() - 1)
+                    format!("Missing: {preview}")
                 };
-                if let Some(index) = index {
-                    this.tabs[index].pinned = tab.pinned;
-                    this.restore_tab_scroll(index, tab.scroll_y, cx);
-                    left_indices.push(index);
-                }
-            }
-            if let Some(&index) = restored
-                .left
-                .active
-                .try_into()
-                .ok()
-                .and_then(|active: usize| left_indices.get(active))
-            {
-                this.active = index;
-            }
-
-            let axis = match restored.split.as_deref() {
-                Some("vertical") => Some(SplitAxis::Vertical),
-                Some("horizontal") => Some(SplitAxis::Horizontal),
-                _ => None,
-            };
-            if !restored.right.tabs.is_empty() {
-                this.split = axis.or(Some(SplitAxis::Horizontal));
-                this.focused_pane = PaneKind::Secondary;
-                let mut right_indices = Vec::new();
-                let active_right = usize::try_from(restored.right.active).unwrap_or(0);
-                for (position, tab) in restored.right.tabs.iter().enumerate() {
-                    let Some(path) = tab.path.as_ref() else {
-                        continue;
-                    };
-                    let path = PathBuf::from(path);
-                    let has_draft = this.draft_by_path.contains_key(&path.display().to_string());
-                    let load = position == active_right || has_draft;
-                    if load && !path.is_file() {
-                        missing += 1;
-                        continue;
-                    }
-                    let index = if load {
-                        this.open_path(path.clone(), window, cx);
-                        this.focused_index()
-                    } else {
-                        this.push_deferred_document(path.clone(), PaneKind::Secondary, cx);
-                        Some(this.tabs.len() - 1)
-                    };
-                    if let Some(index) = index {
-                        this.tabs[index].pinned = tab.pinned;
-                        this.restore_tab_scroll(index, tab.scroll_y, cx);
-                        right_indices.push(index);
-                    }
-                }
-                this.secondary = restored
-                    .right
-                    .active
-                    .try_into()
-                    .ok()
-                    .and_then(|active: usize| right_indices.get(active).copied())
-                    .or_else(|| this.pane_first(PaneKind::Secondary));
-                this.focused_pane = if restored.active_pane == 1 {
-                    PaneKind::Secondary
-                } else {
-                    PaneKind::Primary
-                };
-            } else if axis.is_some() && restored.secondary >= 0 {
-                // Legacy shared-tab-list session: duplicate the remembered
-                // tab into the new secondary pane.
-                let old_index = restored.secondary as usize;
-                if let Some(&tab_index) = left_indices.get(old_index) {
-                    this.split = axis;
-                    let doc_index = this.tabs[tab_index].doc;
-                    let scroll_y = restored
-                        .left
-                        .tabs
-                        .get(old_index)
-                        .map(|tab| tab.scroll_y)
-                        .unwrap_or(0.0);
-                    this.focused_pane = PaneKind::Secondary;
-                    let new_index =
-                        this.add_tab_for_doc(doc_index, PaneKind::Secondary, false, window, cx);
-                    this.secondary = Some(new_index);
-                    this.restore_tab_scroll(new_index, scroll_y, cx);
-                    this.focused_pane = if restored.active_pane == 1 {
-                        PaneKind::Secondary
-                    } else {
-                        PaneKind::Primary
-                    };
-                }
-            }
-            if missing > 0 {
-                this.status = format!(
-                    "{missing} session file{} no longer exist{}",
-                    if missing == 1 { "" } else { "s" },
-                    if missing == 1 { "s" } else { "" }
-                );
+                this.status = notice.clone();
+                this.session_notice = Some(notice);
             }
         }
         // Drafts that were not already applied while restoring the session
@@ -2718,14 +3020,19 @@ impl ZPad {
         this.refresh_recovery_rows();
         this.show_recovery = !this.recovery_rows.is_empty();
         this.split_ratio = restored.split_ratio.clamp(0.2, 0.8);
-        this.clamp_secondary();
+        this.clamp_panes();
         if restore_session {
-            // The restore loops focus each tab as it opens; move focus back
-            // to the saved active tab (and pane) so typing goes there.
-            let pane = if restored.active_pane == 1 && this.split.is_some() {
-                PaneKind::Secondary
-            } else {
+            let pane = PaneKind::from_index(restored.active_pane as usize);
+            let pane = if this.layout.contains(pane) && this.pane_has_tabs(pane) {
+                pane
+            } else if this.pane_has_tabs(PaneKind::Primary) {
                 PaneKind::Primary
+            } else {
+                this.layout
+                    .leaf_panes()
+                    .into_iter()
+                    .find(|pane| this.pane_has_tabs(*pane))
+                    .unwrap_or(PaneKind::Primary)
             };
             this.focused_pane = pane;
             this.pending_focus_tab = this.pane_active(pane);
@@ -2733,8 +3040,22 @@ impl ZPad {
             // active pane so the next launch starts the same way.
             this.save_session(cx);
         }
-        if let Some(path) = initial {
-            this.open_any(path, window, cx);
+        let had_initial = !initial.is_empty();
+        for target in initial {
+            if let Some((line, column)) = target.goto {
+                this.cli_goto.push((target.path.clone(), line, column));
+            }
+            if target.path.is_dir() {
+                this.open_workspace(target.path, cx);
+            } else {
+                this.open_any(target.path, window, cx);
+            }
+        }
+        if had_initial {
+            // CLI files win over the restored active tab; without this the
+            // deferred session-restore focus would switch back to it on the
+            // first frame.
+            this.pending_focus_tab = this.focused_index();
         }
         this
     }
@@ -2787,33 +3108,20 @@ impl ZPad {
     }
 
     fn focused_index(&self) -> Option<usize> {
-        match self.focused_pane {
-            PaneKind::Primary => self
-                .tabs
-                .get(self.active)
-                .filter(|tab| tab.pane == PaneKind::Primary)
-                .map(|_| self.active),
-            PaneKind::Secondary => self.secondary.filter(|index| {
-                self.tabs
-                    .get(*index)
-                    .is_some_and(|tab| tab.pane == PaneKind::Secondary)
-            }),
-        }
+        self.pane_active(self.focused_pane)
     }
 
     fn pane_active(&self, pane: PaneKind) -> Option<usize> {
-        match pane {
-            PaneKind::Primary => self
-                .tabs
-                .get(self.active)
-                .filter(|tab| tab.pane == PaneKind::Primary)
-                .map(|_| self.active),
-            PaneKind::Secondary => self.secondary.filter(|index| {
-                self.tabs
-                    .get(*index)
-                    .is_some_and(|tab| tab.pane == PaneKind::Secondary)
-            }),
-        }
+        let index = match pane {
+            PaneKind::Primary => Some(self.active),
+            PaneKind::Secondary => self.secondary,
+            PaneKind::Tertiary => self.tertiary,
+            PaneKind::Quaternary => self.quaternary,
+        }?;
+        self.tabs
+            .get(index)
+            .filter(|tab| tab.pane == pane)
+            .map(|_| index)
     }
 
     fn pane_first(&self, pane: PaneKind) -> Option<usize> {
@@ -2825,9 +3133,39 @@ impl ZPad {
     }
 
     fn set_pane_active(&mut self, pane: PaneKind, index: usize) {
+        self.set_pane_active_option(pane, Some(index));
+    }
+
+    fn set_pane_active_option(&mut self, pane: PaneKind, index: Option<usize>) {
         match pane {
-            PaneKind::Primary => self.active = index,
-            PaneKind::Secondary => self.secondary = Some(index),
+            PaneKind::Primary => self.active = index.unwrap_or(0),
+            PaneKind::Secondary => self.secondary = index,
+            PaneKind::Tertiary => self.tertiary = index,
+            PaneKind::Quaternary => self.quaternary = index,
+        }
+    }
+
+    fn pane_scroll(&self, pane: PaneKind) -> &gpui::ScrollHandle {
+        &self.pane_scrolls[pane.index()]
+    }
+
+    fn focused_pane_rects(&self) -> Vec<(PaneKind, PaneRect)> {
+        let mut out = Vec::new();
+        self.layout.entry_rects(0.0, 0.0, 1.0, 1.0, &mut out);
+        out
+    }
+
+    fn assign_split_ids(&mut self, layout: &mut PaneLayout) {
+        match layout {
+            PaneLayout::Leaf(_) => {}
+            PaneLayout::Split {
+                id, first, second, ..
+            } => {
+                *id = self.next_split;
+                self.next_split += 1;
+                self.assign_split_ids(first);
+                self.assign_split_ids(second);
+            }
         }
     }
 
@@ -2905,11 +3243,7 @@ impl ZPad {
                 String::new()
             };
             return format!(
-                "{} · Plain Text · {} · read-only mmap · {} · {} bytes{}",
-                doc.path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| self.doc_name(doc)),
+                "Plain Text · {} · read-only mmap · {} · {} bytes{}",
                 large.source.eol(),
                 lines,
                 doc.size,
@@ -2919,11 +3253,7 @@ impl ZPad {
         if let Some(qem) = doc.qem() {
             let qem = qem.borrow();
             return format!(
-                "{} · Qem huge · {} · {} lines · {} bytes{}{}",
-                doc.path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| self.doc_name(doc)),
+                "Qem huge · {} · {} lines · {} bytes{}{}",
                 qem.encoding_label(),
                 qem.row_count(),
                 doc.size,
@@ -2937,11 +3267,7 @@ impl ZPad {
         }
         if let Some(hex) = doc.hex() {
             return format!(
-                "{} · Binary · Hex · {} bytes · offset 0x{:X}{}",
-                hex.path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "Untitled".into()),
+                "Binary · Hex · {} bytes · offset 0x{:X}{}",
                 hex.size,
                 hex.cursor,
                 if hex.dirty { " · unsaved" } else { "" }
@@ -2969,14 +3295,10 @@ impl ZPad {
             (doc.line_count, doc.size)
         };
         format!(
-            "{}{}{} · {} lines · {} bytes{}",
+            "{}{}{} lines · {} bytes{}",
             self.block_status_label(cx),
-            doc.path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| self.doc_name(doc)),
             if selected > 0 {
-                format!(" · {selected} selected")
+                format!("{selected} selected · ")
             } else {
                 String::new()
             },
@@ -3110,6 +3432,7 @@ impl ZPad {
             show_code_outline: false,
             code_outline: Vec::new(),
             preview_sync: None,
+            preview_scroll_ratio: 0.0,
             pending_scroll: None,
         });
         doc
@@ -3174,7 +3497,7 @@ impl ZPad {
                 )
             });
         let settings = self.settings.clone();
-        let degrade = read_only || size > DEGRADE_BYTES || line_count > DEGRADE_LINES;
+        let degrade = size > DEGRADE_BYTES || line_count > DEGRADE_LINES;
         let model_options = ModelOptions {
             tab_size: settings.tab_size,
             indent_size: settings.tab_size,
@@ -3253,6 +3576,7 @@ impl ZPad {
                         .get(index)
                         .is_some_and(|doc| doc.suppress_edit_events);
                     this.status.clear();
+                    this.session_notice = None;
                     if !suppressed {
                         // The editor repaints itself; rebuild the shell
                         // (toolbar, sidebar, tabs, status) on a short delay
@@ -4816,6 +5140,7 @@ impl ZPad {
                 doc.path = Some(path.clone());
                 doc.size = size;
                 doc.modified = modified;
+                doc.read_only = false;
                 if let Some(hex) = doc.hex_mut() {
                     hex.path = Some(path.clone());
                     hex.size = size;
@@ -4846,6 +5171,25 @@ impl ZPad {
             cx.notify();
             return;
         }
+        if !self.docs[doc_index].is_large()
+            && let Some(path) = self.docs[doc_index].path.clone()
+        {
+            let disk_readonly = path_is_readonly(&path);
+            if disk_readonly {
+                self.docs[doc_index].read_only = true;
+            }
+            if self.docs[doc_index].read_only {
+                let doc_id = self.docs[doc_index].id;
+                self.show_decision(
+                    DialogKind::ReadOnlySave { doc_id },
+                    "Read-only file",
+                    "This file is read-only. Save a copy with Save As instead?",
+                    vec!["Save As…", "Cancel"],
+                    cx,
+                );
+                return;
+            }
+        }
         if self.docs[doc_index].is_hex() {
             let path = self.docs[doc_index].path.clone();
             let path = match path {
@@ -4866,17 +5210,6 @@ impl ZPad {
         }
         if self.docs[doc_index].is_large() {
             self.save_large_copy(doc_index, cx);
-            return;
-        }
-        if self.docs[doc_index].read_only && self.docs[doc_index].path.is_some() {
-            let doc_id = self.docs[doc_index].id;
-            self.show_decision(
-                DialogKind::ReadOnlySave { doc_id },
-                "Read-only file",
-                "This file is read-only. Save a copy with Save As instead?",
-                vec!["Save As…", "Cancel"],
-                cx,
-            );
             return;
         }
         let (path, encoding) = {
@@ -5093,6 +5426,7 @@ impl ZPad {
         let snapshot = model.read(cx).buffer().snapshot();
         let version = model.read(cx).version();
         let (tx, rx) = async_channel::bounded(1);
+        self.saves_in_flight += 1;
         self.persist
             .save(path.clone(), encoding, snapshot, substitute, tx);
         cx.spawn_in(window, async move |this, cx| {
@@ -5140,6 +5474,10 @@ impl ZPad {
         self.save_batch_remaining = Some(remaining);
         if remaining == 0 {
             self.save_batch_remaining = None;
+            if self.pending_quit {
+                self.maybe_finish_pending_quit(cx);
+                return;
+            }
             self.status = if self.save_batch_failed == 0 {
                 format!("Saved {} files", self.save_batch_saved)
             } else {
@@ -5168,6 +5506,7 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
         let Some(doc_index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
             if batch {
                 self.complete_batch_save(false, cx);
@@ -5223,6 +5562,7 @@ impl ZPad {
                     let _ =
                         model.update(cx, |model, cx| model.edit(vec![(0..old_len, replaced)], cx));
                 }
+                let was_read_only = self.docs[doc_index].read_only;
                 let old_path = self.docs[doc_index].path.replace(path.clone());
                 if old_path.as_ref() != Some(&path)
                     && let Some(old) = old_path
@@ -5257,6 +5597,21 @@ impl ZPad {
                 }
                 if clean {
                     self.remove_draft(doc_index, cx);
+                }
+                if was_read_only {
+                    let settings = self.settings.clone();
+                    let degrade = self.docs[doc_index].is_large()
+                        || self.docs[doc_index].line_count > DEGRADE_LINES
+                        || self.docs[doc_index].size > DEGRADE_BYTES;
+                    self.docs[doc_index].read_only = false;
+                    for tab in self.tabs.iter().filter(|tab| tab.doc == doc_index) {
+                        if let Some(editor) = tab.editor.clone() {
+                            let options = editor_options_for(&settings, false, degrade);
+                            editor.update(cx, |editor, cx| {
+                                editor.update_options(options, cx);
+                            });
+                        }
+                    }
                 }
                 if batch {
                     self.complete_batch_save(true, cx);
@@ -5298,9 +5653,17 @@ impl ZPad {
                 {
                     self.finish_close_tab(index, window, cx);
                 }
+                self.maybe_finish_pending_quit(cx);
             }
             persist::SaveOutcome::Failed(err) => {
                 self.close_after_save = None;
+                if self.pending_quit {
+                    self.pending_quit = false;
+                    self.status = format!("Quit cancelled: {err}");
+                    self.save_session(cx);
+                    cx.notify();
+                    return;
+                }
                 if batch {
                     self.complete_batch_save(false, cx);
                     return;
@@ -5617,25 +5980,51 @@ impl ZPad {
         cx.notify();
     }
 
-    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let dirty = self.docs.iter().any(|doc| self.doc_is_dirty(doc, cx));
-        if !self.settings.confirm_close || !dirty {
-            return true;
+    fn has_unsaved_changes(&self, cx: &App) -> bool {
+        self.docs.iter().any(|doc| self.doc_is_dirty(doc, cx))
+    }
+
+    /// Ctrl+Q / window close entry: shows the in-app unsaved-changes dialog
+    /// when needed and otherwise persists state and quits.
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_quit {
+            return;
         }
-        let answer = rfd::MessageDialog::new()
-            .set_title("Close ZPad?")
-            .set_description("There are unsaved changes.")
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .set_level(rfd::MessageLevel::Warning)
-            .show();
-        match answer {
-            rfd::MessageDialogResult::Yes => {
-                self.save_all(window, cx);
-                !self.docs.iter().any(|doc| self.doc_is_dirty(doc, cx))
-            }
-            rfd::MessageDialogResult::No => true,
-            _ => false,
+        if self.settings.confirm_close && self.has_unsaved_changes(cx) {
+            self.show_decision(
+                DialogKind::Quit,
+                "Quit ZPad?",
+                "There are unsaved changes. Save them before quitting?",
+                vec!["Save All", "Discard", "Cancel"],
+                cx,
+            );
+            return;
         }
+        self.save_session(cx);
+        self.sync_window_state(window, true, cx);
+        cx.quit();
+    }
+
+    /// Finishes a deferred quit after asynchronous saves complete. If no
+    /// save is left in flight and some document is still dirty (for example
+    /// a Save As dialog was cancelled), abort the quit instead of hanging.
+    fn maybe_finish_pending_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_quit {
+            return;
+        }
+        if self.save_batch_remaining.is_some() || self.saves_in_flight > 0 {
+            return;
+        }
+        if self.docs.iter().any(|doc| self.doc_is_dirty(doc, cx)) {
+            self.pending_quit = false;
+            self.status = "Quit cancelled: unsaved changes remain".into();
+            self.save_session(cx);
+            cx.notify();
+            return;
+        }
+        self.pending_quit = false;
+        self.save_session(cx);
+        cx.quit();
     }
 
     fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5762,9 +6151,7 @@ impl ZPad {
             }
             closed += 1;
         }
-        self.split = None;
-        self.secondary = None;
-        self.focused_pane = PaneKind::Primary;
+        self.clamp_panes();
         if closed > 0 {
             self.status = format!("Closed {closed} tab{}", if closed == 1 { "" } else { "s" });
             cx.notify();
@@ -5796,6 +6183,266 @@ impl ZPad {
         cx.notify();
     }
 
+    fn pane_tab_indices(&self, pane: PaneKind) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.pane == pane)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn cycle_tab(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.focused_pane;
+        let indices = self.pane_tab_indices(pane);
+        if indices.len() < 2 {
+            return;
+        }
+        let current = self
+            .focused_index()
+            .or_else(|| indices.first().copied())
+            .unwrap_or(indices[0]);
+        let pos = indices
+            .iter()
+            .position(|index| *index == current)
+            .unwrap_or(0);
+        let next = (pos as isize + delta as isize).rem_euclid(indices.len() as isize) as usize;
+        let target = indices[next];
+        self.activate_tab(target, pane, window, cx);
+    }
+
+    fn select_tab_number(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if number == 0 {
+            return;
+        }
+        let pane = self.focused_pane;
+        let indices = self.pane_tab_indices(pane);
+        if let Some(index) = indices.get(number - 1).copied() {
+            self.activate_tab(index, pane, window, cx);
+        }
+    }
+
+    fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(window, cx);
+    }
+
+    fn close_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_pane(self.focused_pane, window, cx);
+    }
+
+    fn reveal_active_in_file_manager(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .active_doc()
+            .and_then(|doc| doc.path.clone())
+            .or_else(|| self.workspace.clone())
+        else {
+            self.status = "No file or folder to reveal".into();
+            cx.notify();
+            return;
+        };
+        self.reveal_path(&path, cx);
+    }
+
+    fn request_reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a file first".into();
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.docs[doc_index].path.clone() else {
+            self.status = "Save the file before reloading it from disk".into();
+            cx.notify();
+            return;
+        };
+        if !path.is_file() {
+            self.status = format!("{} no longer exists on disk", path.display());
+            cx.notify();
+            return;
+        }
+        let dirty = self.doc_is_dirty(&self.docs[doc_index], cx);
+        if dirty {
+            let doc_id = self.docs[doc_index].id;
+            self.show_decision(
+                DialogKind::ReloadFromDisk { doc_id },
+                "Reload from disk?",
+                format!(
+                    "{} has unsaved changes. Reloading replaces them with the on-disk content.",
+                    path.display()
+                ),
+                vec!["Reload", "Cancel"],
+                cx,
+            );
+            return;
+        }
+        self.reload_external(doc_index, cx);
+    }
+
+    fn tab_index_by_id(&self, tab_id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == tab_id)
+    }
+
+    fn close_other_tabs(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut closed = 0usize;
+        let mut index = 0usize;
+        while index < self.tabs.len() {
+            if self.tabs[index].id == tab_id {
+                index += 1;
+                continue;
+            }
+            let before_dialog = self.dialog.is_some();
+            let before_len = self.tabs.len();
+            self.close_tab_at(index, window, cx);
+            if self.tabs.len() == before_len {
+                if self.dialog.is_some() && !before_dialog {
+                    break;
+                }
+                index += 1;
+            } else {
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            self.status = format!(
+                "Closed {closed} other tab{}",
+                if closed == 1 { "" } else { "s" }
+            );
+            cx.notify();
+        }
+    }
+
+    fn close_tabs_to_right(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let pane = self.tabs[base].pane;
+        let mut indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| *index > base && tab.pane == pane)
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        let mut closed = 0usize;
+        for index in indices {
+            if index >= self.tabs.len() {
+                continue;
+            }
+            let before_len = self.tabs.len();
+            self.close_tab_at(index, window, cx);
+            if self.tabs.len() < before_len {
+                closed += 1;
+            } else if self.dialog.is_some() {
+                break;
+            }
+        }
+        if closed > 0 {
+            self.status = format!(
+                "Closed {closed} tab{} to the right",
+                if closed == 1 { "" } else { "s" }
+            );
+            cx.notify();
+        }
+    }
+
+    fn copy_tab_path(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let path = self.docs[self.tabs[index].doc]
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| self.doc_name(&self.docs[self.tabs[index].doc]));
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        self.status = format!("Copied path: {path}");
+        cx.notify();
+    }
+
+    fn reveal_tab_path(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let Some(path) = self.docs[self.tabs[index].doc].path.clone() else {
+            self.status = "This tab has no file path".into();
+            cx.notify();
+            return;
+        };
+        self.reveal_path(&path, cx);
+    }
+
+    fn split_tab_to(
+        &mut self,
+        tab_id: u64,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let pane = self.tabs[index].pane;
+        self.focused_pane = pane;
+        self.set_pane_active(pane, index);
+        self.split_view(axis, window, cx);
+    }
+
+    fn move_tab_to_other_pane(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let current = self.tabs[index].pane;
+        let mut leaves = self.layout.leaf_panes();
+        let target = if leaves.len() <= 1 {
+            let Some(new_pane) = PaneKind::ALL
+                .iter()
+                .copied()
+                .find(|pane| !leaves.contains(pane))
+            else {
+                return;
+            };
+            let id = self.next_split;
+            self.next_split += 1;
+            if !self
+                .layout
+                .split_leaf(current, SplitAxis::Horizontal, new_pane, id)
+            {
+                return;
+            }
+            leaves.push(new_pane);
+            new_pane
+        } else {
+            let pos = leaves.iter().position(|pane| *pane == current).unwrap_or(0);
+            leaves[(pos + 1) % leaves.len()]
+        };
+        let moved_id = self.tabs[index].id;
+        let end = self.tabs.len();
+        self.reorder_tab(index, end, target, cx);
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == moved_id) {
+            let pane = self.tabs[index].pane;
+            self.focused_pane = pane;
+            self.set_pane_active(pane, index);
+            self.clamp_panes();
+            self.focus_tab(index, window, cx);
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn toggle_pin_tab_by_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        self.tabs[index].pinned = !self.tabs[index].pinned;
+        self.status = if self.tabs[index].pinned {
+            "Tab pinned (survives Close All)".into()
+        } else {
+            "Tab unpinned".into()
+        };
+        self.save_session(cx);
+        cx.notify();
+    }
+
     fn duplicate_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.focused_index() else {
             return;
@@ -5803,8 +6450,7 @@ impl ZPad {
         let doc_index = self.tabs[index].doc;
         let pane = self.tabs[index].pane;
         let read_only = self.docs[doc_index].read_only;
-        let degrade = read_only
-            || self.docs[doc_index].is_large()
+        let degrade = self.docs[doc_index].is_large()
             || self.docs[doc_index].line_count > DEGRADE_LINES
             || self.docs[doc_index].size > DEGRADE_BYTES;
         let editor = self.docs[doc_index].model().cloned().map(|model| {
@@ -5832,6 +6478,7 @@ impl ZPad {
             show_code_outline: false,
             code_outline: Vec::new(),
             preview_sync: None,
+            preview_scroll_ratio: 0.0,
             pending_scroll: None,
         };
         self.tabs.insert(index + 1, tab);
@@ -5935,36 +6582,41 @@ impl ZPad {
         target_pane: PaneKind,
         cx: &mut Context<Self>,
     ) {
-        if from >= self.tabs.len() || from == to {
+        if from >= self.tabs.len() || from == to || !self.layout.contains(target_pane) {
             return;
         }
-        let to = to.min(self.tabs.len());
-        if from == to {
-            return;
-        }
-        let primary_id = self.tabs.get(self.active).map(|tab| tab.id);
-        let secondary_id = self
-            .secondary
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.id);
+        let active_ids: [Option<u64>; 4] = PaneKind::ALL.map(|pane| {
+            self.pane_active(pane)
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.id)
+        });
+        let moved_id = self.tabs.get(from).map(|tab| tab.id);
         let mut tab = self.tabs.remove(from);
         let insert = if to > from { to - 1 } else { to }.min(self.tabs.len());
         tab.pane = target_pane;
         self.tabs.insert(insert, tab);
-        self.active = primary_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .filter(|index| self.tabs[*index].pane == PaneKind::Primary)
-            .or_else(|| self.pane_first(PaneKind::Primary))
-            .unwrap_or(0);
-        self.secondary = secondary_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .filter(|index| self.tabs[*index].pane == PaneKind::Secondary)
-            .or_else(|| self.pane_first(PaneKind::Secondary));
-        self.focused_pane = target_pane;
-        self.normalize_panes_after_removal();
-        if self.focused_pane == PaneKind::Secondary && self.secondary.is_none() {
-            self.focused_pane = PaneKind::Primary;
+        for pane in PaneKind::ALL {
+            let moved = moved_id
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .filter(|index| self.tabs[*index].pane == pane);
+            let active = if pane == target_pane {
+                moved
+                    .or_else(|| {
+                        active_ids[pane.index()]
+                            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                            .filter(|index| self.tabs[*index].pane == pane)
+                    })
+                    .or_else(|| self.pane_first(pane))
+            } else {
+                active_ids[pane.index()]
+                    .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                    .filter(|index| self.tabs[*index].pane == pane)
+                    .or_else(|| self.pane_first(pane))
+            };
+            self.set_pane_active_option(pane, active);
         }
+        self.focused_pane = target_pane;
+        self.clamp_panes();
         self.scroll_active_into_view();
         self.save_session(cx);
         cx.notify();
@@ -6007,13 +6659,8 @@ impl ZPad {
     }
 
     fn scroll_active_into_view(&self) {
-        match self.focused_pane {
-            PaneKind::Primary => self.tab_scroll.scroll_to_item(self.active),
-            PaneKind::Secondary => {
-                if let Some(index) = self.secondary {
-                    self.secondary_scroll.scroll_to_item(index);
-                }
-            }
+        if let Some(index) = self.pane_active(self.focused_pane) {
+            self.pane_scroll(self.focused_pane).scroll_to_item(index);
         }
     }
 
@@ -6029,8 +6676,7 @@ impl ZPad {
         cx: &mut Context<Self>,
     ) -> usize {
         let read_only = self.docs[doc_index].read_only;
-        let degrade = read_only
-            || self.docs[doc_index].is_large()
+        let degrade = self.docs[doc_index].is_large()
             || self.docs[doc_index].line_count > DEGRADE_LINES
             || self.docs[doc_index].size > DEGRADE_BYTES;
         let doc_id = self.docs[doc_index].id;
@@ -6069,6 +6715,7 @@ impl ZPad {
             show_code_outline: false,
             code_outline: Vec::new(),
             preview_sync: None,
+            preview_scroll_ratio: 0.0,
             pending_scroll: None,
         });
         let index = self.tabs.len() - 1;
@@ -6123,44 +6770,82 @@ impl ZPad {
         }
     }
 
-    fn normalize_panes_after_removal(&mut self) {
-        if !self.pane_has_tabs(PaneKind::Secondary) {
-            self.split = None;
-            self.secondary = None;
-            if self.focused_pane == PaneKind::Secondary {
+    /// Prunes panes whose last tab was closed, collapses their parent
+    /// split, and ensures the sole remaining pane is always `Primary`.
+    fn remove_empty_panes(&mut self) {
+        for _ in 0..4 {
+            let leaves = self.layout.leaf_panes();
+            let Some(empty) = leaves.iter().copied().find(|pane| {
+                !self.pane_has_tabs(*pane) && !(leaves.len() == 1 && *pane == PaneKind::Primary)
+            }) else {
+                break;
+            };
+            self.layout = self
+                .layout
+                .clone()
+                .remove_leaf(empty)
+                .unwrap_or(PaneLayout::Leaf(PaneKind::Primary));
+            self.set_pane_active_option(empty, None);
+            if self.focused_pane == empty {
                 self.focused_pane = PaneKind::Primary;
             }
-        } else if !self.pane_has_tabs(PaneKind::Primary) {
-            self.promote_secondary_to_primary();
-        } else if self.secondary.is_none() {
-            self.secondary = self.pane_first(PaneKind::Secondary);
         }
-        if self
-            .tabs
-            .get(self.active)
-            .is_none_or(|tab| tab.pane != PaneKind::Primary)
+        if !self.layout.contains(PaneKind::Primary)
+            && let Some(first) = self.layout.leaf_panes().first().copied()
         {
-            self.active = self.pane_first(PaneKind::Primary).unwrap_or(0);
+            self.rename_pane(first, PaneKind::Primary);
         }
     }
 
-    /// When the primary pane loses its last tab, its neighbour takes over the
-    /// primary role so the window never ends up with an invisible tab set.
-    fn promote_secondary_to_primary(&mut self) {
-        let old_secondary = self.secondary;
-        let mut promoted_active = 0;
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if tab.pane == PaneKind::Secondary {
-                tab.pane = PaneKind::Primary;
-                if Some(index) == old_secondary {
-                    promoted_active = index;
-                }
+    fn rename_pane(&mut self, from: PaneKind, to: PaneKind) {
+        if from == to {
+            return;
+        }
+        let active = self.pane_active(from).or_else(|| self.pane_first(from));
+        for tab in &mut self.tabs {
+            if tab.pane == from {
+                tab.pane = to;
             }
         }
-        self.active = promoted_active;
-        self.secondary = None;
-        self.split = None;
-        self.focused_pane = PaneKind::Primary;
+        self.layout.rename_leaf(from, to);
+        self.set_pane_active_option(to, active);
+        self.set_pane_active_option(from, None);
+        if self.focused_pane == from {
+            self.focused_pane = to;
+        }
+    }
+
+    fn normalize_panes_after_removal(&mut self) {
+        self.clamp_panes();
+    }
+
+    fn clamp_panes(&mut self) {
+        self.remove_empty_panes();
+        for pane in PaneKind::ALL {
+            if self.pane_has_tabs(pane) {
+                if self.pane_active(pane).is_none() {
+                    self.set_pane_active_option(pane, self.pane_first(pane));
+                }
+            } else {
+                self.set_pane_active_option(pane, None);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.layout = PaneLayout::Leaf(PaneKind::Primary);
+            self.focused_pane = PaneKind::Primary;
+            return;
+        }
+        if !self.layout.contains(self.focused_pane) || !self.pane_has_tabs(self.focused_pane) {
+            self.focused_pane = if self.pane_has_tabs(PaneKind::Primary) {
+                PaneKind::Primary
+            } else {
+                self.layout
+                    .leaf_panes()
+                    .into_iter()
+                    .find(|pane| self.pane_has_tabs(*pane))
+                    .unwrap_or(PaneKind::Primary)
+            };
+        }
     }
 
     /// Removes a tab and remaps both panes' active indexes by tab identity.
@@ -6178,11 +6863,11 @@ impl ZPad {
         {
             pending.cancel.store(true, Ordering::Relaxed);
         }
-        let primary_id = self.tabs.get(self.active).map(|tab| tab.id);
-        let secondary_id = self
-            .secondary
-            .and_then(|secondary| self.tabs.get(secondary))
-            .map(|tab| tab.id);
+        let active_ids: [Option<u64>; 4] = PaneKind::ALL.map(|pane| {
+            self.pane_active(pane)
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.id)
+        });
         let removed = self.tabs.remove(index);
         let removed_editor = removed.editor.as_ref().map(|editor| editor.entity_id());
         if let Some(editor_id) = removed_editor {
@@ -6198,61 +6883,21 @@ impl ZPad {
                     .retain(|(id, _)| *id != editor_id);
             }
         }
-        self.active = primary_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .filter(|index| self.tabs[*index].pane == PaneKind::Primary)
-            .or_else(|| self.pane_first(PaneKind::Primary))
-            .unwrap_or(0);
-        self.secondary = secondary_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .filter(|index| self.tabs[*index].pane == PaneKind::Secondary)
-            .or_else(|| self.pane_first(PaneKind::Secondary));
+        for pane in PaneKind::ALL {
+            let active = active_ids[pane.index()]
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .filter(|index| self.tabs[*index].pane == pane)
+                .or_else(|| self.pane_first(pane));
+            self.set_pane_active_option(pane, active);
+        }
         self.normalize_panes_after_removal();
         Some(removed)
     }
 
-    fn clamp_secondary(&mut self) {
-        if self.split.is_none() {
-            self.secondary = None;
-            if self.focused_pane == PaneKind::Secondary {
-                self.focused_pane = PaneKind::Primary;
-            }
-            return;
-        }
-        if !self.pane_has_tabs(PaneKind::Secondary) {
-            self.split = None;
-            self.secondary = None;
-            if self.focused_pane == PaneKind::Secondary {
-                self.focused_pane = PaneKind::Primary;
-            }
-            return;
-        }
-        if self.secondary.is_none_or(|index| {
-            self.tabs
-                .get(index)
-                .is_none_or(|tab| tab.pane != PaneKind::Secondary)
-        }) {
-            self.secondary = self.pane_first(PaneKind::Secondary);
-        }
-        if !self.pane_has_tabs(PaneKind::Primary) {
-            self.promote_secondary_to_primary();
-        } else if self
-            .tabs
-            .get(self.active)
-            .is_none_or(|tab| tab.pane != PaneKind::Primary)
-        {
-            self.active = self.pane_first(PaneKind::Primary).unwrap_or(0);
-        }
-        if self.focused_pane == PaneKind::Secondary && self.secondary.is_none() {
-            self.focused_pane = PaneKind::Primary;
-        }
-    }
-
     fn split_view(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split.is_some() {
-            self.split = Some(axis);
-            self.clamp_secondary();
-            self.save_session(cx);
+        let leaves = self.layout.leaf_panes();
+        if leaves.len() >= 4 {
+            self.status = "At most 4 panes".into();
             cx.notify();
             return;
         }
@@ -6262,31 +6907,151 @@ impl ZPad {
             return;
         };
         let doc_index = self.tabs[index].doc;
-        self.split = Some(axis);
-        let tab_index = self.add_tab_for_doc(doc_index, PaneKind::Secondary, false, window, cx);
-        self.secondary = Some(tab_index);
-        self.focused_pane = PaneKind::Secondary;
+        let current = self.focused_pane;
+        let Some(new_pane) = PaneKind::ALL
+            .iter()
+            .copied()
+            .find(|pane| !leaves.contains(pane))
+        else {
+            self.status = "At most 4 panes".into();
+            cx.notify();
+            return;
+        };
+        let id = self.next_split;
+        self.next_split += 1;
+        if !self.layout.split_leaf(current, axis, new_pane, id) {
+            self.status = "Could not split this pane".into();
+            cx.notify();
+            return;
+        }
+        let tab_index = self.add_tab_for_doc(doc_index, new_pane, false, window, cx);
+        self.set_pane_active(new_pane, tab_index);
+        self.focused_pane = new_pane;
+        self.clamp_panes();
         self.save_session(cx);
         cx.notify();
     }
 
+    /// Closes every split pane, keeping only the primary pane and its tabs.
     fn close_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.pane == PaneKind::Secondary)
-        {
-            self.remove_tab_at(index);
+        let panes = self.layout.leaf_panes();
+        if panes.len() <= 1 {
+            return;
         }
-        self.split = None;
-        self.secondary = None;
+        for pane in panes.into_iter().filter(|pane| *pane != PaneKind::Primary) {
+            let mut indices: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.pane == pane)
+                .map(|(index, _)| index)
+                .collect();
+            indices.sort_unstable_by(|a, b| b.cmp(a));
+            for index in indices {
+                self.remove_tab_at(index);
+            }
+        }
+        self.layout = PaneLayout::Leaf(PaneKind::Primary);
         self.focused_pane = PaneKind::Primary;
+        for pane in PaneKind::ALL {
+            if pane != PaneKind::Primary {
+                self.set_pane_active_option(pane, None);
+            }
+        }
+        self.clamp_panes();
         self.drop_unused_docs();
-        if self.tabs.get(self.active).is_some() {
-            self.focus_tab(self.active, window, cx);
+        if let Some(index) = self.focused_index() {
+            self.focus_tab(index, window, cx);
         }
         self.save_session(cx);
         cx.notify();
+    }
+
+    /// Closes one pane and all tabs in it, collapsing its split node.
+    fn close_pane(&mut self, pane: PaneKind, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = self.layout.leaf_panes();
+        if panes.len() <= 1 {
+            self.status = "No split pane to close".into();
+            cx.notify();
+            return;
+        }
+        let mut indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.pane == pane)
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        for index in indices {
+            self.remove_tab_at(index);
+        }
+        self.clamp_panes();
+        self.drop_unused_docs();
+        if let Some(index) = self.focused_index() {
+            self.focus_tab(index, window, cx);
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Moves keyboard focus to the adjacent pane in `direction`
+    /// ("left" | "right" | "up" | "down") based on the split geometry.
+    fn focus_pane_direction(
+        &mut self,
+        direction: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rects = self.focused_pane_rects();
+        if rects.len() <= 1 {
+            return false;
+        }
+        let Some((_, (cx0, cy0, cw, ch))) = rects
+            .iter()
+            .find(|(pane, _)| *pane == self.focused_pane)
+            .copied()
+        else {
+            return false;
+        };
+        let current_x = cx0 + cw / 2.0;
+        let current_y = cy0 + ch / 2.0;
+        let mut best: Option<(f32, PaneKind)> = None;
+        for (pane, (x, y, w, h)) in rects {
+            if pane == self.focused_pane {
+                continue;
+            }
+            let px = x + w / 2.0;
+            let py = y + h / 2.0;
+            let dx = px - current_x;
+            let dy = py - current_y;
+            let overlap_y = (cy0 + ch).min(y + h) - cy0.max(y);
+            let overlap_x = (cx0 + cw).min(x + w) - cx0.max(x);
+            let score = match direction {
+                "left" if dx < -0.01 && overlap_y > 0.01 => -dx + (dy.abs() * 0.25),
+                "right" if dx > 0.01 && overlap_y > 0.01 => dx + (dy.abs() * 0.25),
+                "up" if dy < -0.01 && overlap_x > 0.01 => -dy + (dx.abs() * 0.25),
+                "down" if dy > 0.01 && overlap_x > 0.01 => dy + (dx.abs() * 0.25),
+                _ => continue,
+            };
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, pane));
+            }
+        }
+        let Some((_, target)) = best else {
+            return false;
+        };
+        self.focused_pane = target;
+        if let Some(index) = self.pane_active(target) {
+            self.set_pane_active(target, index);
+            let doc_index = self.tabs[index].doc;
+            self.ensure_document_loaded(doc_index, window, cx);
+            self.focus_tab(index, window, cx);
+            self.scroll_active_into_view();
+        }
+        self.save_session(cx);
+        cx.notify();
+        true
     }
 
     fn toggle_hex_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6349,11 +7114,13 @@ impl ZPad {
         if self.large_find_open {
             self.close_large_find(cx);
         }
+        let read_only =
+            self.docs[doc_index].read_only || path.as_deref().is_some_and(path_is_readonly);
         let doc = &mut self.docs[doc_index];
         doc.model = None;
         doc.large = None;
         doc._subscription = None;
-        doc.read_only = false;
+        doc.read_only = read_only;
         doc.hex = Some(HexDocument {
             path,
             bytes: Arc::new(bytes),
@@ -6395,6 +7162,7 @@ impl ZPad {
         let dirty = hex.dirty;
         let modified = hex.modified;
         let path = self.docs[doc_index].path.clone();
+        let read_only = path.as_deref().is_some_and(path_is_readonly);
         let (text, detected) = match encoding::detect_and_decode(&bytes) {
             Ok(decoded) => decoded,
             Err(err) => {
@@ -6481,7 +7249,7 @@ impl ZPad {
                 auto_closing_overtype: AutoClosingEditStrategy::Always,
                 ..Default::default()
             };
-            options.read_only = false;
+            options.read_only = read_only;
             editor.update_options(options, cx);
         });
         let doc_slot = self.docs[doc_index].slot.clone();
@@ -6518,7 +7286,7 @@ impl ZPad {
         doc.model = Some(model);
         doc._subscription = Some(subscription);
         doc.encoding = detected;
-        doc.read_only = false;
+        doc.read_only = read_only;
         doc.size = bytes.len() as u64;
         doc.line_count = line_count;
         doc.saved_version = version;
@@ -6871,6 +7639,65 @@ impl ZPad {
             return true;
         }
         false
+    }
+
+    /// Cached word/char count for the status bar. Counting happens on the
+    /// blocker thread and is reused until the active model's version changes.
+    fn active_document_counts(&mut self, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let tab_index = self.focused_index()?;
+        let doc_index = self.tabs.get(tab_index)?.doc;
+        let (doc_id, version, model) = {
+            let doc = self.docs.get(doc_index)?;
+            let model = doc.model()?.clone();
+            let version = model.read(cx).version();
+            (doc.id, version, model)
+        };
+        if let Some(cache) = self
+            .stats_cache
+            .as_ref()
+            .filter(|cache| cache.doc_id == doc_id && cache.version == version)
+        {
+            return Some((cache.words, cache.chars));
+        }
+        if self.stats_pending == Some((doc_id, version)) {
+            return None;
+        }
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        let generation = self.stats_generation;
+        self.stats_pending = Some((doc_id, version));
+        let snapshot = model.read(cx).buffer().snapshot();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let still_current = this
+                .update(cx, |this, _| this.stats_generation == generation)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let (lines, words, chars, non_whitespace, bytes) = cx
+                .background_executor()
+                .spawn(async move { snapshot_counts(snapshot) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.stats_generation == generation {
+                    this.stats_cache = Some(StatsCache {
+                        doc_id,
+                        version,
+                        lines,
+                        words,
+                        chars,
+                        non_whitespace,
+                        bytes,
+                    });
+                    this.stats_pending = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
 
     fn document_statistics(&mut self, cx: &mut Context<Self>) -> Option<DocumentStats> {
@@ -7372,14 +8199,51 @@ impl ZPad {
 
     fn open_recent(&mut self, cx: &mut Context<Self>) {
         self.compare_recent = false;
-        let before = self.settings.recent_files.len() + self.settings.recent_dirs.len();
-        self.settings
-            .recent_files
-            .retain(|path| Path::new(path).is_file());
-        self.settings
-            .recent_dirs
-            .retain(|path| Path::new(path).is_dir());
-        if self.settings.recent_files.len() + self.settings.recent_dirs.len() != before {
+        let mut missing: Vec<String> = Vec::new();
+        let files = std::mem::take(&mut self.settings.recent_files);
+        for path in files {
+            if Path::new(&path).is_file() {
+                self.settings.recent_files.push(path);
+            } else {
+                self.settings.recent_times.remove(&path);
+                missing.push(path);
+            }
+        }
+        let dirs = std::mem::take(&mut self.settings.recent_dirs);
+        for path in dirs {
+            if Path::new(&path).is_dir() {
+                self.settings.recent_dirs.push(path);
+            } else {
+                self.settings.recent_times.remove(&path);
+                missing.push(path);
+            }
+        }
+        if !missing.is_empty() {
+            let names = missing
+                .iter()
+                .take(3)
+                .map(|path| {
+                    Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = missing.len().saturating_sub(3);
+            self.status = if more > 0 {
+                format!(
+                    "Removed {} missing recent item{}: {names}, and {more} more",
+                    missing.len(),
+                    if missing.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Removed {} missing recent item{}: {names}",
+                    missing.len(),
+                    if missing.len() == 1 { "" } else { "s" }
+                )
+            };
             self.persist.settings(&self.settings);
         }
         self.show_recent = true;
@@ -7391,9 +8255,22 @@ impl ZPad {
     }
 
     fn clear_recent(&mut self, cx: &mut Context<Self>) {
-        self.settings.recent_files.clear();
-        self.settings.recent_dirs.clear();
+        self.settings.clear_recent();
         self.persist.settings(&self.settings);
+        cx.notify();
+    }
+
+    fn remove_recent_file_entry(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.settings.remove_recent_file(path);
+        self.persist.settings(&self.settings);
+        self.status = format!("Removed from recent files: {path}");
+        cx.notify();
+    }
+
+    fn remove_recent_dir_entry(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.settings.remove_recent_dir(path);
+        self.persist.settings(&self.settings);
+        self.status = format!("Removed from recent folders: {path}");
         cx.notify();
     }
 
@@ -7407,7 +8284,7 @@ impl ZPad {
         } else {
             self.status = format!("{} no longer exists", path.display());
             let path_text = path.display().to_string();
-            self.settings.recent_dirs.retain(|item| item != &path_text);
+            self.settings.remove_recent_dir(&path_text);
             self.persist.settings(&self.settings);
             cx.notify();
         }
@@ -7427,7 +8304,7 @@ impl ZPad {
         } else {
             self.status = format!("{} no longer exists", path.display());
             let path_text = path.display().to_string();
-            self.settings.recent_files.retain(|item| item != &path_text);
+            self.settings.remove_recent_file(&path_text);
             self.persist.settings(&self.settings);
             cx.notify();
         }
@@ -7456,6 +8333,8 @@ impl ZPad {
         self.search_open = false;
         self.context_menu = None;
         self.show_tools = false;
+        self.context_menu = None;
+        self.tab_context = None;
         self.refresh_quick_results();
         let root = self.workspace.clone();
         let needs_scan =
@@ -7630,6 +8509,8 @@ impl ZPad {
         self.search_open = false;
         self.context_menu = None;
         self.show_tools = false;
+        self.context_menu = None;
+        self.tab_context = None;
         cx.notify();
     }
 
@@ -8204,8 +9085,7 @@ impl ZPad {
             let Ok(parsed) = gpui::Keystroke::parse(&accelerator) else {
                 continue;
             };
-            if parsed.key == candidate.key.to_lowercase() && parsed.modifiers == candidate.modifiers
-            {
+            if shortcut_key_matches(&parsed, candidate) {
                 return Some(other);
             }
         }
@@ -8226,7 +9106,7 @@ impl ZPad {
             parts.push("shift");
         }
         let key_name = key.key.to_lowercase();
-        parts.push(&key_name);
+        parts.push(shortcut_base_key(&key_name));
         parts.join("-")
     }
 
@@ -8281,9 +9161,7 @@ impl ZPad {
     fn shortcut_matches(&self, command: CommandId, key: &gpui::Keystroke) -> bool {
         self.effective_shortcut(command)
             .and_then(|accelerator| gpui::Keystroke::parse(&accelerator).ok())
-            .is_some_and(|parsed| {
-                parsed.key == key.key.to_lowercase() && parsed.modifiers == key.modifiers
-            })
+            .is_some_and(|parsed| shortcut_key_matches(&parsed, key))
     }
 
     fn shortcut_key(
@@ -8310,7 +9188,7 @@ impl ZPad {
             let Ok(parsed) = gpui::Keystroke::parse(&accelerator) else {
                 continue;
             };
-            if parsed.key == key.key.to_lowercase() && parsed.modifiers == key.modifiers {
+            if shortcut_key_matches(&parsed, key) {
                 self.run_command(command, window, cx);
                 return true;
             }
@@ -8527,6 +9405,18 @@ impl ZPad {
             CommandId::RecentFiles => self.open_recent(cx),
             CommandId::CloseTab => self.close_active(window, cx),
             CommandId::CloseAll => self.close_all(window, cx),
+            CommandId::NextTab => self.cycle_tab(1, window, cx),
+            CommandId::PrevTab => self.cycle_tab(-1, window, cx),
+            CommandId::SelectTab1 => self.select_tab_number(1, window, cx),
+            CommandId::SelectTab2 => self.select_tab_number(2, window, cx),
+            CommandId::SelectTab3 => self.select_tab_number(3, window, cx),
+            CommandId::SelectTab4 => self.select_tab_number(4, window, cx),
+            CommandId::SelectTab5 => self.select_tab_number(5, window, cx),
+            CommandId::SelectTab6 => self.select_tab_number(6, window, cx),
+            CommandId::SelectTab7 => self.select_tab_number(7, window, cx),
+            CommandId::SelectTab8 => self.select_tab_number(8, window, cx),
+            CommandId::SelectTab9 => self.select_tab_number(9, window, cx),
+            CommandId::Quit => self.quit_app(window, cx),
             CommandId::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             CommandId::DuplicateTab => self.duplicate_tab(window, cx),
             CommandId::TogglePinTab => self.toggle_pin_tab(cx),
@@ -8541,8 +9431,9 @@ impl ZPad {
             CommandId::SplitRight => self.split_view(SplitAxis::Horizontal, window, cx),
             CommandId::SplitDown => self.split_view(SplitAxis::Vertical, window, cx),
             CommandId::CloseSplit => self.close_split(window, cx),
+            CommandId::ClosePane => self.close_focused_pane(window, cx),
             CommandId::ToggleSplit => {
-                if self.split.is_some() {
+                if self.layout.leaf_panes().len() > 1 {
                     self.close_split(window, cx);
                 } else {
                     self.split_view(SplitAxis::Horizontal, window, cx);
@@ -8591,6 +9482,12 @@ impl ZPad {
             }
             CommandId::ToggleSidebar => self.toggle_sidebar(cx),
             CommandId::Fullscreen => window.toggle_fullscreen(),
+            CommandId::ToggleDistractionFree => {
+                self.distraction_free = !self.distraction_free;
+                self.status.clear();
+            }
+            CommandId::ReloadFromDisk => self.request_reload_from_disk(cx),
+            CommandId::RevealActive => self.reveal_active_in_file_manager(cx),
             CommandId::Settings => {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
@@ -8740,9 +9637,13 @@ impl ZPad {
                 }
                 _ => {
                     self.close_after_save = None;
+                    if self.pending_quit {
+                        self.pending_quit = false;
+                        self.status = "Quit cancelled: unsaved changes remain".into();
+                    }
                     if batch {
                         self.complete_batch_save(false, cx);
-                    } else {
+                    } else if !self.status.contains("Quit cancelled") {
                         self.status = "Save cancelled: unmappable characters".into();
                     }
                 }
@@ -8781,6 +9682,44 @@ impl ZPad {
                     }
                 }
             }
+            DialogKind::ReloadFromDisk { doc_id } => {
+                if choice == 0
+                    && let Some(index) = self.doc_index_by_id(doc_id)
+                {
+                    self.remove_draft(index, cx);
+                    self.reload_external(index, cx);
+                }
+            }
+            DialogKind::Quit => match choice {
+                0 => {
+                    self.pending_quit = true;
+                    self.save_all(window, cx);
+                    if self.pending_quit
+                        && self.save_batch_remaining.is_none()
+                        && self.saves_in_flight == 0
+                    {
+                        self.pending_quit = false;
+                        if self.docs.iter().any(|doc| self.doc_is_dirty(doc, cx)) {
+                            self.status = "Quit cancelled: unsaved changes remain".into();
+                        } else {
+                            self.save_session(cx);
+                            self.sync_window_state(window, true, cx);
+                            cx.quit();
+                        }
+                    } else if self.pending_quit {
+                        self.save_session(cx);
+                        self.sync_window_state(window, true, cx);
+                    }
+                }
+                1 => {
+                    self.save_session(cx);
+                    self.sync_window_state(window, true, cx);
+                    cx.quit();
+                }
+                _ => {
+                    self.status = "Quit cancelled".into();
+                }
+            },
             DialogKind::CloseTab { tab_id } => {
                 let index = self.tabs.iter().position(|tab| tab.id == tab_id);
                 match (choice, index) {
@@ -9551,6 +10490,58 @@ impl ZPad {
                         });
                     })
                     .detach();
+                } else if let CodeEditorEvent::ExecuteCommand(command) = event {
+                    let id = command.id.to_string();
+                    match id.as_str() {
+                        "zpad.toggle-bookmark" => {
+                            cx.spawn(async move |this, cx| {
+                                let _ = this.update(cx, |this, cx| this.toggle_bookmark(cx));
+                            })
+                            .detach();
+                        }
+                        "zpad.toggle-preview" => {
+                            cx.spawn(async move |this, cx| {
+                                let _ = this.update(cx, |this, cx| this.toggle_preview(cx));
+                            })
+                            .detach();
+                        }
+                        "zpad.toggle-hex" => {
+                            let _ = this;
+                            cx.spawn(async move |this, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.pending_hex_toggle = true;
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                        _ => {}
+                    }
+                } else if let CodeEditorEvent::ScrollChanged(_) = event {
+                    let Some(index) = this.tabs.iter().position(|tab| {
+                        tab.preview
+                            && tab.editor.as_ref().is_some_and(|candidate| {
+                                candidate.entity_id() == editor.entity_id()
+                            })
+                    }) else {
+                        return;
+                    };
+                    let Some((ratio, _)) = editor_scroll_metrics(&editor, cx) else {
+                        return;
+                    };
+                    if (ratio - this.tabs[index].preview_scroll_ratio).abs() <= 0.003 {
+                        return;
+                    }
+                    this.tabs[index].preview_scroll_ratio = ratio;
+                    let scroll = this.tabs[index].preview_scroll.clone();
+                    let max = f32::from(scroll.max_offset().y);
+                    if max > 0.5 {
+                        scroll.set_offset(gpui::point(px(0.), px(-max * ratio)));
+                    }
+                    cx.notify();
+                } else if matches!(event, CodeEditorEvent::ReadOnlyEditAttempt) {
+                    this.status = "This file is read-only; use Save As to save a copy".into();
+                    cx.notify();
                 } else if this.block_mode && matches!(event, CodeEditorEvent::SelectionsChanged(_))
                 {
                     // Keep the status bar's block size live while dragging.
@@ -10140,13 +11131,14 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, line, column)) = self.cli_goto.clone() else {
+        let Some(position) = self
+            .cli_goto
+            .iter()
+            .position(|(target, _, _)| same_path(path, target))
+        else {
             return;
         };
-        if !same_path(path, &target) {
-            return;
-        }
-        self.cli_goto = None;
+        let (target, line, column) = self.cli_goto.remove(position);
         let row = line.saturating_sub(1);
         if let Some(shared) = self.docs[doc_index].qem().cloned() {
             let mut qem = shared.borrow_mut();
@@ -10172,7 +11164,7 @@ impl ZPad {
             .find(|tab| tab.doc == doc_index)
             .and_then(|tab| tab.editor.clone())
         else {
-            self.cli_goto = Some((target, line, column));
+            self.cli_goto.push((target, line, column));
             return;
         };
         let Some(model) = self.docs[doc_index].model() else {
@@ -10587,8 +11579,7 @@ impl ZPad {
             self.remove_tab_at(index);
         }
         self.drop_unused_docs();
-        self.secondary = None;
-        self.clamp_secondary();
+        self.clamp_panes();
         self.save_session(cx);
     }
 
@@ -13632,11 +14623,23 @@ impl ZPad {
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
+                .on_scroll_wheel(cx.listener(
+                    move |this: &mut ZPad, event: &ScrollWheelEvent, _, cx| {
+                        if event.modifiers.control {
+                            return;
+                        }
+                        this.sync_preview_scroll_to_editor(tab_id, cx);
+                        cx.stop_propagation();
+                    },
+                ))
                 .child(
                     div()
                         .w_full()
                         .max_w(px(820.))
+                        .min_w(px(0.))
                         .mx_auto()
+                        .flex()
+                        .flex_col()
                         .px(px(32.))
                         .py(px(24.))
                         .child(body),
@@ -13859,6 +14862,36 @@ impl ZPad {
         true
     }
 
+    /// Called after the preview's native wheel scroll updated its offset:
+    /// mirror its ratio into the side-by-side editor.
+    fn sync_preview_scroll_to_editor(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if !self.tabs[index].preview {
+            return;
+        }
+        let scroll = self.tabs[index].preview_scroll.clone();
+        let max = f32::from(scroll.max_offset().y);
+        if max <= 0.5 {
+            return;
+        }
+        let ratio = (-f32::from(scroll.offset().y) / max).clamp(0.0, 1.0);
+        let Some(editor) = self.tabs[index].editor.clone() else {
+            return;
+        };
+        let Some((current_ratio, editor_max)) = editor_scroll_metrics(&editor, cx) else {
+            return;
+        };
+        self.tabs[index].preview_scroll_ratio = ratio;
+        if (current_ratio - ratio).abs() > 0.003 && editor_max > 0.5 {
+            editor.update(cx, |editor, cx| {
+                editor.set_scroll_position(gpui::point(px(0.), px(editor_max * ratio)), cx);
+            });
+            cx.notify();
+        }
+    }
+
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         let Some(index) = self.focused_index() else {
             return;
@@ -13918,37 +14951,30 @@ impl ZPad {
         if tab.preview {
             // Leaving the preview: carry its scroll ratio back to the editor.
             let max = f32::from(tab.preview_scroll.max_offset().y);
-            let ratio = if max > 0. {
+            let ratio = if max > 0.5 {
                 (-f32::from(tab.preview_scroll.offset().y) / max).clamp(0., 1.)
             } else {
-                0.
+                tab.preview_scroll_ratio
             };
-            if let Some(editor) = tab.editor.clone() {
-                let height = editor.read(cx).scroll_height().unwrap_or(px(0.));
-                let y = px(f32::from(height) * ratio);
+            if let Some(editor) = tab.editor.clone()
+                && let Some((_, editor_max)) = editor_scroll_metrics(&editor, cx)
+            {
+                let y = px(editor_max * ratio);
                 editor.update(cx, |editor, cx| {
                     editor.set_scroll_position(gpui::point(px(0.), y), cx);
                 });
             }
             tab.preview_sync = None;
+            tab.preview_scroll_ratio = ratio;
         } else {
             // Opening the preview: start at the editor's relative position.
             let ratio = tab
                 .editor
                 .as_ref()
-                .and_then(|editor| {
-                    let height = editor.read(cx).scroll_height()?;
-                    let height = f32::from(height);
-                    if height <= 1. {
-                        None
-                    } else {
-                        Some(
-                            (f32::from(editor.read(cx).scroll_position().y) / height).clamp(0., 1.),
-                        )
-                    }
-                })
+                .and_then(|editor| editor_scroll_metrics(editor, cx).map(|(ratio, _)| ratio))
                 .unwrap_or(0.);
             tab.preview_sync = Some(ratio);
+            tab.preview_scroll_ratio = ratio;
         }
         tab.preview = !tab.preview;
         self.status.clear();
@@ -15981,6 +17007,204 @@ impl ZPad {
         .detach();
     }
 
+    fn session_layout_node(layout: &PaneLayout) -> session::LayoutNode {
+        match layout {
+            PaneLayout::Leaf(pane) => session::LayoutNode::leaf(pane.index() as u8),
+            PaneLayout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => session::LayoutNode::split(
+                match axis {
+                    SplitAxis::Horizontal => "horizontal",
+                    SplitAxis::Vertical => "vertical",
+                },
+                *ratio,
+                Self::session_layout_node(first),
+                Self::session_layout_node(second),
+            ),
+        }
+    }
+
+    fn layout_from_session_node(node: &session::LayoutNode) -> Option<PaneLayout> {
+        if let Some(pane) = node.pane {
+            return PaneKind::ALL
+                .get(pane as usize)
+                .copied()
+                .map(PaneLayout::Leaf);
+        }
+        let axis = match node.axis.as_deref()? {
+            "horizontal" => SplitAxis::Horizontal,
+            "vertical" => SplitAxis::Vertical,
+            _ => return None,
+        };
+        let first = Self::layout_from_session_node(node.first.as_deref()?)?;
+        let second = Self::layout_from_session_node(node.second.as_deref()?)?;
+        Some(PaneLayout::Split {
+            id: 0,
+            axis,
+            ratio: node.ratio.unwrap_or(0.5).clamp(0.2, 0.8),
+            first: Box::new(first),
+            second: Box::new(second),
+        })
+    }
+
+    /// Converts a persisted session into a live pane tree and four pane tab
+    /// lists, falling back to the legacy left/right schema. Also returns a
+    /// legacy shared-tab-list secondary index to duplicate if needed.
+    fn prepare_session_panes(
+        &mut self,
+        restored: &session::Session,
+    ) -> (Vec<session::PaneState>, Option<(SplitAxis, f32, usize)>) {
+        if let Some(node) = restored.layout.as_ref()
+            && !restored.panes.is_empty()
+            && let Some(mut layout) = Self::layout_from_session_node(node)
+        {
+            self.assign_split_ids(&mut layout);
+            let mut panes = restored.panes.clone();
+            panes.resize_with(4, session::PaneState::default);
+            self.layout = layout;
+            return (panes, None);
+        }
+        let axis = match restored.split.as_deref() {
+            Some("vertical") => Some(SplitAxis::Vertical),
+            Some("horizontal") => Some(SplitAxis::Horizontal),
+            _ => None,
+        };
+        let ratio = restored.split_ratio.clamp(0.2, 0.8);
+        let has_right = !restored.right.tabs.is_empty();
+        let legacy_dup = if !has_right
+            && restored.secondary >= 0
+            && (restored.secondary as usize) < restored.left.tabs.len()
+            && let Some(axis) = axis
+        {
+            Some((axis, ratio, restored.secondary as usize))
+        } else {
+            None
+        };
+        let mut panes = vec![restored.left.clone(), restored.right.clone()];
+        panes.resize_with(4, session::PaneState::default);
+        let mut layout = if has_right {
+            PaneLayout::Split {
+                id: 0,
+                axis: axis.unwrap_or(SplitAxis::Horizontal),
+                ratio,
+                first: Box::new(PaneLayout::Leaf(PaneKind::Primary)),
+                second: Box::new(PaneLayout::Leaf(PaneKind::Secondary)),
+            }
+        } else {
+            PaneLayout::Leaf(PaneKind::Primary)
+        };
+        self.assign_split_ids(&mut layout);
+        self.layout = layout;
+        (panes, legacy_dup)
+    }
+
+    /// Restores tabs for every leaf of the persisted pane tree, returning
+    /// the basenames of files that no longer exist. `defer_inactive` keeps
+    /// inactive tabs lazy until first activation.
+    fn restore_session_tabs(
+        &mut self,
+        restored: &session::Session,
+        defer_inactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let (panes, legacy_dup) = self.prepare_session_panes(restored);
+        for pane in PaneKind::ALL {
+            self.set_pane_active_option(pane, None);
+        }
+        let mut missing_names = Vec::new();
+        let leaves = self.layout.leaf_panes();
+        let mut restored_indices: [Vec<usize>; 4] = Default::default();
+        for pane in leaves {
+            let pane_state = panes.get(pane.index()).cloned().unwrap_or_default();
+            let active_pos = usize::try_from(pane_state.active).unwrap_or(0);
+            self.focused_pane = pane;
+            let mut indices = Vec::new();
+            for (position, tab) in pane_state.tabs.iter().enumerate() {
+                let Some(path) = tab.path.as_ref().map(PathBuf::from) else {
+                    continue;
+                };
+                let has_draft = self.draft_by_path.contains_key(&path.display().to_string());
+                let load = !defer_inactive || position == active_pos || has_draft;
+                if !path.is_file() {
+                    missing_names.push(
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                    );
+                    continue;
+                }
+                let index = if load {
+                    self.open_path(path.clone(), window, cx);
+                    self.focused_index()
+                } else {
+                    self.push_deferred_document(path.clone(), pane, cx);
+                    Some(self.tabs.len() - 1)
+                };
+                if let Some(index) = index {
+                    self.tabs[index].pinned = tab.pinned;
+                    self.restore_tab_scroll(index, tab.scroll_y, cx);
+                    indices.push(index);
+                }
+            }
+            let active = usize::try_from(pane_state.active)
+                .ok()
+                .and_then(|active| indices.get(active).copied())
+                .or_else(|| indices.first().copied());
+            self.set_pane_active_option(pane, active);
+            restored_indices[pane.index()] = indices;
+        }
+        if let Some((axis, ratio, old_index)) = legacy_dup
+            && let Some(&tab_index) = restored_indices[PaneKind::Primary.index()].get(old_index)
+        {
+            let doc_index = self.tabs[tab_index].doc;
+            let scroll_y = restored
+                .left
+                .tabs
+                .get(old_index)
+                .map(|tab| tab.scroll_y)
+                .unwrap_or(0.0);
+            let id = self.next_split;
+            self.next_split += 1;
+            if self
+                .layout
+                .split_leaf(PaneKind::Primary, axis, PaneKind::Secondary, id)
+                && let Some(ratio_slot) = match &mut self.layout {
+                    PaneLayout::Split {
+                        id: slot,
+                        ratio: value,
+                        ..
+                    } if *slot == id => Some(value),
+                    _ => None,
+                }
+            {
+                *ratio_slot = ratio;
+                let new_index =
+                    self.add_tab_for_doc(doc_index, PaneKind::Secondary, false, window, cx);
+                self.set_pane_active(PaneKind::Secondary, new_index);
+                self.restore_tab_scroll(new_index, scroll_y, cx);
+            }
+        }
+        self.clamp_panes();
+        let saved_pane = PaneKind::from_index(restored.active_pane as usize);
+        self.focused_pane = if self.layout.contains(saved_pane) && self.pane_has_tabs(saved_pane) {
+            saved_pane
+        } else if self.pane_has_tabs(PaneKind::Primary) {
+            PaneKind::Primary
+        } else {
+            self.layout
+                .leaf_panes()
+                .into_iter()
+                .find(|pane| self.pane_has_tabs(*pane))
+                .unwrap_or(PaneKind::Primary)
+        };
+        missing_names
+    }
+
     fn pane_session_state(&self, pane: PaneKind, cx: &App) -> session::PaneState {
         let mut state = session::PaneState::default();
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -16013,33 +17237,43 @@ impl ZPad {
     }
 
     fn session_state(&self, cx: &App) -> session::Session {
-        let left = self.pane_session_state(PaneKind::Primary, cx);
-        let right = self.pane_session_state(PaneKind::Secondary, cx);
-        let split = if self.split.is_some() && !right.tabs.is_empty() {
-            self.split
-        } else {
-            None
+        let panes: Vec<session::PaneState> = PaneKind::ALL
+            .iter()
+            .map(|pane| self.pane_session_state(*pane, cx))
+            .collect();
+        let left = panes[0].clone();
+        let right = panes[1].clone();
+        let legacy_split = match &self.layout {
+            PaneLayout::Split {
+                axis,
+                first,
+                second,
+                ..
+            } if matches!(first.as_ref(), PaneLayout::Leaf(PaneKind::Primary))
+                && matches!(second.as_ref(), PaneLayout::Leaf(PaneKind::Secondary)) =>
+            {
+                Some(*axis)
+            }
+            _ => None,
         };
         session::Session {
-            active_pane: if split.is_some() && self.focused_pane == PaneKind::Secondary {
-                1
-            } else {
-                0
-            },
+            active_pane: self.focused_pane.index() as u8,
             root: self
                 .workspace
                 .as_ref()
                 .map(|path| path.display().to_string()),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
-            split: split.map(|axis| match axis {
+            split: legacy_split.map(|axis| match axis {
                 SplitAxis::Horizontal => "horizontal".to_string(),
                 SplitAxis::Vertical => "vertical".to_string(),
             }),
             secondary: -1,
-            split_ratio: self.split_ratio,
+            split_ratio: self.layout.root_ratio(),
             left,
             right,
+            panes,
+            layout: Some(Self::session_layout_node(&self.layout)),
             ..Default::default()
         }
     }
@@ -16200,8 +17434,10 @@ impl ZPad {
             SidebarTab::OpenFiles
         };
         self.split_ratio = restored.split_ratio.clamp(0.2, 0.8);
-        self.split = None;
-        self.secondary = None;
+        self.layout = PaneLayout::Leaf(PaneKind::Primary);
+        for pane in PaneKind::ALL {
+            self.set_pane_active_option(pane, None);
+        }
         self.focused_pane = PaneKind::Primary;
         self.closed_tabs.clear();
         self.tree_selection.clear();
@@ -16216,77 +17452,28 @@ impl ZPad {
         self.show_statistics = false;
         self.show_characters = false;
         self.show_tools = false;
-        let mut missing = 0usize;
-        let mut left_indices = Vec::new();
-        for tab in &restored.left.tabs {
-            let Some(path) = tab.path.as_ref().map(PathBuf::from) else {
-                continue;
-            };
-            if !path.is_file() {
-                missing += 1;
-                continue;
-            }
-            self.open_path(path, window, cx);
-            if let Some(index) = self.focused_index() {
-                self.restore_tab_scroll(index, tab.scroll_y, cx);
-                left_indices.push(index);
-            }
-        }
-        if let Some(&index) = restored
-            .left
-            .active
-            .try_into()
-            .ok()
-            .and_then(|active: usize| left_indices.get(active))
-        {
-            self.active = index;
-        }
-        let axis = match restored.split.as_deref() {
-            Some("vertical") => Some(SplitAxis::Vertical),
-            Some("horizontal") => Some(SplitAxis::Horizontal),
-            _ => None,
-        };
-        if !restored.right.tabs.is_empty() {
-            self.split = axis.or(Some(SplitAxis::Horizontal));
-            self.focused_pane = PaneKind::Secondary;
-            let mut right_indices = Vec::new();
-            for tab in &restored.right.tabs {
-                let Some(path) = tab.path.as_ref().map(PathBuf::from) else {
-                    continue;
-                };
-                if !path.is_file() {
-                    missing += 1;
-                    continue;
-                }
-                self.open_path(path, window, cx);
-                if let Some(index) = self.focused_index() {
-                    self.restore_tab_scroll(index, tab.scroll_y, cx);
-                    right_indices.push(index);
-                }
-            }
-            self.secondary = restored
-                .right
-                .active
-                .try_into()
-                .ok()
-                .and_then(|active: usize| right_indices.get(active).copied())
-                .or_else(|| self.pane_first(PaneKind::Secondary));
-        }
-        self.focused_pane = if restored.active_pane == 1 && self.split.is_some() {
-            PaneKind::Secondary
-        } else {
-            PaneKind::Primary
-        };
+        let missing_names = self.restore_session_tabs(restored, false, window, cx);
         self.pending_focus_tab = self.pane_active(self.focused_pane);
-        self.clamp_secondary();
-        self.status = if missing > 0 {
-            format!(
-                "Session loaded · {missing} file{} missing",
-                if missing == 1 { "" } else { "s" }
-            )
+        self.clamp_panes();
+        if !missing_names.is_empty() {
+            let preview = missing_names
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = missing_names.len().saturating_sub(4);
+            let notice = if more > 0 {
+                format!("Missing: {preview}, +{more}")
+            } else {
+                format!("Missing: {preview}")
+            };
+            self.status = notice.clone();
+            self.session_notice = Some(notice);
         } else {
-            "Session loaded".into()
-        };
+            self.status = "Session loaded".into();
+            self.session_notice = None;
+        }
         self.save_session(cx);
         cx.notify();
     }
@@ -16335,8 +17522,13 @@ impl ZPad {
         let Some(tab) = self.tabs.get(tab_index) else {
             return empty_state(t.accent, t.muted, t.surface_hover, cx).into_any_element();
         };
-        if self.docs[tab.doc].is_deferred() {
-            let name = self.doc_name(&self.docs[tab.doc]);
+        let doc_index = tab.doc;
+        let preview = tab.preview;
+        let editor = tab.editor.clone();
+        let show_outline = tab.show_code_outline;
+        let outline = tab.code_outline.clone();
+        if self.docs[doc_index].is_deferred() {
+            let name = self.doc_name(&self.docs[doc_index]);
             return div()
                 .flex()
                 .flex_1()
@@ -16347,8 +17539,8 @@ impl ZPad {
                 .child(format!("{name} · click the tab to load"))
                 .into_any_element();
         }
-        if self.docs[tab.doc].is_pending() {
-            let name = self.doc_name(&self.docs[tab.doc]);
+        if self.docs[doc_index].is_pending() {
+            let name = self.doc_name(&self.docs[doc_index]);
             return div()
                 .flex()
                 .flex_1()
@@ -16359,12 +17551,38 @@ impl ZPad {
                 .child(format!("Opening {name}…"))
                 .into_any_element();
         }
-        if tab.preview {
-            return self.markdown_preview(tab_index, t, cx).into_any_element();
+        if preview {
+            let preview_el = self.markdown_preview(tab_index, t, cx).into_any_element();
+            if let Some(editor) = editor {
+                let divider = div().w(px(5.)).h_full().flex_shrink_0().bg(rgba(t.border));
+                return div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(editor),
+                    )
+                    .child(divider)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(preview_el),
+                    )
+                    .into_any_element();
+            }
+            return preview_el;
         }
-        if let Some(editor) = tab.editor.clone() {
-            let show_outline = tab.show_code_outline;
-            let outline = tab.code_outline.clone();
+        if let Some(editor) = editor {
             let mut content = div()
                 .relative()
                 .flex()
@@ -16387,13 +17605,165 @@ impl ZPad {
             }
             return content.into_any_element();
         }
-        if self.docs[tab.doc].is_hex() {
+        if self.docs[doc_index].is_hex() {
             return self.hex_view(tab_index, t, cx).into_any_element();
         }
-        if self.docs[tab.doc].is_qem() {
+        if self.docs[doc_index].is_qem() {
             return self.qem_view(tab_index, t, cx).into_any_element();
         }
         self.large_file_view(tab_index, t, cx).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layout_node(
+        &mut self,
+        layout: &PaneLayout,
+        tab_rows: &[(usize, String, bool, bool, bool, PaneKind)],
+        t: &Theme,
+        distraction_free: bool,
+        show_close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        match layout {
+            PaneLayout::Leaf(pane) => {
+                let pane = *pane;
+                let pane_tabs: Vec<(usize, String, bool, bool, bool)> = tab_rows
+                    .iter()
+                    .filter(|row| row.5 == pane)
+                    .map(|(index, name, dirty, transient, pinned, _)| {
+                        (*index, name.clone(), *dirty, *transient, *pinned)
+                    })
+                    .collect();
+                let active = self.pane_active(pane);
+                let mut node = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden();
+                if !distraction_free {
+                    node = node.child(tab_bar(
+                        &pane_tabs,
+                        active,
+                        pane,
+                        show_close,
+                        self.pane_scroll(pane),
+                        t.surface,
+                        t.surface_hover,
+                        t.border,
+                        t.accent,
+                        t.muted,
+                        t.text,
+                        cx,
+                    ));
+                }
+                let content = if let Some(index) = active {
+                    self.tab_content(index, t, window, cx)
+                } else {
+                    empty_state(t.accent, t.muted, t.surface_hover, cx).into_any_element()
+                };
+                node = node.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .child(content),
+                );
+                node.on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                    if drag.from < this.tabs.len() && this.tabs[drag.from].pane != pane {
+                        this.reorder_tab(drag.from, usize::MAX, pane, cx);
+                    }
+                }))
+            }
+            PaneLayout::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let id = *id;
+                let axis = *axis;
+                let ratio = *ratio;
+                let first_node = self.render_layout_node(
+                    first,
+                    tab_rows,
+                    t,
+                    distraction_free,
+                    show_close,
+                    window,
+                    cx,
+                );
+                let second_node = self.render_layout_node(
+                    second,
+                    tab_rows,
+                    t,
+                    distraction_free,
+                    show_close,
+                    window,
+                    cx,
+                );
+                let divider = match axis {
+                    SplitAxis::Horizontal => div()
+                        .id(("split-divider", id))
+                        .w(px(5.))
+                        .h_full()
+                        .cursor_col_resize(),
+                    SplitAxis::Vertical => div()
+                        .id(("split-divider", id))
+                        .h(px(5.))
+                        .w_full()
+                        .cursor_row_resize(),
+                }
+                .flex_shrink_0()
+                .bg(rgba(t.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        if let Some((axis, current_ratio)) = this.layout.split_axis_ratio(id) {
+                            this.split_dragging = Some(SplitDrag {
+                                id,
+                                axis,
+                                start_ratio: current_ratio,
+                                start_x: f32::from(event.position.x),
+                                start_y: f32::from(event.position.y),
+                            });
+                            cx.notify();
+                        }
+                    }),
+                );
+                let container = match axis {
+                    SplitAxis::Horizontal => div().flex(),
+                    SplitAxis::Vertical => div().flex().flex_col(),
+                };
+                container
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_basis(gpui::relative(ratio))
+                            .flex_grow_0()
+                            .flex_shrink_0()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(first_node),
+                    )
+                    .child(divider)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(second_node),
+                    )
+            }
+        }
     }
 }
 
@@ -16418,6 +17788,9 @@ impl Render for ZPad {
             });
         }
         self.sync_window_state(window, false, cx);
+        if std::mem::take(&mut self.pending_hex_toggle) {
+            self.toggle_hex_mode(window, cx);
+        }
         if self.startup_gate {
             // Opens queued during construction (session restore and CLI
             // files) start after the first presented frame, so decoding does
@@ -16468,27 +17841,23 @@ impl Render for ZPad {
             }
         }
         let forwarded = std::mem::take(&mut self.pending_instance_paths);
-        let mut forwarded = forwarded.into_iter().peekable();
-        while let Some(item) = forwarded.next() {
-            if let Some(line) = item
-                .strip_prefix('+')
-                .and_then(|line| line.parse::<u32>().ok())
-            {
-                if let Some(path) = forwarded.next() {
-                    self.cli_goto = Some((PathBuf::from(&path), line.max(1), 1));
-                    self.open_any(PathBuf::from(path), window, cx);
-                }
-                continue;
+        for target in parse_cli_args(
+            forwarded
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect(),
+        ) {
+            if let Some((line, column)) = target.goto {
+                self.cli_goto.push((target.path.clone(), line, column));
             }
-            let (path, goto) = parse_cli_args(vec![std::ffi::OsString::from(item)]);
-            if let (Some(path), Some((line, column))) = (&path, goto) {
-                self.cli_goto = Some((path.clone(), line, column));
-            }
-            if let Some(path) = path {
-                self.open_any(path, window, cx);
+            if target.path.is_dir() {
+                self.open_workspace(target.path, cx);
+            } else {
+                self.open_any(target.path, window, cx);
             }
         }
         self.ensure_function_list(cx);
+        let active_counts = self.active_document_counts(cx);
         let document_statistics = if self.show_statistics {
             self.document_statistics(cx)
         } else {
@@ -16528,7 +17897,8 @@ impl Render for ZPad {
             .unwrap_or_else(|| "ZPad".into());
         window.set_window_title(&format!("{title} — ZPad"));
 
-        let sidebar_open = self.sidebar_open;
+        let distraction_free = self.distraction_free;
+        let sidebar_open = self.sidebar_open && !distraction_free;
         let sidebar_tab = self.sidebar_tab;
         let workspace = self.workspace.clone();
         let show_settings = self.show_settings;
@@ -16539,10 +17909,7 @@ impl Render for ZPad {
         } else {
             Vec::new()
         };
-        let active = self.active;
-        let split = self.split;
-        let secondary = self.secondary;
-        let split_ratio = self.split_ratio;
+        let layout = self.layout.clone();
         let palette_commands = self.cached_commands();
         let quick_results = if self.quick_open {
             self.quick_results.clone()
@@ -16605,27 +17972,17 @@ impl Render for ZPad {
                 )
             })
             .collect();
-        let primary_tabs: Vec<(usize, String, bool, bool, bool)> = tab_rows
-            .iter()
-            .filter(|(_, _, _, _, _, pane)| *pane == PaneKind::Primary)
-            .map(|(index, name, dirty, transient, pinned, _)| {
-                (*index, name.clone(), *dirty, *transient, *pinned)
-            })
-            .collect();
-        let secondary_tabs: Vec<(usize, String, bool, bool, bool)> = tab_rows
-            .iter()
-            .filter(|(_, _, _, _, _, pane)| *pane == PaneKind::Secondary)
-            .map(|(index, name, dirty, transient, pinned, _)| {
-                (*index, name.clone(), *dirty, *transient, *pinned)
-            })
-            .collect();
         // Pane-aware Open Files order: the focused pane's tabs come first
-        // in tab order, then the other pane's, with a document shown once.
-        let pane_order = if self.focused_pane == PaneKind::Primary {
-            [PaneKind::Primary, PaneKind::Secondary]
-        } else {
-            [PaneKind::Secondary, PaneKind::Primary]
-        };
+        // in tab order, then the remaining panes in layout order, with a
+        // document shown once.
+        let mut pane_order = self.layout.leaf_panes();
+        if let Some(pos) = pane_order
+            .iter()
+            .position(|pane| *pane == self.focused_pane)
+        {
+            let focused = pane_order.remove(pos);
+            pane_order.insert(0, focused);
+        }
         let mut open_docs = Vec::new();
         let mut open_doc_seen = HashSet::new();
         for pane in pane_order {
@@ -16657,6 +18014,8 @@ impl Render for ZPad {
         self.tree_visible = workspace_rows.iter().map(|row| row.path.clone()).collect();
         let status = if !self.status.is_empty() {
             self.status.clone()
+        } else if let Some(notice) = self.session_notice.clone() {
+            notice
         } else {
             self.active_status(cx)
         };
@@ -16699,6 +18058,24 @@ impl Render for ZPad {
             text: t.text,
         };
         let zoom_view = cx.entity();
+        let tab_menu = self.tab_context.and_then(|menu| {
+            let index = self.tab_index_by_id(menu.tab_id)?;
+            Some((
+                menu,
+                self.doc_name(&self.docs[self.tabs[index].doc]),
+                self.tabs[index].pinned,
+            ))
+        });
+        let show_pane_close = layout.leaf_panes().len() > 1;
+        let pane_area = self.render_layout_node(
+            &layout,
+            &tab_rows,
+            t,
+            distraction_free,
+            show_pane_close,
+            window,
+            cx,
+        );
 
         let root = div()
             .relative()
@@ -16777,6 +18154,7 @@ impl Render for ZPad {
                     .bg(rgba(t.surface))
                     .border_b(px(1.))
                     .border_color(rgba(t.border))
+                    .when(distraction_free, |el| el.hidden())
                     .child(toolbar_button(
                         "sidebar",
                         self.sidebar_open,
@@ -16924,9 +18302,9 @@ impl Render for ZPad {
                     ))
                     .child(toolbar_button(
                         "split",
-                        self.split.is_some(),
+                        self.layout.leaf_panes().len() > 1,
                         cx.listener(|this, _, window, cx| {
-                            if this.split.is_some() {
+                            if this.layout.leaf_panes().len() > 1 {
                                 this.close_split(window, cx);
                             } else {
                                 this.split_view(SplitAxis::Horizontal, window, cx);
@@ -17044,107 +18422,18 @@ impl Render for ZPad {
                                 ),
                         )
                     })
-                    .child({
-                        let left_pane = div()
-                            .flex()
-                            .flex_col()
-                            .when(split.is_none(), |el| el.flex_1())
-                            .min_w(px(0.))
-                            .child(tab_bar(
-                                &primary_tabs,
-                                active,
-                                false,
-                                &self.tab_scroll,
-                                t.surface,
-                                t.surface_hover,
-                                t.border,
-                                t.accent,
-                                t.muted,
-                                t.text,
-                                cx,
-                            ))
-                            .child(
-                                if self
-                                    .tabs
-                                    .get(active)
-                                    .is_some_and(|tab| tab.pane == PaneKind::Primary)
-                                {
-                                    self.tab_content(active, t, window, cx)
-                                } else {
-                                    empty_state(t.accent, t.muted, t.surface_hover, cx)
-                                        .into_any_element()
-                                },
-                            );
-                        if let (Some(axis), Some(secondary)) = (split, secondary)
-                            && self
-                                .tabs
-                                .get(secondary)
-                                .is_some_and(|tab| tab.pane == PaneKind::Secondary)
-                        {
-                            let right_pane = div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(tab_bar(
-                                    &secondary_tabs,
-                                    secondary,
-                                    true,
-                                    &self.secondary_scroll,
-                                    t.surface,
-                                    t.surface_hover,
-                                    t.border,
-                                    t.accent,
-                                    t.muted,
-                                    t.text,
-                                    cx,
-                                ))
-                                .child(self.tab_content(secondary, t, window, cx));
-                            let container = match axis {
-                                SplitAxis::Horizontal => div().flex(),
-                                SplitAxis::Vertical => div().flex_col(),
-                            };
-                            let divider = match axis {
-                                SplitAxis::Horizontal => div()
-                                    .id("split-divider")
-                                    .w(px(5.))
-                                    .h_full()
-                                    .cursor_col_resize(),
-                                SplitAxis::Vertical => div()
-                                    .id("split-divider")
-                                    .h(px(5.))
-                                    .w_full()
-                                    .cursor_row_resize(),
-                            }
-                            .flex_shrink_0()
-                            .bg(rgba(t.border))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.split_dragging = true;
-                                    cx.notify();
-                                }),
-                            );
-                            container
-                                .flex_1()
-                                .min_w(px(0.))
-                                .min_h(px(0.))
-                                .child(
-                                    left_pane
-                                        .flex_basis(gpui::relative(split_ratio))
-                                        .flex_grow_0(),
-                                )
-                                .child(divider)
-                                .child(right_pane)
-                        } else {
-                            left_pane
-                        }
-                    }),
+                    .child(pane_area),
             )
             .child({
                 let status_bar_width = f32::from(window.viewport_size().width);
                 let status_visibility = status_bar_visibility(status_bar_width);
                 let active_cursor = self.active_cursor_position(cx);
+                let active_path = self.active_doc().map(|doc| {
+                    doc.path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| self.doc_name(doc))
+                });
                 let saved_flash = self
                     .saved_flash_until
                     .is_some_and(|until| Instant::now() < until);
@@ -17168,6 +18457,34 @@ impl Render for ZPad {
                             this.begin_prompt(PromptKind::GotoLine, String::new(), cx);
                         },
                     ));
+                }
+                if let Some(path) = active_path.clone() {
+                    let full_path = path.clone();
+                    let path_budget = if status_bar_width < 940.0 { 18 } else { 28 };
+                    left = left.child(status_button(
+                        "status-path",
+                        truncate_path_middle(&path, path_budget),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        move |this, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+                            this.status = format!("Copied path: {full_path}");
+                        },
+                    ));
+                }
+                if let Some((words, chars)) = active_counts {
+                    left = left.child(
+                        div()
+                            .id("status-counts")
+                            .h(px(18.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(format!("{words} words · {chars} chars")),
+                    );
                 }
                 if saved_flash {
                     left = left.child(
@@ -17341,54 +18658,64 @@ impl Render for ZPad {
                     .border_color(rgba(t.border))
                     .text_size(px(11.))
                     .text_color(rgba(t.muted))
+                    .when(distraction_free, |el| el.hidden())
                     .child(left)
                     .child(right)
             })
-            .when(self.split_dragging, |el| {
+            .when_some(self.split_dragging, |el, drag| {
                 el.child(
                     div()
                         .id("split-drag-overlay")
                         .absolute()
                         .inset(px(0.))
-                        .when(split == Some(SplitAxis::Horizontal), |el| {
+                        .when(drag.axis == SplitAxis::Horizontal, |el| {
                             el.cursor_col_resize()
                         })
-                        .when(split == Some(SplitAxis::Vertical), |el| {
+                        .when(drag.axis == SplitAxis::Vertical, |el| {
                             el.cursor_row_resize()
                         })
                         .on_mouse_move(cx.listener(
                             |this, event: &gpui::MouseMoveEvent, window, cx| {
-                                let Some(axis) = this.split else {
+                                let Some(active) = this.split_dragging else {
                                     return;
                                 };
                                 let viewport = window.viewport_size();
-                                let ratio = match axis {
-                                    SplitAxis::Horizontal => {
-                                        let start = if this.sidebar_open {
-                                            this.sidebar_width + 5.0
-                                        } else {
-                                            0.0
-                                        };
-                                        let total = (f32::from(viewport.width) - start).max(1.0);
-                                        (f32::from(event.position.x) - start) / total
-                                    }
-                                    SplitAxis::Vertical => {
-                                        let start = TOOLBAR_HEIGHT;
-                                        let total = (f32::from(viewport.height)
-                                            - TOOLBAR_HEIGHT
-                                            - STATUS_BAR_HEIGHT)
-                                            .max(1.0);
-                                        (f32::from(event.position.y) - start) / total
-                                    }
+                                let sidebar = if this.sidebar_open && !this.distraction_free {
+                                    this.sidebar_width + 5.0
+                                } else {
+                                    0.0
                                 };
-                                this.split_ratio = ratio.clamp(0.2, 0.8);
+                                let content_w = (f32::from(viewport.width) - sidebar).max(1.0);
+                                let content_h = (f32::from(viewport.height)
+                                    - TOOLBAR_HEIGHT
+                                    - STATUS_BAR_HEIGHT)
+                                    .max(1.0);
+                                let Some((_, _, w, h)) =
+                                    this.layout.split_rect(active.id, 0., 0., 1., 1.)
+                                else {
+                                    return;
+                                };
+                                let (delta, extent) = match active.axis {
+                                    SplitAxis::Horizontal => (
+                                        f32::from(event.position.x) - active.start_x,
+                                        w * content_w,
+                                    ),
+                                    SplitAxis::Vertical => (
+                                        f32::from(event.position.y) - active.start_y,
+                                        h * content_h,
+                                    ),
+                                };
+                                let ratio =
+                                    (active.start_ratio + delta / extent.max(1.0)).clamp(0.2, 0.8);
+                                this.layout.set_ratio(active.id, ratio);
+                                this.split_ratio = ratio;
                                 cx.notify();
                             },
                         ))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.split_dragging = false;
+                                this.split_dragging = None;
                                 this.save_session(cx);
                                 cx.notify();
                             }),
@@ -17805,6 +19132,19 @@ impl Render for ZPad {
                     ))
                 },
             )
+            .when_some(tab_menu, |el, (menu, name, pinned)| {
+                el.child(tab_context_overlay(
+                    menu,
+                    name,
+                    pinned,
+                    t.surface,
+                    t.surface_hover,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    cx,
+                ))
+            })
             .when_some(self.dialog.as_ref(), |el, dialog| {
                 el.child(decision_overlay(
                     dialog,
@@ -17875,6 +19215,7 @@ impl Render for ZPad {
                 el.child(recent_overlay(
                     &self.settings.recent_files,
                     &self.settings.recent_dirs,
+                    &self.settings.recent_times,
                     t.surface,
                     t.border,
                     t.text,
@@ -18133,8 +19474,9 @@ fn divider(border: u32) -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn tab_bar(
     tabs: &[(usize, String, bool, bool, bool)],
-    active: usize,
-    secondary_pane: bool,
+    active: Option<usize>,
+    pane: PaneKind,
+    show_close: bool,
     scroll: &gpui::ScrollHandle,
     surface: u32,
     hover: u32,
@@ -18144,24 +19486,16 @@ fn tab_bar(
     text: u32,
     cx: &mut Context<ZPad>,
 ) -> impl IntoElement {
-    let pane = if secondary_pane {
-        PaneKind::Secondary
-    } else {
-        PaneKind::Primary
-    };
     let mut bar = div()
         .h(px(TAB_BAR_HEIGHT))
         .flex()
         .items_center()
+        .flex_shrink_0()
         .bg(rgba(surface))
         .border_b(px(1.))
         .border_color(rgba(border));
     let mut strip = div()
-        .id(if secondary_pane {
-            "tab-strip-secondary"
-        } else {
-            "tab-strip"
-        })
+        .id(("tab-strip", pane.index()))
         .flex()
         .items_center()
         .h_full()
@@ -18182,8 +19516,8 @@ fn tab_bar(
         );
     }
     for (index, name, dirty, transient, pinned) in tabs.iter().cloned() {
-        let is_active = index == active;
-        let id_index = index + if secondary_pane { 100_000 } else { 0 };
+        let is_active = active == Some(index);
+        let id_index = index;
         strip = strip.child(
             div()
                 .id(("tab", id_index))
@@ -18218,6 +19552,27 @@ fn tab_bar(
                         this.close_tab_at(index, window, cx);
                     }),
                 )
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if matches!(
+                        event,
+                        ClickEvent::Mouse(click) if click.down.button == MouseButton::Right
+                    ) {
+                        let Some(tab_id) = this.tabs.get(index).map(|tab| tab.id) else {
+                            return;
+                        };
+                        let position = event.position();
+                        let viewport = window.viewport_size();
+                        let max_x = (f32::from(viewport.width) - 240.0).max(0.0);
+                        let max_y = (f32::from(viewport.height) - 360.0).max(0.0);
+                        this.tab_context = Some(TabContextMenu {
+                            tab_id,
+                            x: f32::from(position.x).clamp(0.0, max_x),
+                            y: f32::from(position.y).clamp(0.0, max_y),
+                        });
+                        this.context_menu = None;
+                        cx.notify();
+                    }
+                }))
                 .on_drag(
                     TabDrag {
                         from: index,
@@ -18253,11 +19608,76 @@ fn tab_bar(
                 ),
         );
     }
-    bar = bar.child(strip);
-    if secondary_pane {
+    let scroll_handle = scroll.clone();
+    let left_handle = scroll_handle.clone();
+    let right_handle = scroll_handle.clone();
+    if tabs.len() > 1 {
         bar = bar.child(
             div()
-                .id("split-close")
+                .id(("tab-scroll-left", pane.index()))
+                .h_full()
+                .w(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(rgba(muted))
+                .hover(move |style| style.bg(rgba(hover)))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let offset = left_handle.offset();
+                    let max = left_handle.max_offset();
+                    let x = (f32::from(offset.x) + 160.0).clamp(-f32::from(max.x), 0.0);
+                    left_handle.set_offset(gpui::point(px(x), offset.y));
+                    cx.notify();
+                }))
+                .child("‹"),
+        );
+    }
+    let strip_wheel_handle = scroll_handle.clone();
+    let strip = strip.on_scroll_wheel(cx.listener(
+        move |_: &mut ZPad, event: &ScrollWheelEvent, _, cx| {
+            let delta = event.delta.pixel_delta(px(24.)).y;
+            if delta != px(0.) {
+                let offset = strip_wheel_handle.offset();
+                let max = strip_wheel_handle.max_offset();
+                let x = (f32::from(offset.x) + f32::from(delta)).clamp(-f32::from(max.x), 0.0);
+                strip_wheel_handle.set_offset(gpui::point(px(x), offset.y));
+                cx.notify();
+            }
+            cx.stop_propagation();
+        },
+    ));
+    bar = bar.child(strip);
+    if tabs.len() > 1 {
+        bar = bar.child(
+            div()
+                .id(("tab-scroll-right", pane.index()))
+                .h_full()
+                .w(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(rgba(muted))
+                .hover(move |style| style.bg(rgba(hover)))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let offset = right_handle.offset();
+                    let max = right_handle.max_offset();
+                    let x = (f32::from(offset.x) - 160.0).clamp(-f32::from(max.x), 0.0);
+                    right_handle.set_offset(gpui::point(px(x), offset.y));
+                    cx.notify();
+                }))
+                .child("›"),
+        );
+    }
+    if show_close {
+        bar = bar.child(
+            div()
+                .id(("pane-close", pane.index()))
                 .h_full()
                 .px(px(8.))
                 .flex()
@@ -18266,7 +19686,9 @@ fn tab_bar(
                 .text_size(px(11.))
                 .text_color(rgba(muted))
                 .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(|this, _, window, cx| this.close_split(window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_pane(pane, window, cx);
+                }))
                 .child("⊟"),
         );
     }
@@ -22952,9 +24374,36 @@ fn recovery_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn relative_time_label(then: u64, now: u64) -> String {
+    let delta = now.saturating_sub(then);
+    if delta < 45 {
+        "just now".to_string()
+    } else if delta < 3600 {
+        let minutes = delta / 60;
+        format!("{minutes} min ago")
+    } else if delta < 86_400 {
+        let hours = delta / 3600;
+        format!("{hours} hour{} ago", if hours == 1 { "" } else { "s" })
+    } else if delta < 172_800 {
+        "Yesterday".to_string()
+    } else if delta < 7 * 86_400 {
+        format!("{} days ago", delta / 86_400)
+    } else {
+        chrono::DateTime::from_timestamp(then as i64, 0)
+            .map(|time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .unwrap_or_else(|| format!("{} days ago", delta / 86_400))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn recent_overlay(
     files: &[String],
     dirs: &[String],
+    times: &std::collections::BTreeMap<String, u64>,
     surface: u32,
     border: u32,
     text: u32,
@@ -22963,6 +24412,10 @@ fn recent_overlay(
     accent: u32,
     cx: &mut Context<ZPad>,
 ) -> impl IntoElement {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
     let mut list = div()
         .id("recent-files-list")
         .flex()
@@ -23010,12 +24463,42 @@ fn recent_overlay(
                     .child("▣")
                     .child(
                         div()
+                            .flex_1()
                             .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.))
-                            .text_color(rgba(text))
-                            .child(clip_text(&path, 90)),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(text))
+                                    .child(clip_text(&path, 90)),
+                            )
+                            .child(
+                                div().text_size(px(10.)).text_color(rgba(muted)).child(
+                                    times
+                                        .get(&path)
+                                        .map(|then| relative_time_label(*then, now))
+                                        .unwrap_or_else(|| "unknown time".into()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("recent-dir-delete", index))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .text_size(px(10.))
+                            .text_color(rgba(muted))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgba(border)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_recent_dir_entry(&path, cx);
+                            }))
+                            .child("Delete"),
                     ),
             );
         }
@@ -23031,6 +24514,7 @@ fn recent_overlay(
         );
         for (index, path) in files.iter().cloned().enumerate() {
             let target = PathBuf::from(&path);
+            let delete_path = path.clone();
             list = list.child(
                 div()
                     .id(("recent-file", index))
@@ -23047,18 +24531,49 @@ fn recent_overlay(
                         this.open_recent_path(target.clone(), window, cx);
                     }))
                     .child(
-                        div().text_size(px(12.)).text_color(rgba(text)).child(
-                            Path::new(&path)
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.clone()),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    div().text_size(px(12.)).text_color(rgba(text)).child(
+                                        Path::new(&path)
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.clone()),
+                                    ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id(("recent-file-delete", index))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(rgba(muted))
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(rgba(border)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_recent_file_entry(&delete_path, cx);
+                                    }))
+                                    .child("Delete"),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
                             .text_color(rgba(muted))
-                            .child(clip_text(&path, 90)),
+                            .child(format!(
+                                "{} · {}",
+                                clip_text(&path, 90),
+                                times
+                                    .get(&path)
+                                    .map(|then| relative_time_label(*then, now))
+                                    .unwrap_or_else(|| "unknown time".into())
+                            )),
                     ),
             );
         }
@@ -23164,7 +24679,10 @@ fn app_menu_overlay(
                 CommandId::CloseAll,
                 CommandId::ReopenClosedTab,
                 CommandId::DuplicateTab,
+                CommandId::ReloadFromDisk,
+                CommandId::RevealActive,
                 CommandId::ToggleHex,
+                CommandId::Quit,
             ][..],
         ),
         (
@@ -23222,6 +24740,8 @@ fn app_menu_overlay(
                 CommandId::SplitDown,
                 CommandId::ToggleSplit,
                 CommandId::CloseSplit,
+                CommandId::ClosePane,
+                CommandId::ToggleDistractionFree,
                 CommandId::ToggleHex,
                 CommandId::ToggleFunctionList,
                 CommandId::ToggleMinimap,
@@ -23325,6 +24845,170 @@ fn menu_row(
             action(this, cx);
         }))
         .child(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_context_action_row(
+    id: &'static str,
+    label: String,
+    text: u32,
+    hover: u32,
+    cx: &mut Context<ZPad>,
+    action: impl Fn(&mut ZPad, &mut Window, &mut Context<ZPad>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgba(text))
+        .hover(move |style| style.bg(rgba(hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.tab_context = None;
+            action(this, window, cx);
+        }))
+        .child(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_context_overlay(
+    menu: TabContextMenu,
+    name: String,
+    pinned: bool,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let tab_id = menu.tab_id;
+    div()
+        .absolute()
+        .inset(px(0.))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.tab_context = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(menu.x))
+                .top(px(menu.y))
+                .w(px(230.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(clip_text(&name, 32)),
+                )
+                .child(tab_context_action_row(
+                    "tab-menu-close",
+                    "Close".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| {
+                        if let Some(index) = this.tab_index_by_id(tab_id) {
+                            this.close_tab_at(index, window, cx);
+                        }
+                    },
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-close-others",
+                    "Close Other Tabs".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| this.close_other_tabs(tab_id, window, cx),
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-close-right",
+                    "Close All to Right".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| this.close_tabs_to_right(tab_id, window, cx),
+                ))
+                .child(menu_separator(border))
+                .child(tab_context_action_row(
+                    "tab-menu-copy-path",
+                    "Copy File Path".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, _, cx| this.copy_tab_path(tab_id, cx),
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-reveal",
+                    "Reveal in File Manager".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, _, cx| this.reveal_tab_path(tab_id, cx),
+                ))
+                .child(menu_separator(border))
+                .child(tab_context_action_row(
+                    "tab-menu-split-right",
+                    "Split Right".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| {
+                        this.split_tab_to(tab_id, SplitAxis::Horizontal, window, cx)
+                    },
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-split-down",
+                    "Split Down".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| {
+                        this.split_tab_to(tab_id, SplitAxis::Vertical, window, cx)
+                    },
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-move-pane",
+                    "Move to Other Pane".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| this.move_tab_to_other_pane(tab_id, window, cx),
+                ))
+                .child(menu_separator(border))
+                .child(tab_context_action_row(
+                    "tab-menu-pin",
+                    if pinned { "Unpin Tab" } else { "Pin Tab" }.into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, _, cx| this.toggle_pin_tab_by_id(tab_id, cx),
+                )),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24133,6 +25817,29 @@ fn copy_file_atomic(source: &Path, dest: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// Shortens a filesystem path from the middle, keeping the root and the
+/// file name visible for a status-bar-sized label.
+fn truncate_path_middle(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars <= 4 {
+        return "…".repeat(max_chars.max(1));
+    }
+    let keep_right = (max_chars * 2 / 3).max(1).min(max_chars - 2);
+    let keep_left = max_chars - 1 - keep_right;
+    let prefix: String = chars[..keep_left].iter().collect();
+    let suffix: String = chars[chars.len() - keep_right..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn path_is_readonly(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(false)
+}
+
 fn clip_text(text: &str, max_chars: usize) -> String {
     let mut clipped: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -24493,28 +26200,79 @@ fn font_picker_overlay(
         )
 }
 
-/// Parses `[+line] [file[:line[:column]]]`. An existing path always wins over
-/// the `:line` shorthand, so a Unix file name containing a colon still opens.
-fn parse_cli_args(args: Vec<std::ffi::OsString>) -> (Option<PathBuf>, Option<(u32, u32)>) {
-    let Some(first) = args.first() else {
-        return (None, None);
+/// One file/directory argument accepted on the command line. Files can carry
+/// a `:line[:column]` suffix or follow a `+line` argument; directories open as
+/// the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliTarget {
+    path: PathBuf,
+    goto: Option<(u32, u32)>,
+}
+
+/// Decodes a `file://` URL (including percent escapes and localhost) to a
+/// local path.
+fn path_from_file_url(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = urlencoding::decode(rest)
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| rest.to_string());
+    let path = if decoded.starts_with('/') {
+        decoded
+    } else {
+        format!("/{decoded}")
     };
-    let first = first.to_string_lossy();
-    if let Some(line) = first
-        .strip_prefix('+')
-        .and_then(|line| line.parse::<u32>().ok())
-    {
-        let path = args.get(1).map(PathBuf::from);
-        return (path, Some((line.max(1), 1)));
+    Some(PathBuf::from(path))
+}
+
+/// Parses CLI arguments: `+line`, multiple files, directories, `file://` URLs
+/// and `file:line[:column]`. An existing path always wins over the `:line`
+/// shorthand, so a Unix file name containing a colon still opens.
+fn parse_cli_args(args: Vec<std::ffi::OsString>) -> Vec<CliTarget> {
+    let mut targets = Vec::new();
+    let mut pending_goto = None;
+    for arg in args {
+        let raw = arg.to_string_lossy();
+        if let Some(line) = raw
+            .strip_prefix('+')
+            .and_then(|line| line.parse::<u32>().ok())
+        {
+            pending_goto = Some((line.max(1), 1));
+            continue;
+        }
+        if let Some(path) = path_from_file_url(&raw) {
+            targets.push(CliTarget {
+                path,
+                goto: pending_goto.take(),
+            });
+            continue;
+        }
+        let raw = raw.as_ref();
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(raw);
+        if path.exists() {
+            targets.push(CliTarget {
+                path,
+                goto: pending_goto.take(),
+            });
+            continue;
+        }
+        if let Some((path, line, column)) = parse_path_line(raw) {
+            targets.push(CliTarget {
+                path,
+                goto: Some((line, column)),
+            });
+            pending_goto = None;
+        } else {
+            targets.push(CliTarget {
+                path,
+                goto: pending_goto.take(),
+            });
+        }
     }
-    let path = PathBuf::from(first.as_ref());
-    if path.exists() {
-        return (Some(path), None);
-    }
-    if let Some((path, line, column)) = parse_path_line(&first) {
-        return (Some(path), Some((line, column)));
-    }
-    (Some(path), None)
+    targets
 }
 
 fn parse_path_line(raw: &str) -> Option<(PathBuf, u32, u32)> {
@@ -24790,6 +26548,44 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Normalizes a shifted punctuation key produced by the keyboard layout back
+/// to the unshifted key name used in persisted accelerators, so a binding
+/// such as `ctrl-shift-\` matches the `|` keysym the platform reports.
+fn shortcut_base_key(key: &str) -> &str {
+    match key {
+        "|" => "\\",
+        "?" => "/",
+        "+" => "=",
+        "_" => "-",
+        "{" => "[",
+        "}" => "]",
+        ":" => ";",
+        "\"" => "'",
+        "<" => ",",
+        ">" => ".",
+        "~" => "`",
+        "!" => "1",
+        "@" => "2",
+        "#" => "3",
+        "$" => "4",
+        "%" => "5",
+        "^" => "6",
+        "&" => "7",
+        "*" => "8",
+        "(" => "9",
+        ")" => "0",
+        _ => key,
+    }
+}
+
+fn shortcut_key_matches(parsed: &gpui::Keystroke, key: &gpui::Keystroke) -> bool {
+    if parsed.modifiers != key.modifiers {
+        return false;
+    }
+    let lowered = key.key.to_lowercase();
+    parsed.key == lowered || (parsed.modifiers.shift && parsed.key == shortcut_base_key(&lowered))
+}
+
 fn effective_shortcut_for(settings: &Settings, command: CommandId) -> Option<String> {
     if let Some(value) = settings.shortcuts.get(command.id()) {
         if value.is_empty() {
@@ -24834,6 +26630,7 @@ fn accelerator_label(accelerator: &str) -> String {
         "delete" => "Delete".to_string(),
         "space" => "Space".to_string(),
         "tab" => "Tab".to_string(),
+        "\\" => "\\".to_string(),
         other if other.chars().count() == 1 => other.to_uppercase(),
         other => {
             let mut chars = other.chars();
@@ -26321,7 +28118,7 @@ fn main() {
         session::Session::default()
     };
 
-    let (initial, initial_goto) = parse_cli_args(std::env::args_os().skip(1).collect());
+    let initial = parse_cli_args(std::env::args_os().skip(1).collect());
     let forwarded = single_instance::forwarded_args(std::env::args().skip(1));
     let mut instance_rx = single_instance::acquire(&data_dir, &forwarded);
     let dark = zpad_theme::resolve(&settings.theme, true).dark;
@@ -26341,6 +28138,26 @@ fn main() {
             "application run"
         );
         gpui_monaco::init(cx);
+        let zpad_actions = [
+            ("zpad.toggle-bookmark", "ZPad: Toggle Bookmark", 1.0),
+            ("zpad.toggle-hex", "ZPad: Toggle Hex Mode", 2.0),
+            ("zpad.toggle-preview", "ZPad: Toggle Markdown Preview", 3.0),
+        ];
+        for (id, label, order) in zpad_actions {
+            let id = id.to_string();
+            let title = label.to_string();
+            let action = gpui_monaco::EditorActionDescriptor::new(
+                id.clone(),
+                label,
+                move |_editor, _window, cx| {
+                    cx.emit(CodeEditorEvent::ExecuteCommand(
+                        gpui_monaco::providers::Command::new(id.clone(), title.clone()),
+                    ));
+                },
+            )
+            .context_menu("zpad", order);
+            let _ = gpui_monaco::add_editor_action(cx, action);
+        }
         register_bundled_fonts(cx);
         init_editor_fonts(cx, &settings);
         tracing::info!(
@@ -26376,7 +28193,6 @@ fn main() {
                     persist_for_ui.clone(),
                     restored.clone(),
                     initial.clone(),
-                    initial_goto,
                     instance_rx.take(),
                     window,
                     cx,
@@ -26398,11 +28214,17 @@ fn main() {
             });
             let close_view = view.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                let close = close_view.update(cx, |this, cx| this.confirm_close(window, cx));
-                if close {
-                    close_view.update(cx, |this, cx| this.sync_window_state(window, true, cx));
-                }
-                close
+                close_view.update(cx, |this, cx| {
+                    if this.pending_quit {
+                        return false;
+                    }
+                    if this.settings.confirm_close && this.has_unsaved_changes(cx) {
+                        this.request_quit(window, cx);
+                        return false;
+                    }
+                    this.sync_window_state(window, true, cx);
+                    true
+                })
             });
             tracing::info!(
                 elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
@@ -26488,6 +28310,58 @@ fn main() {
                 } else {
                     mods.control
                 };
+                if mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && matches!(event.keystroke.key.as_str(), "\\" | "|" | "backslash")
+                {
+                    let axis = if mods.shift || event.keystroke.key == "|" {
+                        SplitAxis::Vertical
+                    } else {
+                        SplitAxis::Horizontal
+                    };
+                    cx.stop_propagation();
+                    keys.update(cx, |this, cx| this.split_view(axis, window, cx));
+                    return;
+                }
+                if mods.control && mods.alt && !mods.shift && !mods.platform {
+                    let direction = match event.keystroke.key.as_str() {
+                        "left" => Some("left"),
+                        "right" => Some("right"),
+                        "up" => Some("up"),
+                        "down" => Some("down"),
+                        _ => None,
+                    };
+                    if let Some(direction) = direction
+                        && keys.update(cx, |this, cx| {
+                            let multi_pane = this.layout.leaf_panes().len() > 1;
+                            let moved = this.focus_pane_direction(direction, window, cx);
+                            moved || multi_pane
+                        })
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if primary && !mods.alt && !mods.shift {
+                    if let Ok(number) = event.keystroke.key.parse::<usize>()
+                        && (1..=9).contains(&number)
+                    {
+                        cx.stop_propagation();
+                        keys.update(cx, |this, cx| this.select_tab_number(number, window, cx));
+                        return;
+                    }
+                    let delta = match event.keystroke.key.as_str() {
+                        "pageup" => Some(-1),
+                        "pagedown" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(delta) = delta {
+                        cx.stop_propagation();
+                        keys.update(cx, |this, cx| this.cycle_tab(delta, window, cx));
+                        return;
+                    }
+                }
                 if primary
                     && mods.shift
                     && !mods.alt
@@ -26642,6 +28516,7 @@ fn main() {
                         this.show_tools = false;
                         this.show_snippets = false;
                         this.context_menu = None;
+                        this.tab_context = None;
                         this.show_diff = false;
                         this.diff = None;
                         this.diff_a = None;
@@ -27036,6 +28911,14 @@ mod tests {
         assert_eq!(accelerator_label("ctrl-shift-s"), "Ctrl+Shift+S");
         assert_eq!(accelerator_label("shift-alt-up"), "Shift+Alt+↑");
         assert_eq!(accelerator_label("f11"), "F11");
+        assert_eq!(shortcut_base_key("|"), "\\");
+        let shifted = gpui::Keystroke::parse("ctrl-shift-\\").unwrap();
+        let event = gpui::Keystroke {
+            modifiers: shifted.modifiers,
+            key: "|".into(),
+            key_char: Some("|".into()),
+        };
+        assert!(shortcut_key_matches(&shifted, &event));
     }
 
     #[test]
@@ -27924,6 +29807,166 @@ mod tests {
     }
 
     #[test]
+    fn truncates_paths_in_the_middle() {
+        assert_eq!(truncate_path_middle("/tmp/a.txt", 20), "/tmp/a.txt");
+        let short = truncate_path_middle("/home/user/very/deep/directory/name/file.txt", 20);
+        assert!(short.chars().count() <= 20);
+        assert!(short.starts_with('/'));
+        assert!(short.ends_with("file.txt"));
+        assert!(short.contains('…'));
+    }
+
+    #[test]
+    fn relative_time_labels_match_expected_ranges() {
+        let now = 1_700_000_000;
+        assert_eq!(relative_time_label(now, now), "just now");
+        assert_eq!(relative_time_label(now - 3 * 60, now), "3 min ago");
+        assert_eq!(relative_time_label(now - 3600, now), "1 hour ago");
+        assert_eq!(relative_time_label(now - 2 * 3600, now), "2 hours ago");
+        assert_eq!(relative_time_label(now - 90_000, now), "Yesterday");
+        assert_eq!(relative_time_label(now - 3 * 86_400, now), "3 days ago");
+    }
+
+    struct BlockCopyModel(Vec<String>);
+
+    impl gpui_monaco::cursor::CursorModel for BlockCopyModel {
+        fn line_count(&self) -> u32 {
+            self.0.len() as u32
+        }
+
+        fn line_content(&self, row: u32) -> String {
+            self.0.get(row as usize).cloned().unwrap_or_default()
+        }
+
+        fn line_max_column(&self, row: u32) -> u32 {
+            self.line_content(row).encode_utf16().count() as u32
+        }
+    }
+
+    fn block_copy_rows_fixture(
+        source: &str,
+        tab_size: u32,
+        from_row: u32,
+        from: u32,
+        to_row: u32,
+        to: u32,
+    ) -> Vec<String> {
+        let model = BlockCopyModel(source.split('\n').map(str::to_string).collect());
+        let config = gpui_monaco::cursor::CursorConfig {
+            tab_size,
+            ..Default::default()
+        };
+        gpui_monaco::cursor::block_copy_rows(
+            &config,
+            &model,
+            gpui_monaco::cursor::ColumnSelectData {
+                from_row,
+                from_visible_column: from,
+                to_row,
+                to_visible_column: to,
+            },
+        )
+    }
+
+    #[test]
+    fn block_copy_short_rows_cjk_and_tabs_are_rectangular() {
+        let rows = block_copy_rows_fixture("abcdef\nxy\n\nabcdef", 4, 0, 1, 3, 4);
+        assert_eq!(rows, ["bcd", "y  ", "   ", "bcd"]);
+        assert!(rows.iter().all(|row| row.chars().count() == 3));
+        let reversed = block_copy_rows_fixture("abcdef\nxy\n123456", 4, 2, 4, 0, 1);
+        assert_eq!(reversed, ["bcd", "y  ", "234"]);
+        let wide = block_copy_rows_fixture("你abcd\nabcdef\nxy", 4, 0, 1, 2, 3);
+        assert_eq!(wide, ["你a", "bc ", "y  "]);
+        let tabbed = block_copy_rows_fixture("a\tbc\nabcdef\nxy", 4, 0, 1, 2, 4);
+        assert_eq!(tabbed, ["\t", "bcd ", "y   "]);
+    }
+
+    #[test]
+    fn pane_layout_splits_removes_and_focuses() {
+        let mut layout = PaneLayout::Leaf(PaneKind::Primary);
+        assert!(layout.split_leaf(
+            PaneKind::Primary,
+            SplitAxis::Horizontal,
+            PaneKind::Secondary,
+            1
+        ));
+        let mut leaves = layout.leaf_panes();
+        assert_eq!(leaves, vec![PaneKind::Primary, PaneKind::Secondary]);
+        assert!(layout.split_leaf(
+            PaneKind::Secondary,
+            SplitAxis::Vertical,
+            PaneKind::Tertiary,
+            2
+        ));
+        leaves = layout.leaf_panes();
+        assert_eq!(
+            leaves,
+            vec![PaneKind::Primary, PaneKind::Secondary, PaneKind::Tertiary]
+        );
+        let mut rects = Vec::new();
+        layout.entry_rects(0., 0., 1., 1., &mut rects);
+        assert_eq!(rects.len(), 3);
+        let secondary = rects
+            .iter()
+            .find(|(pane, _)| *pane == PaneKind::Secondary)
+            .unwrap()
+            .1;
+        let tertiary = rects
+            .iter()
+            .find(|(pane, _)| *pane == PaneKind::Tertiary)
+            .unwrap()
+            .1;
+        assert!(tertiary.1 > secondary.1);
+        assert!(layout.set_ratio(2, 0.7));
+        let (_, ratio) = layout.split_axis_ratio(2).unwrap();
+        assert!((ratio - 0.7).abs() < 0.001);
+        layout = layout.remove_leaf(PaneKind::Secondary).unwrap();
+        assert_eq!(
+            layout.leaf_panes(),
+            vec![PaneKind::Primary, PaneKind::Tertiary]
+        );
+        layout = layout.remove_leaf(PaneKind::Primary).unwrap();
+        assert_eq!(layout.leaf_panes(), vec![PaneKind::Tertiary]);
+    }
+
+    #[test]
+    fn session_layout_node_round_trips() {
+        let mut layout = PaneLayout::Leaf(PaneKind::Primary);
+        assert!(layout.split_leaf(
+            PaneKind::Primary,
+            SplitAxis::Horizontal,
+            PaneKind::Secondary,
+            1
+        ));
+        assert!(layout.split_leaf(
+            PaneKind::Secondary,
+            SplitAxis::Vertical,
+            PaneKind::Tertiary,
+            2
+        ));
+        assert!(layout.set_ratio(2, 0.65));
+        let node = ZPad::session_layout_node(&layout);
+        let restored = ZPad::layout_from_session_node(&node).unwrap();
+        assert_eq!(
+            restored.leaf_panes(),
+            vec![PaneKind::Primary, PaneKind::Secondary, PaneKind::Tertiary]
+        );
+        let mut rects = Vec::new();
+        restored.entry_rects(0., 0., 1., 1., &mut rects);
+        let secondary = rects
+            .iter()
+            .find(|(pane, _)| *pane == PaneKind::Secondary)
+            .unwrap()
+            .1;
+        let tertiary = rects
+            .iter()
+            .find(|(pane, _)| *pane == PaneKind::Tertiary)
+            .unwrap()
+            .1;
+        assert!(tertiary.1 > secondary.1);
+    }
+
+    #[test]
     fn status_bar_hides_secondary_controls_when_narrow() {
         assert_eq!(
             status_bar_visibility(800.),
@@ -27971,8 +30014,27 @@ mod tests {
         );
         assert!(parse_path_line("/tmp/a.txt").is_none());
 
-        let (path, goto) = parse_cli_args(vec!["+9".into(), "/tmp/a.txt".into()]);
-        assert_eq!(path, Some(PathBuf::from("/tmp/a.txt")));
-        assert_eq!(goto, Some((9, 1)));
+        let targets = parse_cli_args(vec!["+9".into(), "/tmp/a.txt".into()]);
+        assert_eq!(
+            targets,
+            vec![CliTarget {
+                path: PathBuf::from("/tmp/a.txt"),
+                goto: Some((9, 1)),
+            }]
+        );
+
+        let targets = parse_cli_args(vec![
+            "a.txt".into(),
+            "b.txt:4:2".into(),
+            "file:///tmp/space%20name.md".into(),
+            "/tmp/folder".into(),
+        ]);
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[0].path, PathBuf::from("a.txt"));
+        assert_eq!(targets[0].goto, None);
+        assert_eq!(targets[1].path, PathBuf::from("b.txt"));
+        assert_eq!(targets[1].goto, Some((4, 2)));
+        assert_eq!(targets[2].path, PathBuf::from("/tmp/space name.md"));
+        assert_eq!(targets[3].path, PathBuf::from("/tmp/folder"));
     }
 }

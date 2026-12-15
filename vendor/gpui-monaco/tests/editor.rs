@@ -1112,3 +1112,250 @@ fn copies_use_the_models_line_ending(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-v");
     assert_eq!(text(&editor, cx), "one\r\ntwo\r\nthree\r\nthree");
 }
+
+/// A block-selection-mode editor with deterministic layout for mouse tests.
+fn block_editor<'a>(
+    source: &str,
+    wrap_column: Option<u32>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<CodeEditor>, &'a mut VisualTestContext) {
+    let (editor, cx) = editor_with_text(source, cx);
+    editor.update(cx, |e, cx| {
+        let mut options = e.options().clone();
+        options.multi_cursor_modifier = gpui_monaco::options::MultiCursorModifier::CtrlCmd;
+        options.sticky_scroll.enabled = false;
+        options.minimap.enabled = false;
+        options.drag_and_drop = false;
+        if let Some(column) = wrap_column {
+            options.word_wrap = gpui_monaco::options::WordWrap::WordWrapColumn;
+            options.word_wrap_column = column;
+        }
+        e.update_options(options, cx);
+        e.set_block_selection_mode(true, cx);
+    });
+    block_draw(cx);
+    (editor, cx)
+}
+
+fn block_draw(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+}
+
+fn block_modifiers() -> gpui::Modifiers {
+    if cfg!(target_os = "macos") {
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// A mouse point over 0-based model `(row, column)`, at the cell's start
+/// offset like Monaco's mouse columns.
+fn block_point(
+    editor: &Entity<CodeEditor>,
+    cx: &mut VisualTestContext,
+    row: u32,
+    column: u32,
+) -> gpui::Point<gpui::Pixels> {
+    editor
+        .read_with(cx, |editor, _| {
+            editor.scrolled_visible_position(PointUtf16::new(row, column))
+        })
+        .unwrap()
+        + gpui::point(gpui::px(1.), gpui::px(2.))
+}
+
+fn block_drag(
+    editor: &Entity<CodeEditor>,
+    cx: &mut VisualTestContext,
+    from: (u32, u32),
+    to: (u32, u32),
+) {
+    let modifiers = block_modifiers();
+    let start = block_point(editor, cx, from.0, from.1);
+    let end = block_point(editor, cx, to.0, to.1);
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(
+        gpui::point(start.x + gpui::px(2.), start.y),
+        gpui::MouseButton::Left,
+        modifiers,
+    );
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, modifiers);
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+    block_draw(cx);
+}
+
+/// A host block selection copies a true rectangle: short and empty rows are
+/// padded to the selected visible width, and dragging upward still copies
+/// rows top to bottom.
+#[gpui::test]
+fn block_selection_copy_pads_short_rows_and_reversed_drag(cx: &mut TestAppContext) {
+    let (editor, cx) = block_editor("abcdef\nxy\n\nabcdef", None, cx);
+    block_drag(&editor, cx, (0, 1), (3, 4));
+    cx.simulate_keystrokes("secondary-c");
+    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(clipboard.as_deref(), Some("bcd\ny  \n   \nbcd"));
+
+    block_drag(&editor, cx, (3, 4), (0, 1));
+    cx.simulate_keystrokes("secondary-c");
+    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(clipboard.as_deref(), Some("bcd\ny  \n   \nbcd"));
+}
+
+/// The block selection is drawn as one uniform rectangle over every selected
+/// view line, including short and empty rows.
+#[gpui::test]
+fn block_selection_spans_are_uniform_rectangles_over_short_rows(cx: &mut TestAppContext) {
+    let (editor, cx) = block_editor("abcdef\nxy\n\nabcdef", None, cx);
+    block_drag(&editor, cx, (0, 1), (3, 4));
+    let spans = editor.read_with(cx, |editor, _| editor.selection_spans_for_tests());
+    assert_eq!(
+        spans.iter().map(|&(line, _, _)| line).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    let (left, right) = (spans[0].1, spans[0].2);
+    assert!(right > left);
+    for &(_, from, to) in &spans {
+        assert!((from - left).abs() < gpui::px(0.6), "{spans:?}");
+        assert!((to - right).abs() < gpui::px(0.6), "{spans:?}");
+    }
+}
+
+/// Block selection rows are view lines: a wrapped model row contributes one
+/// row per segment to both the rectangle and its copy.
+#[gpui::test]
+fn block_selection_copy_uses_wrapped_view_line_rows(cx: &mut TestAppContext) {
+    let (editor, cx) = block_editor("aaaa bbbb cccc dddd\nxy\n123456", Some(10), cx);
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.view_line_segments_for_tests())
+            .len()
+            >= 4
+    );
+    // From the first wrapped segment to the "123456" row, visible columns
+    // 1..3.
+    block_drag(&editor, cx, (0, 1), (2, 3));
+    cx.simulate_keystrokes("secondary-c");
+    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(clipboard.as_deref(), Some("aa\ncc\ny \n23"));
+    let spans = editor.read_with(cx, |editor, _| editor.selection_spans_for_tests());
+    assert_eq!(
+        spans.iter().map(|&(line, _, _)| line).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    let width = spans[0].2 - spans[0].1;
+    for &(_, from, to) in &spans {
+        assert!((to - from - width).abs() < gpui::px(0.6), "{spans:?}");
+    }
+}
+
+/// Cutting a block keeps working with short and empty rows: the clipboard
+/// gets the padded rectangle while only existing characters are deleted.
+#[gpui::test]
+fn block_selection_cut_deletes_existing_characters_only(cx: &mut TestAppContext) {
+    let (editor, cx) = block_editor("abcdef\nxy\n\nabcdef", None, cx);
+    block_drag(&editor, cx, (0, 1), (3, 4));
+    cx.simulate_keystrokes("secondary-x");
+    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(clipboard.as_deref(), Some("bcd\ny  \n   \nbcd"));
+    assert_eq!(text(&editor, cx), "aef\nx\n\naef");
+}
+
+/// A plain line model for testing rectangular copy math directly.
+struct BlockModel(Vec<String>);
+
+impl gpui_monaco::cursor::CursorModel for BlockModel {
+    fn line_count(&self) -> u32 {
+        self.0.len() as u32
+    }
+
+    fn line_content(&self, row: u32) -> String {
+        self.0.get(row as usize).cloned().unwrap_or_default()
+    }
+
+    fn line_max_column(&self, row: u32) -> u32 {
+        self.line_content(row).encode_utf16().count() as u32
+    }
+}
+
+fn block_copy_rows(
+    source: &str,
+    tab_size: u32,
+    from_row: u32,
+    from: u32,
+    to_row: u32,
+    to: u32,
+) -> Vec<String> {
+    let model = BlockModel(source.split('\n').map(str::to_string).collect());
+    let config = gpui_monaco::cursor::CursorConfig {
+        tab_size,
+        ..Default::default()
+    };
+    gpui_monaco::cursor::block_copy_rows(
+        &config,
+        &model,
+        gpui_monaco::cursor::ColumnSelectData {
+            from_row,
+            from_visible_column: from,
+            to_row,
+            to_visible_column: to,
+        },
+    )
+}
+
+fn block_visible_width(row: &str, tab_size: u32) -> u32 {
+    let mut visible = 0;
+    for ch in row.chars() {
+        visible = if ch == '\t' {
+            visible + tab_size - visible % tab_size
+        } else if (ch as u32) >= 0x2e80 && (ch as u32) <= 0xd7af {
+            visible + 2
+        } else {
+            visible + 1
+        };
+    }
+    visible
+}
+
+#[test]
+fn block_copy_pads_short_and_empty_rows_to_equal_visible_width() {
+    let rows = block_copy_rows("abcdef\nxy\n\nabcdef", 4, 0, 1, 3, 4);
+    assert_eq!(rows, ["bcd", "y  ", "   ", "bcd"]);
+    assert!(rows.iter().all(|row| block_visible_width(row, 4) == 3));
+}
+
+#[test]
+fn block_copy_reversed_drag_copies_top_to_bottom() {
+    let rows = block_copy_rows("abcdef\nxy\n123456", 4, 2, 4, 0, 1);
+    assert_eq!(rows, ["bcd", "y  ", "234"]);
+    assert!(rows.iter().all(|row| block_visible_width(row, 4) == 3));
+}
+
+#[test]
+fn block_copy_wide_char_boundaries_pad_to_equal_visible_width() {
+    // Visible column 1 is inside the first wide character (nearest boundary
+    // is its start), and column 3 is just past the next character: "你a" is
+    // three visible columns, so the other rows pad to three.
+    let rows = block_copy_rows("你abcd\nabcdef\nxy", 4, 0, 1, 2, 3);
+    assert_eq!(rows, ["你a", "bc ", "y  "]);
+    assert!(rows.iter().all(|row| block_visible_width(row, 4) == 3));
+}
+
+#[test]
+fn block_copy_tab_boundaries_pad_to_equal_visible_width() {
+    // A tab split by the boundaries is kept whole and measured in visible
+    // columns; every other row is padded to the same visible width.
+    let rows = block_copy_rows("a\tbc\nabcdef\nxy", 4, 0, 1, 2, 4);
+    assert_eq!(rows, ["\t", "bcd ", "y   "]);
+    assert!(rows.iter().all(|row| block_visible_width(row, 4) == 4));
+}

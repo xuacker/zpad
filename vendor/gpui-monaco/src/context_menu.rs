@@ -149,6 +149,8 @@ static ITEMS: &[BuiltinItem] = &[
     BuiltinItem("navigation", 1.45, "Go to Implementations", "code_editor::GoToImplementation", can_go_to_implementation),
     BuiltinItem("navigation", 1.45, "Go to References", "code_editor::GoToReferences", can_go_to_references),
     BuiltinItem("navigation", 3., "Go to Symbol...", "code_editor::QuickOutline", can_go_to_symbol),
+    BuiltinItem("1_modification", 0.1, "Undo", "code_editor::Undo", always),
+    BuiltinItem("1_modification", 0.2, "Redo", "code_editor::Redo", always),
     BuiltinItem("1_modification", 1.1, "Rename Symbol", "code_editor::Rename", can_rename),
     BuiltinItem("1_modification", 1.2, "Change All Occurrences", "code_editor::SelectAllOccurrences", writable),
     BuiltinItem("1_modification", 1.3, "Format Document", "code_editor::FormatDocument", can_format),
@@ -158,6 +160,8 @@ static ITEMS: &[BuiltinItem] = &[
     BuiltinItem("9_cutcopypaste", 1., "Cut", "code_editor::Cut", writable),
     BuiltinItem("9_cutcopypaste", 2., "Copy", "code_editor::Copy", always),
     BuiltinItem("9_cutcopypaste", 4., "Paste", "code_editor::Paste", writable),
+    BuiltinItem("9_cutcopypaste", 5., "Select Line", "code_editor::ExpandLineSelection", always),
+    BuiltinItem("9_cutcopypaste", 6., "Select All", "code_editor::SelectAll", always),
     BuiltinItem("z_commands", 1., "Command Palette", "code_editor::QuickCommand", always),
 ];
 

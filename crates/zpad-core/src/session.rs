@@ -32,6 +32,52 @@ pub struct Session {
     pub left: PaneState,
     #[serde(default)]
     pub right: PaneState,
+    /// Up to four independent panes, indexed by pane id (0..=3). Newer
+    /// sessions persist the nested split tree in `layout`; `left`/`right`
+    /// stay in sync for older readers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<PaneState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutNode>,
+}
+
+/// One node of the nested pane split tree. A leaf carries `pane`; a split
+/// carries `axis`, `ratio` and two children.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Box<LayoutNode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<Box<LayoutNode>>,
+}
+
+impl LayoutNode {
+    pub fn leaf(pane: u8) -> Self {
+        Self {
+            pane: Some(pane),
+            axis: None,
+            ratio: None,
+            first: None,
+            second: None,
+        }
+    }
+
+    pub fn split(axis: &str, ratio: f32, first: LayoutNode, second: LayoutNode) -> Self {
+        Self {
+            pane: None,
+            axis: Some(axis.to_string()),
+            ratio: Some(ratio),
+            first: Some(Box::new(first)),
+            second: Some(Box::new(second)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +130,8 @@ impl Default for Session {
             split_ratio: default_split_ratio(),
             left: PaneState::default(),
             right: PaneState::default(),
+            panes: Vec::new(),
+            layout: None,
         }
     }
 }
@@ -150,15 +198,36 @@ impl Session {
         } else {
             self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
         }
-        if self.active_pane > 1 {
+        if self.active_pane > 3 {
             self.active_pane = 0;
+        }
+        if self.panes.len() > 4 {
+            self.panes.truncate(4);
+        }
+        for pane in &mut self.panes {
+            Self::normalize_pane(pane);
+        }
+        if let Some(layout) = self.layout.take() {
+            let mut seen = Vec::new();
+            let cleaned = Self::normalize_layout(layout, &mut seen, 0);
+            if let Some(cleaned) = cleaned.filter(|_| !seen.is_empty()) {
+                self.layout = Some(cleaned);
+                if self.panes.len() < 4 {
+                    self.panes.resize_with(4, PaneState::default);
+                }
+            }
         }
         Self::normalize_pane(&mut self.left);
         Self::normalize_pane(&mut self.right);
         if !matches!(self.split.as_deref(), Some("horizontal" | "vertical")) {
             self.split = None;
         }
-        if self.right.tabs.is_empty() {
+        if self.layout.is_some() {
+            // Newer schema: `panes` and `layout` are authoritative; keep the
+            // legacy left/right mirrors normalized without resetting the
+            // saved active pane or collapsing splits here.
+            self.secondary = -1;
+        } else if self.right.tabs.is_empty() {
             // Older sessions stored one shared tab list and a `secondary`
             // index into it. They are still accepted: the app duplicates the
             // referenced tab into the right pane while restoring.
@@ -199,11 +268,102 @@ impl Session {
             pane.active = pane.tabs.len() as isize - 1;
         }
     }
+
+    fn normalize_layout(node: LayoutNode, seen: &mut Vec<u8>, depth: usize) -> Option<LayoutNode> {
+        if depth > 4 || seen.len() >= 4 {
+            return None;
+        }
+        if let Some(pane) = node.pane {
+            if pane > 3 || seen.contains(&pane) {
+                return None;
+            }
+            seen.push(pane);
+            return Some(LayoutNode::leaf(pane));
+        }
+        let axis = node.axis.as_deref()?;
+        if !matches!(axis, "horizontal" | "vertical") {
+            return None;
+        }
+        let first = Self::normalize_layout(*node.first?, seen, depth + 1)?;
+        let second = Self::normalize_layout(*node.second?, seen, depth + 1)?;
+        let ratio = node
+            .ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0 && *ratio < 1.0)
+            .unwrap_or(0.5)
+            .clamp(0.2, 0.8);
+        Some(LayoutNode::split(axis, ratio, first, second))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_trips_nested_four_pane_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session {
+            active_pane: 3,
+            panes: vec![
+                PaneState {
+                    tabs: vec![TabState {
+                        path: Some("/tmp/a.txt".into()),
+                        ..Default::default()
+                    }],
+                    active: 0,
+                },
+                PaneState::default(),
+                PaneState {
+                    tabs: vec![TabState {
+                        path: Some("/tmp/c.txt".into()),
+                        ..Default::default()
+                    }],
+                    active: 0,
+                },
+                PaneState {
+                    tabs: vec![TabState {
+                        path: Some("/tmp/d.txt".into()),
+                        ..Default::default()
+                    }],
+                    active: 0,
+                },
+            ],
+            layout: Some(LayoutNode::split(
+                "horizontal",
+                0.4,
+                LayoutNode::split("vertical", 0.5, LayoutNode::leaf(0), LayoutNode::leaf(2)),
+                LayoutNode::split("vertical", 0.5, LayoutNode::leaf(1), LayoutNode::leaf(3)),
+            )),
+            ..Session::default()
+        };
+        save(dir.path(), &session).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded.active_pane, 3);
+        assert_eq!(loaded.panes.len(), 4);
+        let layout = loaded.layout.unwrap();
+        assert_eq!(layout.axis.as_deref(), Some("horizontal"));
+        assert_eq!(layout.ratio, Some(0.4));
+        let first = layout.first.unwrap();
+        assert_eq!(first.first.unwrap().pane, Some(0));
+        assert_eq!(first.second.unwrap().pane, Some(2));
+        let second = layout.second.unwrap();
+        assert_eq!(second.second.unwrap().pane, Some(3));
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_layout_leaves() {
+        let mut session = Session {
+            layout: Some(LayoutNode::split(
+                "horizontal",
+                0.5,
+                LayoutNode::leaf(0),
+                LayoutNode::leaf(0),
+            )),
+            ..Session::default()
+        };
+        session.normalize();
+        assert!(session.layout.is_none());
+    }
 
     #[test]
     fn missing_file_is_default() {

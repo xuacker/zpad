@@ -1054,6 +1054,37 @@ pub fn cut(
     )
 }
 
+/// Cut the non-empty selections, keeping empty ones in place instead of
+/// treating them as whole-line cuts (as [`cut`] does for empty selections).
+/// Used for block selections, where a row shorter than the block can have an
+/// empty selection with nothing to delete.
+pub fn cut_non_empty(model: &impl CursorModel, cursors: &CursorCollection) -> EditOperation {
+    let model: &dyn CursorModel = model;
+    let mut selections = cursors.selections();
+    selections.sort_by_key(|s| (s.start(), s.end()));
+    if selections.iter().all(|s| s.is_empty()) {
+        return EditOperation::none(selections, EditOperationType::Other);
+    }
+    let commands: Commands = selections
+        .iter()
+        .map(|selection| {
+            if selection.is_empty() {
+                None
+            } else {
+                ReplaceCommand::boxed(selection.range(), "")
+            }
+        })
+        .collect();
+    execute_commands(
+        model,
+        &selections,
+        commands,
+        EditOperationType::Other,
+        true,
+        true,
+    )
+}
+
 /// The text to put on the clipboard for copy/cut (Monaco
 /// `ViewModel.getPlainTextToCopy` and `getDataToCopy`). Returns the text,
 /// whether it came from a single empty selection (a whole-line copy, to be

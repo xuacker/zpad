@@ -335,13 +335,20 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                     } else {
                         (text, 0)
                     };
-                    match file::save(&path, &text, encoding) {
-                        Ok(written) => SaveOutcome::Saved {
-                            written,
-                            line_count: file::line_count(&text),
-                            substituted,
-                        },
-                        Err(err) => SaveOutcome::Failed(err.to_string()),
+                    let readonly = std::fs::metadata(&path)
+                        .map(|meta| meta.permissions().readonly())
+                        .unwrap_or(false);
+                    if readonly {
+                        SaveOutcome::Failed("The file is read-only on disk".into())
+                    } else {
+                        match file::save(&path, &text, encoding) {
+                            Ok(written) => SaveOutcome::Saved {
+                                written,
+                                line_count: file::line_count(&text),
+                                substituted,
+                            },
+                            Err(err) => SaveOutcome::Failed(err.to_string()),
+                        }
                     }
                 };
                 let _ = reply.send_blocking(outcome);

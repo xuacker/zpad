@@ -151,7 +151,9 @@ fn finish_open(
     let stats = line_stats(&text);
     let line_count = stats.lines;
     let mixed_eol = stats.mixed();
-    let read_only = meta.len() > settings::max_file_bytes(large_file_mb) || line_count > MAX_LINES;
+    let read_only = meta.permissions().readonly()
+        || meta.len() > settings::max_file_bytes(large_file_mb)
+        || line_count > MAX_LINES;
     OpenedFile {
         path,
         text,
@@ -304,6 +306,18 @@ mod tests {
         let file = open(&path, 20).unwrap();
         assert_eq!(file.text, "changed\n");
         assert_eq!(file.encoding, Encoding::Utf8Bom);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_permissions_mark_opened_file_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.txt");
+        fs::write(&path, "data\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let opened = open(&path, 20).unwrap();
+        assert!(opened.read_only);
     }
 
     #[test]

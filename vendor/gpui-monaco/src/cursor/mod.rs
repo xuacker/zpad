@@ -58,7 +58,8 @@ pub(crate) use brackets::match_or_enclosing;
 pub use brackets::{enclosing_brackets, match_bracket, matching_bracket, next_bracket};
 pub use collection::{CursorCollection, SelectionStartKind, SingleCursorState};
 pub use column::{
-    ColumnSelectCommand, ColumnSelectData, column_select, column_select_between, column_select_to,
+    ColumnSelectCommand, ColumnSelectData, block_copy_rows, column_select, column_select_between,
+    column_select_to,
 };
 pub use comment::{CommentOptions, CommentsAt, LineCommentType, block_comment, line_comment};
 pub use composition::{CompositionOutcome, CompositionState, composition_end_with_language};
@@ -97,9 +98,9 @@ pub use transforms::{
     transpose_letters, trim_trailing_whitespace, trim_trailing_whitespace_with_language,
 };
 pub use typing::{
-    composition_type, copy_text, cut, delete_all_left, delete_inside_word, delete_left,
-    delete_right, delete_word, delete_word_left, delete_word_part, delete_word_right, line_break,
-    outdent, paste, tab, type_text, type_without_interceptors,
+    composition_type, copy_text, cut, cut_non_empty, delete_all_left, delete_inside_word,
+    delete_left, delete_right, delete_word, delete_word_left, delete_word_part, delete_word_right,
+    line_break, outdent, paste, tab, type_text, type_without_interceptors,
 };
 pub(crate) use word::word_at_position;
 pub use word::{WordNavigationType, move_word, word_at};

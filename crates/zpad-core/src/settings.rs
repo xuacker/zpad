@@ -183,6 +183,9 @@ pub struct Settings {
     /// Recently opened workspace folders, newest first.
     #[serde(default)]
     pub recent_dirs: Vec<String>,
+    /// Unix seconds for each recent path, used for relative timestamps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recent_times: BTreeMap<String, u64>,
     /// Recently executed search queries, newest first.
     #[serde(default)]
     pub search_history: Vec<String>,
@@ -262,6 +265,7 @@ impl Default for Settings {
             show_hidden: false,
             recent_files: Vec::new(),
             recent_dirs: Vec::new(),
+            recent_times: BTreeMap::new(),
             search_history: Vec::new(),
             replace_history: Vec::new(),
             restore_session: true,
@@ -462,24 +466,55 @@ impl Settings {
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         normalize_string_list(&mut self.recent_files, MAX_RECENT_FILES);
         normalize_string_list(&mut self.recent_dirs, MAX_RECENT_FILES.min(10));
+        self.recent_times
+            .retain(|path, _| self.recent_files.contains(path) || self.recent_dirs.contains(path));
         normalize_string_list(&mut self.search_history, MAX_SEARCH_HISTORY);
         normalize_string_list(&mut self.replace_history, MAX_REPLACE_HISTORY);
+    }
+
+    fn now_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
     }
 
     /// Moves `path` to the front of the recent-files list.
     pub fn record_recent(&mut self, path: &Path) {
         let path = path.display().to_string();
         self.recent_files.retain(|item| item != &path);
-        self.recent_files.insert(0, path);
+        self.recent_files.insert(0, path.clone());
         self.recent_files.truncate(MAX_RECENT_FILES);
+        self.recent_times.insert(path, Self::now_unix_secs());
     }
 
     /// Moves a workspace directory to the front of the recent-folders list.
     pub fn record_recent_dir(&mut self, path: &Path) {
         let path = path.display().to_string();
         self.recent_dirs.retain(|item| item != &path);
-        self.recent_dirs.insert(0, path);
+        self.recent_dirs.insert(0, path.clone());
         self.recent_dirs.truncate(MAX_RECENT_FILES.min(10));
+        self.recent_times.insert(path, Self::now_unix_secs());
+    }
+
+    pub fn recent_time(&self, path: &str) -> Option<u64> {
+        self.recent_times.get(path).copied()
+    }
+
+    pub fn remove_recent_file(&mut self, path: &str) {
+        self.recent_files.retain(|item| item != path);
+        self.recent_times.remove(path);
+    }
+
+    pub fn remove_recent_dir(&mut self, path: &str) {
+        self.recent_dirs.retain(|item| item != path);
+        self.recent_times.remove(path);
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recent_files.clear();
+        self.recent_dirs.clear();
+        self.recent_times.clear();
     }
 
     /// Moves `query` to the front of the search-history list.
@@ -644,6 +679,15 @@ mod tests {
         settings.record_recent(Path::new("/tmp/zpad-0.txt"));
         assert_eq!(settings.recent_files.first().unwrap(), "/tmp/zpad-0.txt");
         assert_eq!(settings.recent_files.len(), MAX_RECENT_FILES);
+        assert!(settings.recent_time("/tmp/zpad-0.txt").is_some());
+        settings.remove_recent_file("/tmp/zpad-0.txt");
+        assert!(
+            !settings
+                .recent_files
+                .iter()
+                .any(|item| item == "/tmp/zpad-0.txt")
+        );
+        assert!(settings.recent_time("/tmp/zpad-0.txt").is_none());
 
         for index in 0..(MAX_SEARCH_HISTORY + 3) {
             settings.record_search(&format!("query {index}"));

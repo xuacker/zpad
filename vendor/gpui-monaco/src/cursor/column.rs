@@ -7,7 +7,7 @@
 
 use super::{
     CursorCollection, CursorConfig, CursorModel, Position, SelectionStartKind, SingleCursorState,
-    last_row, validate_position,
+    last_row, strings, validate_position,
 };
 
 /// The rectangle of an ongoing column selection, in rows and visible
@@ -213,6 +213,64 @@ pub fn column_select_between(
             to_visible_column,
         },
     );
+}
+
+/// The rows of a column selection as a rectangular block: view lines
+/// `from_row..=to_row` top to bottom (even when dragged upward), taking the
+/// visible column range `min(from,to)..max(from,to)`. Every row has the same
+/// visible width: missing columns are padded with spaces, tabs and wide
+/// characters are measured in visible columns via
+/// [`strings::visible_column_from_column`] / [`strings::column_from_visible_column`],
+/// and a wide character split by a boundary follows
+/// `column_from_visible_column`'s nearest-boundary choice (so rows are padded
+/// to the widest result).
+pub fn block_copy_rows(
+    config: &CursorConfig,
+    model: &impl CursorModel,
+    data: ColumnSelectData,
+) -> Vec<String> {
+    let model: &dyn CursorModel = model;
+    let first_row = data.from_row.min(data.to_row);
+    let last_row = data.from_row.max(data.to_row);
+    let left = data.from_visible_column.min(data.to_visible_column);
+    let right = data.from_visible_column.max(data.to_visible_column);
+    let range_width = right.saturating_sub(left);
+    let tab_size = config.tab_size.max(1);
+    let line_count = model.line_count();
+    let mut pieces: Vec<(String, u32)> = Vec::with_capacity((last_row - first_row + 1) as usize);
+    for row in first_row..=last_row {
+        let content = if row < line_count {
+            model.line_content(row)
+        } else {
+            String::new()
+        };
+        let len = strings::utf16_len(&content);
+        let start = strings::column_from_visible_column(&content, left as i64, tab_size).min(len);
+        let end = strings::column_from_visible_column(&content, right as i64, tab_size).min(len);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let piece = strings::utf16_slice(&content, start, end);
+        let piece_len = strings::utf16_len(&piece);
+        let width = strings::visible_column_from_column(&piece, piece_len, tab_size);
+        pieces.push((piece, width));
+    }
+    let target_width = pieces
+        .iter()
+        .map(|(_, width)| *width)
+        .fold(range_width, u32::max);
+    pieces
+        .into_iter()
+        .map(|(piece, width)| {
+            let padding = target_width.saturating_sub(width) as usize;
+            let mut row = String::with_capacity(piece.len() + padding);
+            row.push_str(&piece);
+            row.extend(std::iter::repeat_n(' ', padding));
+            row
+        })
+        .collect()
 }
 
 /// Column selection with the mouse (Monaco `columnSelect`, Shift+Alt+drag).

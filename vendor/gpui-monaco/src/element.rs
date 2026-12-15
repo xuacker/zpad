@@ -52,6 +52,15 @@ pub(crate) struct LineLayout {
     /// Columns past `columns.end` that aren't drawn (Monaco
     /// `stopRenderingLineAfter`); they map to its end.
     pub overflow: u32,
+    /// Visible column width of the line's content, including the
+    /// continuation indent; tabs count to the next tab stop and wide
+    /// characters as two columns. Used for block selection geometry.
+    pub visible_columns: u32,
+    /// Boundaries where a character's visible width differs from its UTF-16
+    /// width, as `(visible_column, view_column)` pairs; empty when the two
+    /// columns coincide for every character. See
+    /// [`LineLayout::x_for_visible_column`].
+    visible_breaks: Vec<(u32, u32)>,
     /// X of the first column (continuation indent).
     pub indent_x: Pixels,
     pub shaped: ChunkedLine,
@@ -214,6 +223,47 @@ impl LineLayout {
     /// Width up to the end of the text on this line.
     pub fn width(&self) -> Pixels {
         self.indent_x + self.shaped.width
+    }
+
+    /// X of visible column `column` (0-based cells counted from the line's
+    /// left edge, with continuation indentation, tabs to tab stops and wide
+    /// characters as two columns). Past the end of the content the missing
+    /// columns use `em_width` from the line's end, so every row of a block
+    /// selection has the same rectangle width.
+    pub fn x_for_visible_column(
+        &self,
+        column: u32,
+        space_width: Pixels,
+        em_width: Pixels,
+    ) -> Pixels {
+        let indent = self.view_start;
+        if column < indent {
+            return space_width * column as f32;
+        }
+        if column >= self.visible_columns {
+            return self.width() + em_width * (column - self.visible_columns) as f32;
+        }
+        let breaks = &self.visible_breaks;
+        let next_ix = breaks.partition_point(|&(visible, _)| visible <= column);
+        if let Some(&(prev_visible, prev_view)) = next_ix.checked_sub(1).map(|ix| &breaks[ix]) {
+            if prev_visible == column {
+                return self.x_for_view_column(prev_view);
+            }
+            if let Some(&(next_visible, next_view)) = breaks.get(next_ix) {
+                let visible_delta = next_visible - prev_visible;
+                if visible_delta == next_view.saturating_sub(prev_view) {
+                    return self.x_for_view_column(prev_view + (column - prev_visible));
+                }
+                // Inside a tab or a wide character: interpolate between its
+                // cell edges, keeping the rectangle on the cell grid.
+                let start_x = self.x_for_view_column(prev_view);
+                let end_x = self.x_for_view_column(next_view);
+                let fraction = (column - prev_visible) as f32 / visible_delta as f32;
+                return start_x + (end_x - start_x) * fraction;
+            }
+            return self.x_for_view_column(prev_view + (column - prev_visible));
+        }
+        self.x_for_view_column(column)
     }
 
     /// Whether `point` displays on this line.
@@ -1267,6 +1317,54 @@ type Injected<'a> = (Range<usize>, &'a Injection, usize);
 /// (else `before` one), the text, and its decoration.
 pub(crate) type Injection = (u32, bool, InjectedText, Option<DecorationId>);
 
+/// Tracks the visible column of each view column while a view line's content
+/// is walked, recording only boundaries where a character's visible width
+/// differs from its UTF-16 width (tabs, wide characters, some emoji). This
+/// keeps block selection geometry cheap on ordinary monospace lines.
+struct VisibleColumnMap {
+    visible: u32,
+    view: u32,
+    breaks: Vec<(u32, u32)>,
+}
+
+impl VisibleColumnMap {
+    fn new(indent: u32) -> Self {
+        Self {
+            visible: indent,
+            view: indent,
+            breaks: Vec::new(),
+        }
+    }
+
+    fn push_char(&mut self, ch: char, tab_size: u32) {
+        let view_len = ch.len_utf16() as u32;
+        let width = if ch == '\t' {
+            tab_size - self.visible % tab_size
+        } else if crate::cursor::strings::is_full_width_character(ch as u32)
+            || crate::cursor::strings::is_emoji_imprecise(ch as u32)
+        {
+            2
+        } else {
+            1
+        };
+        if width != view_len {
+            let start = (self.visible, self.view);
+            if self.breaks.last() != Some(&start) {
+                self.breaks.push(start);
+            }
+            self.view += view_len;
+            self.visible += width;
+            let end = (self.visible, self.view);
+            if self.breaks.last() != Some(&end) {
+                self.breaks.push(end);
+            }
+        } else {
+            self.view += view_len;
+            self.visible += width;
+        }
+    }
+}
+
 /// Shapes one view line. `highlights` are styled spans in row-relative byte
 /// offsets, sorted and non-overlapping. `marked` is an IME composition range
 /// in UTF-16 columns of the row, drawn underlined 1px, with the IME's
@@ -1298,6 +1396,7 @@ pub(crate) fn layout_segment<'a>(
     // (row byte offset, display offset) for each char start.
     let mut char_starts = Vec::with_capacity(line.len());
     let mut visible_column = segment.start_visible_column as usize;
+    let mut visible_map = VisibleColumnMap::new(segment.indent);
     // (display range, injection, byte offset of the shown part in its
     // content) of injected text.
     let mut injected: Vec<Injected> = Vec::new();
@@ -1335,6 +1434,7 @@ pub(crate) fn layout_segment<'a>(
                          display: &mut String,
                          view_index: &mut Vec<usize>,
                          visible_column: &mut usize,
+                         visible_map: &mut VisibleColumnMap,
                          injected: &mut Vec<Injected<'a>>|
      -> usize {
         let position_before = display.len();
@@ -1379,6 +1479,7 @@ pub(crate) fn layout_segment<'a>(
                     view_index.push(display_start + byte);
                 }
                 *visible_column += char_visible_columns(ch, *visible_column, tab_size);
+                visible_map.push_char(ch, tab_size as u32);
             }
             display.push_str(&content[byte_from..byte_to]);
             injected.push((display_start..display.len(), injection, byte_from));
@@ -1402,11 +1503,13 @@ pub(crate) fn layout_segment<'a>(
                 &mut display,
                 &mut view_index,
                 &mut visible_column,
+                &mut visible_map,
                 &mut injected,
             )
         } else {
             display.len()
         };
+        visible_map.push_char(ch, tab_size as u32);
         column += ch.len_utf16() as u32;
         display_index.push(position);
         for _ in 1..ch.len_utf16() {
@@ -1449,6 +1552,7 @@ pub(crate) fn layout_segment<'a>(
         &mut display,
         &mut view_index,
         &mut visible_column,
+        &mut visible_map,
         &mut injected,
     );
     display_index.push(end_position);
@@ -1718,6 +1822,8 @@ pub(crate) fn layout_segment<'a>(
         columns: segment.columns.clone(),
         is_last_segment: segment.is_last_segment,
         overflow: segment.overflow,
+        visible_columns: visible_map.visible,
+        visible_breaks: visible_map.breaks,
         indent_x: metrics.space_width * segment.indent as f32,
         shaped,
         display_index,
@@ -2955,6 +3061,9 @@ pub(crate) struct EditorLayout {
     /// The selections in view positions (view line, view column; Monaco's
     /// view selections), as they're drawn.
     pub view_selections: Vec<Selection>,
+    /// Host block selection mode's rectangle, if it is on and a column
+    /// selection exists: view lines `from_row..=to_row` and visible columns.
+    pub block_selection: Option<crate::cursor::ColumnSelectData>,
     /// The rows and left edges of the `wordWrapIndicator` glyphs drawn (for
     /// tests).
     pub wrap_indicators: Vec<(u32, Pixels)>,
@@ -4310,6 +4419,13 @@ fn prepaint_editor(
         .iter()
         .map(|state| state.selection())
         .collect();
+    // Host block selection mode paints the column selection as one
+    // rectangle over all its view lines, including short ones.
+    let block_selection = if editor.block_selection_mode() {
+        editor.cursors.column_select_data()
+    } else {
+        None
+    };
     let cursor_views: Vec<PointUtf16> = view_selections.iter().map(|s| s.head).collect();
     let primary_view_line = cursor_views[0].row;
     if let Some(offset) = editor.pending_cursor_offset.take() {
@@ -5060,6 +5176,7 @@ fn prepaint_editor(
         line_number_labels: Vec::new(),
         cursors: (Vec::new(), false),
         view_selections: Vec::new(),
+        block_selection: None,
         wrap_indicators: Vec::new(),
         whitespace_marks: Vec::new(),
         line_highlights: Vec::new(),
@@ -6935,6 +7052,7 @@ fn prepaint_editor(
         cursor_style == CursorStyle::BlockOutline,
     );
     layout.view_selections = view_selections;
+    layout.block_selection = block_selection;
     layout.gutter_bars = gutter_bars.clone();
     // The render listed last frame's sticky lines for screen readers: list
     // these in the next one.
@@ -8222,6 +8340,34 @@ fn paint_cursors(state: &PrepaintState, window: &mut Window) {
     }
 }
 
+/// The x range (from the text's start) of the block selection on each laid
+/// out view line it covers, with one uniform visible-column range. Short
+/// lines are extended to the same rectangle with the cell advance.
+pub(crate) fn block_selection_rows<'a>(
+    layout: &'a EditorLayout,
+    data: crate::cursor::ColumnSelectData,
+) -> Vec<(Pixels, Pixels, &'a LineLayout)> {
+    let first_row = data.from_row.min(data.to_row);
+    let last_row = data.from_row.max(data.to_row);
+    let left = data.from_visible_column.min(data.to_visible_column);
+    let right = data.from_visible_column.max(data.to_visible_column);
+    if right <= left {
+        return Vec::new();
+    }
+    let space_width = layout.metrics.space_width;
+    let em_width = layout.metrics.em_width;
+    layout
+        .lines
+        .iter()
+        .filter(|line| (first_row..=last_row).contains(&line.view_line))
+        .map(|line| {
+            let from = line.x_for_visible_column(left, space_width, em_width);
+            let to = line.x_for_visible_column(right, space_width, em_width);
+            (from, to.max(from), line)
+        })
+        .collect()
+}
+
 /// The x range (from the text's start) of `selection`, in view positions,
 /// on each laid out view line it covers: Monaco's `SelectionsOverlay`
 /// visible ranges, extended by a character where it continues on the next
@@ -8283,14 +8429,23 @@ fn paint_selections(
     // Monaco `typicalHalfwidthCharacterWidth`, added where the selection
     // continues on the next model line.
     let eol_width = layout.metrics.em_width;
-    let multiple = selections.len() > 1;
+    let block = layout
+        .block_selection
+        .map(|data| block_selection_rows(layout, data));
+    let multiple = block.is_none() && selections.len() > 1;
     let radius = px(3.);
     let piece = px(ROUNDED_PIECE_WIDTH);
     // (bounds, corners) of every selection's rectangles, for the second
     // pass.
     let mut rects: Vec<(Bounds<Pixels>, Corners<Pixels>)> = Vec::new();
-    for selection in selections.iter().filter(|s| !s.is_empty()) {
-        let rows = selection_rows(layout, selection);
+    let groups = block.map(|rows| vec![rows]).unwrap_or_else(|| {
+        selections
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|selection| selection_rows(layout, selection))
+            .collect()
+    });
+    for rows in &groups {
         let styles = (rounded && !rows.is_empty()).then(|| {
             let spans: Vec<(f32, f32)> = rows
                 .iter()

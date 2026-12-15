@@ -2769,6 +2769,12 @@ impl CodeEditor {
             return Vec::new();
         };
         let origin = layout.text_origin_x();
+        if let Some(data) = layout.block_selection {
+            return crate::element::block_selection_rows(layout, data)
+                .into_iter()
+                .map(|(from, to, line)| (line.view_line, origin + from, origin + to))
+                .collect();
+        }
         layout
             .view_selections
             .iter()
@@ -4691,7 +4697,13 @@ impl CodeEditor {
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if self.write_selection_to_clipboard(true, cx) {
-            self.run_edit(cx, cursor::cut);
+            if self.block_selection_mode && self.cursors.column_select_data().is_some() {
+                // A block row shorter than the rectangle can be an empty
+                // selection: skip it rather than cutting its whole line.
+                self.run_edit(cx, |_, rope, cursors| cursor::cut_non_empty(rope, cursors));
+            } else {
+                self.run_edit(cx, cursor::cut);
+            }
         }
     }
 
@@ -4700,13 +4712,30 @@ impl CodeEditor {
         // Monaco `getPlainTextToCopy`: the model's line ending, or CRLF on
         // Windows.
         let eol = self.model.read(cx).line_ending();
-        let (text, is_from_empty_selection, per_cursor) = cursor::copy_text(
-            &config,
-            self.snapshot.rope(),
-            &self.cursors,
-            eol,
-            cfg!(windows),
-        );
+        let (text, is_from_empty_selection, per_cursor) = if self.block_selection_mode
+            && let Some(data) = self.cursors.column_select_data()
+        {
+            // A block selection copies a true rectangle: each selected view
+            // line contributes the same visible width, short lines padded
+            // with spaces (Monaco's column selection clamps per row).
+            let newline = if cfg!(windows) { "\r\n" } else { eol.as_str() };
+            let views = ViewCursorModel(&self.view_lines);
+            let rows = cursor::block_copy_rows(&config, &views, data);
+            let per_cursor = if rows.len() > 1 {
+                rows.clone()
+            } else {
+                Vec::new()
+            };
+            (rows.join(newline), false, per_cursor)
+        } else {
+            cursor::copy_text(
+                &config,
+                self.snapshot.rope(),
+                &self.cursors,
+                eol,
+                cfg!(windows),
+            )
+        };
         if text.is_empty() && !is_from_empty_selection {
             return false;
         }

@@ -84,6 +84,7 @@ pub fn forwarded_args(args: impl Iterator<Item = String>) -> Vec<String> {
             if arg
                 .strip_prefix('+')
                 .is_some_and(|line| !line.is_empty() && line.chars().all(|ch| ch.is_ascii_digit()))
+                || arg.starts_with("file://")
             {
                 return arg;
             }
@@ -95,4 +96,24 @@ pub fn forwarded_args(args: impl Iterator<Item = String>) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_args_keep_lines_and_file_urls() {
+        let args = forwarded_args(
+            ["+12", "file:///tmp/a%20b.md", "rel.txt", "folder"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "+12");
+        assert_eq!(args[1], "file:///tmp/a%20b.md");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(Path::new(&args[2]), cwd.join("rel.txt"));
+        assert_eq!(Path::new(&args[3]), cwd.join("folder"));
+    }
 }
