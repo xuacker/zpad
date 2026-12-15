@@ -3,8 +3,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::prelude::*;
@@ -123,14 +123,113 @@ const MAX_INVERT_MARKS: usize = 5_000;
 const MAX_MARK_RESULTS: usize = 2_000;
 const MAX_SEQUENCE_LINES: usize = 10_000;
 
-/// The concrete family for the editor. An empty setting means the app's
-/// built-in monospace choice.
-fn editor_font_family(settings: &Settings) -> String {
-    let family = settings.font_family.trim();
-    if family.is_empty() {
+/// Preferred monospace families for the editor, in order.
+const MONOSPACE_FAMILIES: &[&str] = &[
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font Mono",
+    "JetBrainsMonoNL Nerd Font Mono",
+    "Lilex",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Fira Code",
+    "IBM Plex Mono",
+    "Source Code Pro",
+    "Hack",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+    "Andale Mono",
+    "FreeMono",
+];
+
+struct EditorFonts {
+    available: Vec<String>,
+    default_family: String,
+}
+
+static EDITOR_FONTS: OnceLock<EditorFonts> = OnceLock::new();
+
+fn find_font_family<'a>(available: &'a [String], wanted: &str) -> Option<&'a str> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    available
+        .iter()
+        .find(|family| family.eq_ignore_ascii_case(wanted))
+        .map(String::as_str)
+}
+
+/// Chooses an installed monospace family. GPUI silently falls back to the
+/// proportional system UI font when a family is missing, which breaks column
+/// alignment and rectangular block selections.
+fn pick_editor_font(requested: &str, available: &[String]) -> String {
+    let requested = requested.trim();
+    if !requested.is_empty()
+        && let Some(actual) = find_font_family(available, requested)
+    {
+        return actual.to_string();
+    }
+    for candidate in MONOSPACE_FAMILIES {
+        if let Some(actual) = find_font_family(available, candidate) {
+            return actual.to_string();
+        }
+    }
+    if let Some(actual) = available.iter().find(|family| {
+        let lower = family.to_ascii_lowercase();
+        lower.contains("mono") && !lower.contains("propo")
+    }) {
+        return actual.clone();
+    }
+    if requested.is_empty() {
         DEFAULT_EDITOR_FONT.to_string()
     } else {
-        family.to_string()
+        requested.to_string()
+    }
+}
+
+/// Records the host's installed families once at startup so editor options can
+/// resolve "System Monospace" without an `App` context everywhere.
+fn init_editor_fonts(cx: &App, settings: &Settings) {
+    let mut available: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    available.sort_by_key(|name| name.to_ascii_lowercase());
+    available.dedup();
+    let default_family = pick_editor_font("", &available);
+    let configured = settings.font_family.trim();
+    if !configured.is_empty() && find_font_family(&available, configured).is_none() {
+        tracing::warn!(
+            configured,
+            using = %default_family,
+            "configured editor font is missing; using monospace fallback"
+        );
+    }
+    let _ = EDITOR_FONTS.set(EditorFonts {
+        available,
+        default_family,
+    });
+}
+
+/// The concrete family for the editor. An empty setting means the installed
+/// monospace fallback; a missing configured family falls back to it too.
+fn editor_font_family(settings: &Settings) -> String {
+    let requested = settings.font_family.trim();
+    if let Some(fonts) = EDITOR_FONTS.get() {
+        if let Some(actual) = find_font_family(&fonts.available, requested) {
+            return actual.to_string();
+        }
+        return fonts.default_family.clone();
+    }
+    if requested.is_empty() {
+        DEFAULT_EDITOR_FONT.to_string()
+    } else {
+        requested.to_string()
     }
 }
 
@@ -24719,6 +24818,7 @@ fn settings_overlay(
                                 .child("Soft wrap"),
                         )
                         .child(settings_choice(
+                            "setting-choice-soft-wrap",
                             if settings.soft_wrap { "On" } else { "Off" },
                             settings.soft_wrap,
                             accent,
@@ -24740,6 +24840,7 @@ fn settings_overlay(
                                 .child("Auto save"),
                         )
                         .child(settings_choice(
+                            "setting-choice-auto-save",
                             if settings.auto_save { "On" } else { "Off" },
                             settings.auto_save,
                             accent,
@@ -24776,6 +24877,7 @@ fn settings_overlay(
                                 .child("Line numbers"),
                         )
                         .child(settings_choice(
+                            "setting-choice-line-numbers",
                             line_numbers_label,
                             true,
                             accent,
@@ -24797,6 +24899,7 @@ fn settings_overlay(
                                 .child("Tab size"),
                         )
                         .child(settings_choice(
+                            "setting-choice-tab-size",
                             match settings.tab_size {
                                 2 => "2",
                                 8 => "8",
@@ -24822,6 +24925,7 @@ fn settings_overlay(
                                 .child("Indent with"),
                         )
                         .child(settings_choice(
+                            "setting-choice-indent-with",
                             if settings.use_tabs { "Tabs" } else { "Spaces" },
                             settings.use_tabs,
                             accent,
@@ -24846,6 +24950,7 @@ fn settings_overlay(
                                 .child("Indent detection"),
                         )
                         .child(settings_choice(
+                            "setting-choice-indent-detection",
                             if settings.indent_detect { "On" } else { "Off" },
                             settings.indent_detect,
                             accent,
@@ -24870,6 +24975,7 @@ fn settings_overlay(
                                 .child("Indent guides"),
                         )
                         .child(settings_choice(
+                            "setting-choice-indent-guides",
                             if settings.show_guides { "On" } else { "Off" },
                             settings.show_guides,
                             accent,
@@ -24894,6 +25000,7 @@ fn settings_overlay(
                                 .child("Sticky scroll"),
                         )
                         .child(settings_choice(
+                            "setting-choice-sticky-scroll",
                             if settings.sticky_scroll { "On" } else { "Off" },
                             settings.sticky_scroll,
                             accent,
@@ -24915,6 +25022,7 @@ fn settings_overlay(
                                 .child("Word autocomplete"),
                         )
                         .child(settings_choice(
+                            "setting-choice-word-completion",
                             if settings.word_completion { "On" } else { "Off" },
                             settings.word_completion,
                             accent,
@@ -24939,6 +25047,7 @@ fn settings_overlay(
                                 .child("Tab completion"),
                         )
                         .child(settings_choice(
+                            "setting-choice-tab-completion",
                             if settings.tab_completion { "On" } else { "Off" },
                             settings.tab_completion,
                             accent,
@@ -24963,6 +25072,7 @@ fn settings_overlay(
                                 .child("Ctrl/Cmd-click multi-cursor"),
                         )
                         .child(settings_choice(
+                            "setting-choice-multi-cursor",
                             if settings.ctrl_click_multi_cursor {
                                 "On"
                             } else {
@@ -24992,6 +25102,7 @@ fn settings_overlay(
                                 .child("Column selection mode"),
                         )
                         .child(settings_choice(
+                            "setting-choice-column-selection",
                             if settings.column_selection { "On" } else { "Off" },
                             settings.column_selection,
                             accent,
@@ -25016,6 +25127,7 @@ fn settings_overlay(
                                 .child("Minimap"),
                         )
                         .child(settings_choice(
+                            "setting-choice-minimap",
                             if settings.show_minimap { "On" } else { "Off" },
                             settings.show_minimap,
                             accent,
@@ -25040,6 +25152,7 @@ fn settings_overlay(
                                 .child("Whitespace"),
                         )
                         .child(settings_choice(
+                            "setting-choice-whitespace",
                             whitespace_label,
                             settings.whitespace != "selection",
                             accent,
@@ -25061,6 +25174,7 @@ fn settings_overlay(
                                 .child("Highlight invisible characters"),
                         )
                         .child(settings_choice(
+                            "setting-choice-invisible-characters",
                             if settings.highlight_invisible {
                                 "On"
                             } else {
@@ -25090,6 +25204,7 @@ fn settings_overlay(
                                 .child("Auto close brackets"),
                         )
                         .child(settings_choice(
+                            "setting-choice-auto-close",
                             if settings.auto_close { "On" } else { "Off" },
                             settings.auto_close,
                             accent,
@@ -25118,6 +25233,7 @@ fn settings_overlay(
                                 .flex()
                                 .gap(px(4.))
                                 .child(settings_choice(
+                                    "setting-choice-line-ending-lf",
                                     "LF",
                                     settings.default_line_ending != "\r\n",
                                     accent,
@@ -25126,6 +25242,7 @@ fn settings_overlay(
                                     |this, cx| this.set_default_line_ending("\n", cx),
                                 ))
                                 .child(settings_choice(
+                                    "setting-choice-line-ending-crlf",
                                     "CRLF",
                                     settings.default_line_ending == "\r\n",
                                     accent,
@@ -25134,6 +25251,7 @@ fn settings_overlay(
                                     |this, cx| this.set_default_line_ending("\r\n", cx),
                                 ))
                                 .child(settings_choice(
+                                    "setting-choice-line-ending-cr",
                                     "CR",
                                     settings.default_line_ending == "\r",
                                     accent,
@@ -25156,6 +25274,7 @@ fn settings_overlay(
                                 .child("Show hidden files"),
                         )
                         .child(settings_choice(
+                            "setting-choice-hidden-files",
                             if settings.show_hidden { "On" } else { "Off" },
                             settings.show_hidden,
                             accent,
@@ -25177,6 +25296,7 @@ fn settings_overlay(
                                 .child("Preview tabs"),
                         )
                         .child(settings_choice(
+                            "setting-choice-preview-tabs",
                             if settings.preview_tabs { "On" } else { "Off" },
                             settings.preview_tabs,
                             accent,
@@ -25202,6 +25322,7 @@ fn settings_overlay(
                                 .child("Restore session"),
                         )
                         .child(settings_choice(
+                            "setting-choice-restore-session",
                             if settings.restore_session { "On" } else { "Off" },
                             settings.restore_session,
                             accent,
@@ -25227,6 +25348,7 @@ fn settings_overlay(
                                 .child("Keep unsaved drafts"),
                         )
                         .child(settings_choice(
+                            "setting-choice-keep-drafts",
                             if settings.keep_unsaved { "On" } else { "Off" },
                             settings.keep_unsaved,
                             accent,
@@ -25252,6 +25374,7 @@ fn settings_overlay(
                                 .child("Confirm on close"),
                         )
                         .child(settings_choice(
+                            "setting-choice-confirm-close",
                             if settings.confirm_close { "On" } else { "Off" },
                             settings.confirm_close,
                             accent,
@@ -25532,6 +25655,7 @@ fn default_encoding_picker(
 }
 
 fn settings_choice(
+    key: &'static str,
     label: &'static str,
     active: bool,
     accent: u32,
@@ -25540,7 +25664,7 @@ fn settings_choice(
     action: impl Fn(&mut ZPad, &mut Context<ZPad>) + 'static,
 ) -> impl IntoElement {
     div()
-        .id(label)
+        .id(key)
         .px(px(10.))
         .py(px(4.))
         .rounded(px(5.))
@@ -25700,6 +25824,7 @@ fn main() {
             "application run"
         );
         gpui_monaco::init(cx);
+        init_editor_fonts(cx, &settings);
         tracing::info!(
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
             "monaco initialized"
@@ -26161,6 +26286,50 @@ mod tests {
             .collect();
         assert_eq!(paths, vec![root.join("keep.rs")]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn editor_font_resolution_avoids_proportional_fallback() {
+        let available = vec![
+            "Noto Sans".to_string(),
+            "JetBrainsMono Nerd Font Mono".to_string(),
+            "DejaVu Sans Mono".to_string(),
+        ];
+        assert_eq!(
+            pick_editor_font("", &available),
+            "JetBrainsMono Nerd Font Mono"
+        );
+        assert_eq!(
+            pick_editor_font("DejaVu Sans Mono", &available),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(
+            pick_editor_font("dejavu sans mono", &available),
+            "DejaVu Sans Mono"
+        );
+        // A configured family that is not installed must land on an installed
+        // monospace family, never on the proportional system UI fallback.
+        assert_eq!(
+            pick_editor_font("JetBrains Mono", &available),
+            "JetBrainsMono Nerd Font Mono"
+        );
+        // Generic family scan still prefers a mono face over proportional ones.
+        let generic = vec![
+            "Noto Sans".to_string(),
+            "FantasqueSansM Nerd Font Mono".to_string(),
+            "JetBrainsMono Nerd Font Propo".to_string(),
+        ];
+        assert_eq!(
+            pick_editor_font("", &generic),
+            "FantasqueSansM Nerd Font Mono"
+        );
+        // No monospace candidate installed: keep the built-in default.
+        assert_eq!(
+            pick_editor_font("", &["Noto Sans".to_string()]),
+            DEFAULT_EDITOR_FONT
+        );
+        let both = vec!["JetBrains Mono".to_string(), "DejaVu Sans Mono".to_string()];
+        assert_eq!(pick_editor_font("", &both), "JetBrains Mono");
     }
 
     #[test]

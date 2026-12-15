@@ -736,6 +736,31 @@ the wheel reaches the palette list only. While the palette is open the global
 Ctrl+wheel font zoom and Shift+wheel large-file horizontal scroll are skipped
 as well, because those capture-phase handlers are position-independent.
 
+## Editor font resolution and rectangular block selection (2026-12-15)
+
+An empty `font_family` means "System Monospace", but ZPad unconditionally
+passed the hard-coded `JetBrains Mono` family to GPUI. On hosts without that
+exact family, GPUI silently falls back to the proportional system UI font
+(Noto Sans here). Every glyph then has a different advance, so the same
+character columns render at different x positions on each line and a block
+selection, and the block copy pasted into the editor, looked jagged.
+Startup now records the installed families once and resolves an empty or
+missing configured family to the first installed monospace candidate
+(JetBrains Mono, its Nerd Font Mono variants, Lilex, Cascadia Mono, DejaVu
+Sans Mono, Liberation Mono, ...). Block selections on monospace text now
+render as a strict rectangle with identical x extents on every row.
+
+## Settings toggle clicks (2026-12-15)
+
+Every settings On/Off pill used its visible text as its GPUI element id, so
+all "On" pills shared one global element id and all "Off" pills shared
+another. GPUI keeps click state (`pending_mouse_down`) per global element id;
+on mouse-up the capture pass of the first painted button sharing the id clears
+the shared pending click before the clicked button's turn, so only the first
+"On" and first "Off" pills responded. `settings_choice` now takes a unique
+static id key for every row, restoring all On/Off and cycle settings pills
+(including rows clicked after scrolling).
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
