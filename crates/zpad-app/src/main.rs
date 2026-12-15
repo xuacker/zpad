@@ -1,4 +1,5 @@
 use async_channel::Receiver;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -104,7 +105,8 @@ fn process_rss_kb() -> Option<u64> {
 const TOOLBAR_HEIGHT: f32 = 45.;
 const TAB_BAR_HEIGHT: f32 = 34.;
 const STATUS_BAR_HEIGHT: f32 = 26.;
-const DEFAULT_EDITOR_FONT: &str = "JetBrains Mono";
+const DEFAULT_EDITOR_FONT: &str = "Atkinson Hyperlegible Mono";
+const DEFAULT_UI_FONT: &str = "Atkinson Hyperlegible Next";
 /// Largest encoded large file ZPad will transcode to UTF-8 for the mmap view.
 const LARGE_ENCODED_MAX_BYTES: u64 = 1 << 30;
 /// Disk budget for cached UTF-8 conversions of large encoded files.
@@ -125,6 +127,7 @@ const MAX_SEQUENCE_LINES: usize = 10_000;
 
 /// Preferred monospace families for the editor, in order.
 const MONOSPACE_FAMILIES: &[&str] = &[
+    "Atkinson Hyperlegible Mono",
     "JetBrains Mono",
     "JetBrainsMono Nerd Font Mono",
     "JetBrainsMonoNL Nerd Font Mono",
@@ -189,6 +192,42 @@ fn pick_editor_font(requested: &str, available: &[String]) -> String {
     }
 }
 
+/// Registers the OFL-licensed Atkinson Hyperlegible fonts shipped in
+/// `assets/fonts`. Bundling a real monospace family guarantees block
+/// selection columns align even on hosts with no monospace fonts installed;
+/// the companion UI face keeps chrome typography consistent.
+fn register_bundled_fonts(cx: &App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleMono-Regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleMono-Medium.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleMono-SemiBold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleMono-Bold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleNext-Medium.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/AtkinsonHyperlegibleNext-Bold.ttf"
+        )),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(%err, "failed to register bundled fonts");
+    }
+}
+
 /// Records the host's installed families once at startup so editor options can
 /// resolve "System Monospace" without an `App` context everywhere.
 fn init_editor_fonts(cx: &App, settings: &Settings) {
@@ -210,6 +249,11 @@ fn init_editor_fonts(cx: &App, settings: &Settings) {
             "configured editor font is missing; using monospace fallback"
         );
     }
+    tracing::info!(
+        editor_font = %default_family,
+        ui_font = DEFAULT_UI_FONT,
+        "editor fonts ready"
+    );
     let _ = EDITOR_FONTS.set(EditorFonts {
         available,
         default_family,
@@ -230,6 +274,150 @@ fn editor_font_family(settings: &Settings) -> String {
         DEFAULT_EDITOR_FONT.to_string()
     } else {
         requested.to_string()
+    }
+}
+
+/// A screen-space rectangle in logical pixels used to validate persisted
+/// window bounds against the connected displays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl WindowRect {
+    fn from_pixels(bounds: gpui::Bounds<gpui::Pixels>) -> Self {
+        Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        }
+    }
+
+    fn to_pixels(self) -> gpui::Bounds<gpui::Pixels> {
+        gpui::Bounds::new(
+            gpui::point(gpui::px(self.x), gpui::px(self.y)),
+            gpui::size(gpui::px(self.width), gpui::px(self.height)),
+        )
+    }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    fn center(self) -> (f32, f32) {
+        (self.x + self.width / 2., self.y + self.height / 2.)
+    }
+}
+
+/// Resolves persisted window bounds against the displays that exist now.
+/// Bounds whose center is off every display (a monitor was removed or the
+/// saved position is far off-screen) are centered on the primary display;
+/// otherwise the window is clamped into that display's visible work area.
+fn resolve_window_rect(
+    state: &settings::WindowState,
+    displays: &[WindowRect],
+    primary: WindowRect,
+) -> Option<WindowRect> {
+    let fit = |width: f32, height: f32, display: WindowRect| -> (f32, f32) {
+        (
+            width.clamp(settings::MIN_WINDOW_WIDTH.min(display.width), display.width),
+            height.clamp(
+                settings::MIN_WINDOW_HEIGHT.min(display.height),
+                display.height,
+            ),
+        )
+    };
+    if displays.is_empty() {
+        if !state.has_geometry() {
+            return None;
+        }
+        let mut normalized = state.clone();
+        normalized.normalize();
+        if !normalized.has_geometry() {
+            return None;
+        }
+        return Some(WindowRect {
+            x: normalized.x.unwrap_or(primary.x),
+            y: normalized.y.unwrap_or(primary.y),
+            width: normalized.width.unwrap_or(settings::DEFAULT_WINDOW_WIDTH),
+            height: normalized.height.unwrap_or(settings::DEFAULT_WINDOW_HEIGHT),
+        });
+    }
+    if state.has_geometry() {
+        let saved = WindowRect {
+            x: state.x.unwrap_or(0.),
+            y: state.y.unwrap_or(0.),
+            width: state.width.unwrap_or(settings::DEFAULT_WINDOW_WIDTH),
+            height: state.height.unwrap_or(settings::DEFAULT_WINDOW_HEIGHT),
+        };
+        let (center_x, center_y) = saved.center();
+        if let Some(display) = displays
+            .iter()
+            .copied()
+            .find(|display| display.contains(center_x, center_y))
+        {
+            let (width, height) = fit(saved.width, saved.height, display);
+            let max_x = display.x + (display.width - width).max(0.);
+            let max_y = display.y + (display.height - height).max(0.);
+            return Some(WindowRect {
+                x: saved.x.clamp(display.x, max_x),
+                y: saved.y.clamp(display.y, max_y),
+                width,
+                height,
+            });
+        }
+    }
+    let (width, height) = fit(
+        state.width.unwrap_or(settings::DEFAULT_WINDOW_WIDTH),
+        state.height.unwrap_or(settings::DEFAULT_WINDOW_HEIGHT),
+        primary,
+    );
+    Some(WindowRect {
+        x: primary.x + (primary.width - width) / 2.,
+        y: primary.y + (primary.height - height) / 2.,
+        width,
+        height,
+    })
+}
+
+/// Initial bounds for the main window, preferring saved geometry clamped to
+/// the current displays and falling back to a centered 1200x800 window.
+fn restored_window_bounds(settings: &Settings, cx: &App) -> gpui::WindowBounds {
+    let display_bounds: Vec<gpui::Bounds<gpui::Pixels>> = cx
+        .displays()
+        .into_iter()
+        .map(|display| display.visible_bounds())
+        .collect();
+    let displays: Vec<WindowRect> = display_bounds
+        .iter()
+        .copied()
+        .map(WindowRect::from_pixels)
+        .collect();
+    let primary = cx
+        .primary_display()
+        .map(|display| WindowRect::from_pixels(display.visible_bounds()))
+        .or_else(|| displays.first().copied());
+    let resolved =
+        primary.and_then(|primary| resolve_window_rect(&settings.window, &displays, primary));
+    let bounds = match resolved {
+        Some(rect) => rect.to_pixels(),
+        None => gpui::Bounds::centered(
+            None,
+            gpui::size(
+                gpui::px(settings::DEFAULT_WINDOW_WIDTH),
+                gpui::px(settings::DEFAULT_WINDOW_HEIGHT),
+            ),
+            cx,
+        ),
+    };
+    if settings.window.maximized && settings.window.has_geometry() {
+        gpui::WindowBounds::Maximized(bounds)
+    } else {
+        gpui::WindowBounds::Windowed(bounds)
     }
 }
 
@@ -2140,6 +2328,9 @@ struct ZPad {
     pending_instance_paths: Vec<String>,
     languages_requested: bool,
     first_frame_logged: bool,
+    saved_flash_until: Option<Instant>,
+    window_state_dirty: bool,
+    window_state_persisted_at: Instant,
 }
 
 impl ZPad {
@@ -2389,6 +2580,9 @@ impl ZPad {
             pending_instance_paths: Vec::new(),
             languages_requested: false,
             first_frame_logged: false,
+            saved_flash_until: None,
+            window_state_dirty: false,
+            window_state_persisted_at: Instant::now(),
         };
 
         if let Some(root) = this.workspace.clone() {
@@ -2649,6 +2843,32 @@ impl ZPad {
         self.active_tab().and_then(|tab| tab.editor.clone())
     }
 
+    /// One-based cursor position shown in the status bar for documents that
+    /// have a navigable cursor (editable text and Qem). Large mmap views and
+    /// hex rows keep their offset/selection in the status text instead.
+    fn active_cursor_position(&self, cx: &App) -> Option<(u32, u32)> {
+        let doc = self.active_doc()?;
+        if doc.is_pending() || doc.is_deferred() {
+            return None;
+        }
+        if let Some(qem) = doc.qem() {
+            let qem = qem.borrow();
+            let cursor = qem.cursor();
+            return Some((
+                u32::try_from(cursor.line0() + 1).unwrap_or(u32::MAX),
+                u32::try_from(cursor.col0() + 1).unwrap_or(u32::MAX),
+            ));
+        }
+        if doc.model().is_some() {
+            let editor = self.active_editor()?;
+            let selections = editor.read(cx).selections();
+            return selections
+                .first()
+                .map(|selection| selection.head.to_monaco());
+        }
+        None
+    }
+
     fn active_status(&self, cx: &App) -> String {
         let Some(doc) = self.active_doc() else {
             return "ZPad".into();
@@ -2698,16 +2918,13 @@ impl ZPad {
         }
         if let Some(qem) = doc.qem() {
             let qem = qem.borrow();
-            let cursor = qem.cursor();
             return format!(
-                "{} · Qem huge · {} · Ln {}, Col {} · {} lines · {} bytes{}{}",
+                "{} · Qem huge · {} · {} lines · {} bytes{}{}",
                 doc.path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| self.doc_name(doc)),
                 qem.encoding_label(),
-                cursor.line0() + 1,
-                cursor.col0() + 1,
                 qem.row_count(),
                 doc.size,
                 if qem.is_dirty() { " · unsaved" } else { "" },
@@ -2734,19 +2951,17 @@ impl ZPad {
             return "ZPad".into();
         };
         let model = model.read(cx);
-        let (line, column, selected) = self
+        let selected = self
             .active_editor()
             .map(|editor| {
-                let editor = editor.read(cx);
-                let selections = editor.selections();
-                let head = selections
-                    .first()
-                    .map(|s| s.head.to_monaco())
-                    .unwrap_or((1, 1));
-                let selected = selections.iter().filter(|s| !s.is_empty()).count();
-                (head.0, head.1, selected)
+                editor
+                    .read(cx)
+                    .selections()
+                    .iter()
+                    .filter(|selection| !selection.is_empty())
+                    .count()
             })
-            .unwrap_or((1, 1, 0));
+            .unwrap_or(0);
         let (line_count, size) = if doc.size <= 1 << 20 {
             let text = model.text();
             (file::line_count(&text), text.len() as u64)
@@ -2754,14 +2969,12 @@ impl ZPad {
             (doc.line_count, doc.size)
         };
         format!(
-            "{}{} · Ln {}, Col {}{} · {} lines · {} bytes{}",
+            "{}{}{} · {} lines · {} bytes{}",
             self.block_status_label(cx),
             doc.path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| self.doc_name(doc)),
-            line,
-            column,
             if selected > 0 {
                 format!(" · {selected} selected")
             } else {
@@ -3294,6 +3507,9 @@ impl ZPad {
                 } else {
                     format!("Auto-saved {path} (newer edits pending)")
                 };
+                if clean {
+                    self.flash_saved(cx);
+                }
             }
             persist::AutosaveOutcome::Conflict => {
                 self.docs[index].autosave_conflict = true;
@@ -4611,6 +4827,7 @@ impl ZPad {
                 self.settings.record_recent(&path);
                 self.persist.settings(&self.settings);
                 self.save_session(cx);
+                self.flash_saved(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -5058,6 +5275,9 @@ impl ZPad {
                     format!("{verb} {} · newer edits pending", path.display())
                 };
                 self.save_session(cx);
+                if clean {
+                    self.flash_saved(cx);
+                }
                 let is_active = self.active_doc().is_some_and(|doc| doc.id == doc_id);
                 if is_active {
                     window.set_window_title(&format!(
@@ -6490,6 +6710,15 @@ impl ZPad {
             });
         }
         cx.notify();
+    }
+
+    fn toggle_line_numbers_visible(&mut self, cx: &mut Context<Self>) {
+        self.settings.line_numbers = if self.settings.line_numbers == "off" {
+            "absolute".into()
+        } else {
+            "off".into()
+        };
+        self.editor_preferences_changed(cx);
     }
 
     fn cycle_line_numbers(&mut self, cx: &mut Context<Self>) {
@@ -11136,6 +11365,7 @@ impl ZPad {
                 self.persist.settings(&self.settings);
                 self.status = format!("Saved {}", path.display());
                 self.save_session(cx);
+                self.flash_saved(cx);
             }
             Err(err) => self.status = err,
         }
@@ -15821,6 +16051,59 @@ impl ZPad {
         self.persist.session(&self.session_state(cx));
     }
 
+    /// Records the window's current geometry and maximized state into
+    /// settings. Rendering calls this cheaply; disk writes are throttled and
+    /// a final forced write runs when the window closes or loses focus.
+    fn sync_window_state(&mut self, window: &Window, force_persist: bool, _cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            gpui::WindowBounds::Windowed(bounds) => (bounds, false),
+            gpui::WindowBounds::Maximized(bounds) => (bounds, true),
+            gpui::WindowBounds::Fullscreen(bounds) => (bounds, self.settings.window.maximized),
+        };
+        let mut next = settings::WindowState {
+            x: Some(f32::from(bounds.origin.x)),
+            y: Some(f32::from(bounds.origin.y)),
+            width: Some(f32::from(bounds.size.width)),
+            height: Some(f32::from(bounds.size.height)),
+            maximized,
+        };
+        next.normalize();
+        if !next.has_geometry() {
+            return;
+        }
+        if self.settings.window != next {
+            self.settings.window = next;
+            self.window_state_dirty = true;
+        }
+        let interval = Duration::from_millis(750);
+        if (force_persist && self.window_state_dirty)
+            || (self.window_state_dirty && self.window_state_persisted_at.elapsed() >= interval)
+        {
+            self.persist.settings(&self.settings);
+            self.window_state_dirty = false;
+            self.window_state_persisted_at = Instant::now();
+        }
+    }
+
+    /// Shows the transient "Saved" badge in the status bar.
+    fn flash_saved(&mut self, cx: &mut Context<Self>) {
+        let until = Instant::now() + Duration::from_millis(1600);
+        self.saved_flash_until = Some(until);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.saved_flash_until == Some(until) {
+                    this.saved_flash_until = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn save_named_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("ZPad session", &["zpad-session", "json"])
@@ -16134,6 +16417,7 @@ impl Render for ZPad {
                 );
             });
         }
+        self.sync_window_state(window, false, cx);
         if self.startup_gate {
             // Opens queued during construction (session restore and CLI
             // files) start after the first presented frame, so decoding does
@@ -16482,7 +16766,7 @@ impl Render for ZPad {
                 t.background
             }))
             .text_color(rgba(t.text))
-            .font_family("Inter")
+            .font_family(DEFAULT_UI_FONT)
             .child(
                 div()
                     .h(px(TOOLBAR_HEIGHT))
@@ -16857,82 +17141,209 @@ impl Render for ZPad {
                         }
                     }),
             )
-            .child(
+            .child({
+                let status_bar_width = f32::from(window.viewport_size().width);
+                let status_visibility = status_bar_visibility(status_bar_width);
+                let active_cursor = self.active_cursor_position(cx);
+                let saved_flash = self
+                    .saved_flash_until
+                    .is_some_and(|until| Instant::now() < until);
+                let preview_active = self.active_tab().is_some_and(|tab| tab.preview);
+                let mut left = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden();
+                if let Some((line, column)) = active_cursor {
+                    left = left.child(status_button(
+                        "status-goto",
+                        format!("Ln {line}, Col {column}"),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| {
+                            this.begin_prompt(PromptKind::GotoLine, String::new(), cx);
+                        },
+                    ));
+                }
+                if saved_flash {
+                    left = left.child(
+                        div()
+                            .id("status-saved")
+                            .h(px(18.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .text_color(rgba(t.accent))
+                            .child("Saved"),
+                    );
+                }
+                left = left.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(status),
+                );
+                let mut right = div().flex().items_center().gap(px(6.)).flex_shrink_0();
+                if status_visibility.font {
+                    right = right.child(status_button(
+                        "status-font-smaller",
+                        "A−".into(),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.change_font_size(-1.0, cx),
+                    ));
+                    right = right
+                        .child(format!("{:.0}px", self.settings.font_size))
+                        .child(status_button(
+                            "status-font-larger",
+                            "A+".into(),
+                            t.surface_hover,
+                            t.muted,
+                            t.text,
+                            cx,
+                            |this, cx| this.change_font_size(1.0, cx),
+                        ))
+                        .child(div().w(px(1.)).h(px(14.)).bg(rgba(t.border)));
+                }
+                let indent_label = format!(
+                    "{}: {}",
+                    if self.settings.use_tabs {
+                        "Tabs"
+                    } else {
+                        "Spaces"
+                    },
+                    self.settings.tab_size
+                );
+                right = right
+                    .child(status_button(
+                        "status-spaces",
+                        indent_label,
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.cycle_tab_size(cx),
+                    ))
+                    .child(div().w(px(1.)).h(px(14.)).bg(rgba(t.border)))
+                    .child(status_toggle(
+                        "status-wrap",
+                        "Wrap",
+                        self.settings.soft_wrap,
+                        t.surface_hover,
+                        t.accent,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.toggle_soft_wrap(cx),
+                    ))
+                    .child(status_toggle(
+                        "status-numbers",
+                        "Numbers",
+                        self.settings.line_numbers != "off",
+                        t.surface_hover,
+                        t.accent,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.toggle_line_numbers_visible(cx),
+                    ))
+                    .child(status_toggle(
+                        "status-preview",
+                        "Preview",
+                        preview_active,
+                        t.surface_hover,
+                        t.accent,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.toggle_preview(cx),
+                    ))
+                    .child(status_toggle(
+                        "status-autosave",
+                        "Autosave",
+                        self.settings.auto_save,
+                        t.surface_hover,
+                        t.accent,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, cx| this.toggle_auto_save(cx),
+                    ))
+                    .child(div().w(px(1.)).h(px(14.)).bg(rgba(t.border)));
+                if status_visibility.language
+                    && let Some(language) = active_language.clone()
+                {
+                    right = right.child(status_button(
+                        "status-language",
+                        format!("{language} ▾"),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, _cx| {
+                            this.show_language_menu = !this.show_language_menu;
+                            this.show_encoding_menu = false;
+                            this.show_eol_menu = false;
+                        },
+                    ));
+                }
+                if let Some(encoding) = active_encoding {
+                    right = right.child(status_button(
+                        "status-encoding",
+                        encoding.label().to_string(),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, _cx| {
+                            this.show_encoding_menu = !this.show_encoding_menu;
+                        },
+                    ));
+                }
+                if let Some(ending) = active_line_ending {
+                    right = right.child(status_button(
+                        "status-eol",
+                        format!("{} ▾", line_ending_label(ending)),
+                        t.surface_hover,
+                        t.muted,
+                        t.text,
+                        cx,
+                        |this, _cx| {
+                            this.show_eol_menu = !this.show_eol_menu;
+                            this.show_encoding_menu = false;
+                        },
+                    ));
+                }
+                if status_visibility.version {
+                    right = right.child(
+                        div()
+                            .flex_shrink_0()
+                            .child(format!("v{version} · {startup_ms} ms")),
+                    );
+                }
                 div()
                     .h(px(STATUS_BAR_HEIGHT))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .px(px(10.))
                     .bg(rgba(t.surface))
                     .border_t(px(1.))
                     .border_color(rgba(t.border))
                     .text_size(px(11.))
                     .text_color(rgba(t.muted))
-                    .child(status)
-                    .child(div().flex_1())
-                    .when_some(active_language.clone(), |bar, language| {
-                        bar.child(
-                            div()
-                                .id("status-language")
-                                .h(px(18.))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_color(rgba(t.text))
-                                .hover(move |style| style.bg(rgba(t.surface_hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_language_menu = !this.show_language_menu;
-                                    this.show_encoding_menu = false;
-                                    this.show_eol_menu = false;
-                                    cx.notify();
-                                }))
-                                .child(format!("{language} ▾")),
-                        )
-                    })
-                    .when_some(active_encoding, |bar, encoding| {
-                        bar.child(
-                            div()
-                                .id("status-encoding")
-                                .h(px(18.))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_color(rgba(t.text))
-                                .hover(move |style| style.bg(rgba(t.surface_hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_encoding_menu = !this.show_encoding_menu;
-                                    cx.notify();
-                                }))
-                                .child(encoding.label()),
-                        )
-                    })
-                    .when_some(active_line_ending, |bar, ending| {
-                        bar.child(
-                            div()
-                                .id("status-eol")
-                                .h(px(18.))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_color(rgba(t.text))
-                                .hover(move |style| style.bg(rgba(t.surface_hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_eol_menu = !this.show_eol_menu;
-                                    this.show_encoding_menu = false;
-                                    cx.notify();
-                                }))
-                                .child(format!("{} ▾", line_ending_label(ending))),
-                        )
-                    })
-                    .child(format!("v{version} · {startup_ms} ms")),
-            )
+                    .child(left)
+                    .child(right)
+            })
             .when(self.split_dragging, |el| {
                 el.child(
                     div()
@@ -17590,6 +18001,7 @@ impl Render for TooltipLabel {
             .border(px(1.))
             .border_color(rgba(self.colors.border))
             .shadow_lg()
+            .font_family(DEFAULT_UI_FONT)
             .text_size(px(11.))
             .text_color(rgba(self.colors.text))
             .child(self.text)
@@ -17628,6 +18040,90 @@ fn toolbar_button(
         .tooltip_show_delay(Duration::from_millis(350))
         .child(gpui::svg().data(icon).size(px(16.)).text_color(rgba(text)))
         .on_click(listener)
+}
+
+/// Which secondary status-bar controls remain visible at a window width.
+/// The cursor pill, indent width, quick toggles, EOL and encoding always stay
+/// available; low-priority items step aside on narrow windows instead of
+/// overlapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusBarVisibility {
+    font: bool,
+    language: bool,
+    version: bool,
+}
+
+fn status_bar_visibility(width: f32) -> StatusBarVisibility {
+    StatusBarVisibility {
+        font: width >= 900.,
+        language: width >= 960.,
+        version: width >= 1180.,
+    }
+}
+
+fn status_button(
+    id: &'static str,
+    label: String,
+    hover: u32,
+    muted: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+    action: impl Fn(&mut ZPad, &mut Context<ZPad>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(rgba(if label.is_empty() { muted } else { text }))
+        .hover(move |style| style.bg(rgba(hover)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            action(this, cx);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn status_toggle(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    hover: u32,
+    accent: u32,
+    muted: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+    action: impl Fn(&mut ZPad, &mut Context<ZPad>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(rgba(if active { text } else { muted }))
+        .hover(move |style| style.bg(rgba(hover)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            action(this, cx);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .w(px(4.))
+                .h(px(4.))
+                .rounded(px(1.))
+                .when(active, |dot| dot.bg(rgba(accent))),
+        )
+        .child(label)
 }
 
 fn divider(border: u32) -> impl IntoElement {
@@ -23940,7 +24436,7 @@ fn font_picker_overlay(
         };
         let label = family
             .map(|name| clip_text(name, 48))
-            .unwrap_or_else(|| "System Monospace".to_string());
+            .unwrap_or_else(|| "Default (Atkinson Mono)".to_string());
         let value = family.cloned().unwrap_or_default();
         list = list.child(
             div()
@@ -24699,7 +25195,7 @@ fn settings_overlay(
                                 }))
                                 .child(clip_text(
                                     if settings.font_family.is_empty() {
-                                        "System Monospace"
+                                        "Default (Atkinson Mono)"
                                     } else {
                                         &settings.font_family
                                     },
@@ -24707,6 +25203,27 @@ fn settings_overlay(
                                 ))
                                 .child("▾"),
                         ),
+                )
+                .child(
+                    div().when(!font_section, |el| el.hidden()).child(
+                        div()
+                            .h(px(38.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(rgba(border))
+                            .text_color(rgba(text))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .font_family(editor_font_family(settings))
+                                    .font_weight(editor_font_weight(settings))
+                                    .text_size(px(13.))
+                                    .whitespace_nowrap()
+                                    .child("0O 1lI 5S 8B   =IF(G2=\"CASIO\",\"BRANDED\",\"LOW\")"),
+                            ),
+                    ),
                 )
                 .child(
                     div()
@@ -25824,6 +26341,7 @@ fn main() {
             "application run"
         );
         gpui_monaco::init(cx);
+        register_bundled_fonts(cx);
         init_editor_fonts(cx, &settings);
         tracing::info!(
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
@@ -25843,11 +26361,11 @@ fn main() {
                 title: Some("ZPad".into()),
                 ..Default::default()
             }),
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                None,
-                gpui::size(px(1200.), px(800.)),
-                cx,
-            ))),
+            window_bounds: Some(restored_window_bounds(&settings, cx)),
+            window_min_size: Some(gpui::size(
+                px(settings::MIN_WINDOW_WIDTH),
+                px(settings::MIN_WINDOW_HEIGHT),
+            )),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
@@ -25870,7 +26388,9 @@ fn main() {
                 // Coming back to the window is the cheapest moment to notice
                 // edits made while another application had focus.
                 let activation = cx.observe_window_activation(window, |this, window, cx| {
-                    if window.is_window_active() {
+                    let active = window.is_window_active();
+                    this.sync_window_state(window, !active, cx);
+                    if active {
                         this.check_external_changes(cx);
                     }
                 });
@@ -25878,7 +26398,11 @@ fn main() {
             });
             let close_view = view.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                close_view.update(cx, |this, cx| this.confirm_close(window, cx))
+                let close = close_view.update(cx, |this, cx| this.confirm_close(window, cx));
+                if close {
+                    close_view.update(cx, |this, cx| this.sync_window_state(window, true, cx));
+                }
+                close
             });
             tracing::info!(
                 elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
@@ -26330,6 +26854,11 @@ mod tests {
         );
         let both = vec!["JetBrains Mono".to_string(), "DejaVu Sans Mono".to_string()];
         assert_eq!(pick_editor_font("", &both), "JetBrains Mono");
+        let bundled = vec![
+            DEFAULT_EDITOR_FONT.to_string(),
+            "JetBrains Mono".to_string(),
+        ];
+        assert_eq!(pick_editor_font("", &bundled), DEFAULT_EDITOR_FONT);
     }
 
     #[test]
@@ -27282,6 +27811,152 @@ mod tests {
         assert_eq!(blank_only.changes.len(), 1);
         assert_eq!(blank_only.changes[0].original.to_string(), "[1,1)");
         assert_eq!(blank_only.changes[0].modified.to_string(), "[1,2)");
+    }
+
+    #[test]
+    fn window_bounds_recenter_offscreen_and_clamp_inside() {
+        let primary = WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1040.,
+        };
+        let displays = [primary];
+        let centered = WindowRect {
+            x: 360.,
+            y: 120.,
+            width: 1200.,
+            height: 800.,
+        };
+        // No saved geometry: default size centered on the primary display.
+        assert_eq!(
+            resolve_window_rect(&settings::WindowState::default(), &displays, primary),
+            Some(centered)
+        );
+        // Saved coordinates from a removed monitor recenter on the primary.
+        let offscreen = settings::WindowState {
+            x: Some(5000.),
+            y: Some(4000.),
+            width: Some(1200.),
+            height: Some(800.),
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_rect(&offscreen, &displays, primary),
+            Some(centered)
+        );
+        // A window whose center is still on a display is clamped fully into
+        // its visible work area.
+        let clamped = settings::WindowState {
+            x: Some(-200.),
+            y: Some(-50.),
+            width: Some(1200.),
+            height: Some(800.),
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_rect(&clamped, &displays, primary),
+            Some(WindowRect {
+                x: 0.,
+                y: 0.,
+                width: 1200.,
+                height: 800.,
+            })
+        );
+        // Oversized bounds shrink to the display and center when their center
+        // falls off-screen.
+        let oversized = settings::WindowState {
+            x: Some(100.),
+            y: Some(100.),
+            width: Some(3000.),
+            height: Some(2000.),
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_rect(&oversized, &displays, primary),
+            Some(WindowRect {
+                x: 0.,
+                y: 0.,
+                width: 1920.,
+                height: 1040.,
+            })
+        );
+        // A window on a still-connected secondary display keeps its place.
+        let secondary = WindowRect {
+            x: 1920.,
+            y: 0.,
+            width: 1920.,
+            height: 1040.,
+        };
+        let on_secondary = settings::WindowState {
+            x: Some(2200.),
+            y: Some(100.),
+            width: Some(1200.),
+            height: Some(800.),
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_rect(&on_secondary, &[primary, secondary], primary),
+            Some(WindowRect {
+                x: 2200.,
+                y: 100.,
+                width: 1200.,
+                height: 800.,
+            })
+        );
+        // A display smaller than the minimum still gets a fitting centered
+        // window instead of out-of-bounds geometry.
+        let tiny = WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: 480.,
+        };
+        assert_eq!(
+            resolve_window_rect(&settings::WindowState::default(), &[tiny], tiny),
+            Some(WindowRect {
+                x: 0.,
+                y: 0.,
+                width: 640.,
+                height: 480.,
+            })
+        );
+    }
+
+    #[test]
+    fn status_bar_hides_secondary_controls_when_narrow() {
+        assert_eq!(
+            status_bar_visibility(800.),
+            StatusBarVisibility {
+                font: false,
+                language: false,
+                version: false,
+            }
+        );
+        assert_eq!(
+            status_bar_visibility(920.),
+            StatusBarVisibility {
+                font: true,
+                language: false,
+                version: false,
+            }
+        );
+        assert_eq!(
+            status_bar_visibility(1000.),
+            StatusBarVisibility {
+                font: true,
+                language: true,
+                version: false,
+            }
+        );
+        assert_eq!(
+            status_bar_visibility(1200.),
+            StatusBarVisibility {
+                font: true,
+                language: true,
+                version: true,
+            }
+        );
     }
 
     #[test]

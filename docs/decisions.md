@@ -761,6 +761,26 @@ the shared pending click before the clicked button's turn, so only the first
 static id key for every row, restoring all On/Off and cycle settings pills
 (including rows clicked after scrolling).
 
+## Bundled fonts, window state and status bar (2026-12-15)
+
+- `assets/fonts` ships Atkinson Hyperlegible Mono (editor, weights 400-700)
+  and Atkinson Hyperlegible Next (UI), both SIL OFL 1.1 with licence texts.
+  They are registered through `TextSystem::add_fonts` at startup before font
+  resolution; `System Monospace` now resolves to the bundled mono face so
+  block-selection columns cannot fall back to a proportional system font.
+  The settings font section shows a `0O 1lI 5S 8B` preview in the selected
+  editor face/weight.
+- `Settings.window` persists logical window bounds and maximized state.
+  Startup validates saved geometry against the current displays: an off-screen
+  center recenters on the primary display, partially visible windows are
+  clamped into the visible work area, oversized windows shrink to fit, and
+  the 800x520 minimum size is enforced. Bounds are synced during rendering
+  with throttled persistence and a final forced save on close/deactivation.
+- The status bar adds clickable `Ln, Col` (opens Go To Line), A-/size/A+
+  font zoom, indent-width cycling, Wrap/Numbers/Preview/Autosave toggles and
+  a transient `Saved` badge. Secondary items (font group, language, version)
+  step aside below 900/960/1180 logical pixels so narrow windows stay legible.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

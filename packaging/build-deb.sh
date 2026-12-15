@@ -65,7 +65,9 @@ if [[ ! -f "$ASSET_PNG" ]]; then
 fi
 
 for asset in "$ASSET_SVG" "$ASSET_PNG" "$ROOT/packaging/zpad.desktop" \
-  "$ROOT/packaging/zpad-mime.xml" "$ROOT/packaging/copyright"; do
+  "$ROOT/packaging/zpad-mime.xml" "$ROOT/packaging/copyright" \
+  "$ROOT/assets/fonts/OFL-AtkinsonHyperlegibleMono.txt" \
+  "$ROOT/assets/fonts/OFL-AtkinsonHyperlegibleNext.txt"; do
   [[ -f "$asset" ]] || die "missing packaging asset: $asset"
 done
 
@@ -88,6 +90,9 @@ install -m 0644 "$ASSET_SVG" "$PKGDIR/usr/share/icons/hicolor/scalable/apps/zpad
 install -m 0644 "$ASSET_PNG" "$PKGDIR/usr/share/icons/hicolor/256x256/apps/zpad.png"
 install -m 0644 "$ROOT/packaging/zpad-mime.xml" "$PKGDIR/usr/share/mime/packages/zpad.xml"
 install -m 0644 "$ROOT/packaging/copyright" "$PKGDIR/usr/share/doc/$PKG_NAME/copyright"
+install -d "$PKGDIR/usr/share/doc/$PKG_NAME/fonts"
+install -m 0644 "$ROOT/assets/fonts/OFL-AtkinsonHyperlegibleMono.txt" "$PKGDIR/usr/share/doc/$PKG_NAME/fonts/"
+install -m 0644 "$ROOT/assets/fonts/OFL-AtkinsonHyperlegibleNext.txt" "$PKGDIR/usr/share/doc/$PKG_NAME/fonts/"
 install -m 0755 "$ROOT/packaging/postinst" "$PKGDIR/DEBIAN/postinst"
 
 INSTALLED_SIZE="$(du -sk "$PKGDIR" | awk '{print $1}')"

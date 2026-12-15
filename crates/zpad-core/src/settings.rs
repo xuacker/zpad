@@ -14,6 +14,11 @@ pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 360.0;
 
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1200.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub const MIN_WINDOW_WIDTH: f32 = 800.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 520.0;
+
 pub const MAX_RECENT_FILES: usize = 20;
 pub const MAX_SEARCH_HISTORY: usize = 20;
 pub const MAX_REPLACE_HISTORY: usize = 20;
@@ -30,6 +35,53 @@ pub const MAX_LARGE_FILE_VIEW_MB: u32 = 200;
 pub const MIN_HUGE_FILE_MB: u32 = 16;
 pub const MAX_HUGE_FILE_MB: u32 = 65_536;
 pub const DEFAULT_HUGE_FILE_MB: u32 = 256;
+
+/// Last window geometry in global logical pixels. `maximized` restores the
+/// zoomed state while `x/y/width/height` keep the restore geometry. All
+/// fields are optional so older settings files and first launches default to
+/// a centered 1200x800 window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowState {
+    pub fn has_geometry(&self) -> bool {
+        self.x.is_some() && self.y.is_some() && self.width.is_some() && self.height.is_some()
+    }
+
+    pub fn normalize(&mut self) {
+        let valid_coord =
+            |value: Option<f32>| value.filter(|v| v.is_finite() && v.abs() <= 1_000_000.0);
+        self.x = valid_coord(self.x);
+        self.y = valid_coord(self.y);
+        let valid_size = |value: Option<f32>, min: f32| {
+            value
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(min, 32_768.0))
+        };
+        self.width = valid_size(self.width, MIN_WINDOW_WIDTH);
+        self.height = valid_size(self.height, MIN_WINDOW_HEIGHT);
+        if self.x.is_none() || self.y.is_none() {
+            self.x = None;
+            self.y = None;
+        }
+        if self.width.is_none() || self.height.is_none() {
+            self.width = None;
+            self.height = None;
+        }
+    }
+}
 
 /// Every preference the rewrite persists. Field semantics mirror ZPad; the
 /// schema is the rewrite's own, so it deliberately does not promise to read
@@ -119,6 +171,9 @@ pub struct Settings {
     pub sidebar_open: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    /// Last main-window bounds and maximized state.
+    #[serde(default)]
+    pub window: WindowState,
     #[serde(default)]
     pub show_hidden: bool,
     /// Most recently opened paths, newest first. Independent of the session
@@ -203,6 +258,7 @@ impl Default for Settings {
             auto_save: false,
             sidebar_open: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            window: WindowState::default(),
             show_hidden: false,
             recent_files: Vec::new(),
             recent_dirs: Vec::new(),
@@ -345,6 +401,7 @@ impl Settings {
         if !(1.2..=2.0).contains(&self.line_height) {
             self.line_height = default_line_height();
         }
+        self.window.normalize();
         self.font_family = self.font_family.trim().to_string();
         if !matches!(
             self.font_weight.as_str(),
@@ -595,6 +652,49 @@ mod tests {
         settings.record_search("   ");
         assert_eq!(settings.search_history.len(), MAX_SEARCH_HISTORY);
         assert_eq!(settings.search_history.first().unwrap(), "query 0");
+    }
+
+    #[test]
+    fn window_state_round_trips_and_normalizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            window: WindowState {
+                x: Some(120.0),
+                y: Some(80.0),
+                width: Some(1400.0),
+                height: Some(900.0),
+                maximized: true,
+            },
+            ..Settings::default()
+        };
+        save(dir.path(), &settings).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(
+            loaded.window,
+            WindowState {
+                x: Some(120.0),
+                y: Some(80.0),
+                width: Some(1400.0),
+                height: Some(900.0),
+                maximized: true,
+            }
+        );
+        assert!(loaded.window.has_geometry());
+
+        let mut bad = WindowState {
+            x: Some(f32::NAN),
+            y: Some(10.0),
+            width: Some(100.0),
+            height: Some(f32::INFINITY),
+            maximized: true,
+        };
+        bad.normalize();
+        assert_eq!(bad.x, None);
+        assert_eq!(bad.y, None);
+        assert_eq!(bad.width, None);
+        assert_eq!(bad.height, None);
+        assert!(!bad.has_geometry());
+        assert!(bad.maximized);
     }
 
     #[test]

@@ -21,6 +21,11 @@ License: AGPL-3.0-only
  gpui-monaco sources under MIT; see the upstream source tree for their
  notices.
  .
+ The bundled Atkinson Hyperlegible Mono and Atkinson Hyperlegible Next fonts
+ are licensed under the SIL Open Font License, Version 1.1. Their licence
+ texts are installed in /usr/share/doc/zpad/fonts/ and in assets/fonts/ in
+ the upstream source tree.
+ .
  The toolbar icons are from Lucide (https://lucide.dev) and are used under
  the ISC license. The full license text is in
  crates/zpad-app/assets/lucide/LICENSE in the upstream source tree.
