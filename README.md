@@ -329,6 +329,11 @@ current-file replace computes off the UI thread, and text search runs on a
 model snapshot. Editing coalesces shell re-renders over 120 ms, external
 changes are statted off the UI thread and reload through the open executor,
 sidebar/command rows are cached, and confirmation dialogs are in-app modals.
+Diff, History and Git I/O run off the UI thread behind generation/version
+checks with mtime/OID caches; Quick Open and Workspace Symbol filter on
+background workers with pre-computed lowercase keys and result limits;
+Settings resolves `.editorconfig` asynchronously and caches the effective
+view; Workspace tree, Function List and History sidebars are virtualized.
 Each install logs `opened … document` with `elapsed_ms`
 (Time-To-Fully-Ready), `first present` follows the first painted frame, and
 render p50/p95/max is logged periodically. See

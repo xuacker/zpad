@@ -958,6 +958,131 @@ struct CompareTarget {
     version: usize,
 }
 
+struct CachedGitRepo {
+    repo: Option<git::RepoInfo>,
+    checked: Instant,
+}
+
+const GIT_REPO_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct CachedGitHead {
+    head: Option<String>,
+    text: String,
+}
+
+#[derive(Clone)]
+struct HistoryIndexCache {
+    modified: Option<SystemTime>,
+    len: u64,
+    entries: Arc<Vec<history::Entry>>,
+}
+
+#[derive(Clone)]
+struct HistoryRowView {
+    time: String,
+    detail: String,
+    entry: history::Entry,
+}
+
+#[derive(Clone)]
+struct FlatSymbolItem {
+    depth: usize,
+    name: String,
+    glyph: &'static str,
+    point: PointUtf16,
+}
+
+fn flatten_symbol_items(symbols: &[gpui_monaco::providers::DocumentSymbol]) -> Vec<FlatSymbolItem> {
+    gpui_monaco::outline::flatten_symbols(symbols)
+        .into_iter()
+        .map(|(depth, _container, symbol)| {
+            let glyph = match symbol.kind {
+                gpui_monaco::providers::SymbolKind::Class => "C",
+                gpui_monaco::providers::SymbolKind::Struct => "S",
+                gpui_monaco::providers::SymbolKind::Enum => "E",
+                gpui_monaco::providers::SymbolKind::Interface => "I",
+                gpui_monaco::providers::SymbolKind::Method => "m",
+                gpui_monaco::providers::SymbolKind::Function => "ƒ",
+                gpui_monaco::providers::SymbolKind::Module => "M",
+                gpui_monaco::providers::SymbolKind::Constant => "k",
+                gpui_monaco::providers::SymbolKind::Field
+                | gpui_monaco::providers::SymbolKind::Property => "p",
+                _ => "·",
+            };
+            FlatSymbolItem {
+                depth,
+                name: symbol.name.to_string(),
+                glyph,
+                point: symbol.selection_range.start,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct DiffPickerCacheItem {
+    label: String,
+    detail: String,
+    selected: bool,
+    source: DiffSource,
+}
+
+enum DiffLoadKind {
+    DocSnapshot(gpui_monaco::text::BufferSnapshot),
+    Saved { path: PathBuf, encoding: Encoding },
+    History { entry: history::Entry },
+    GitHead { path: PathBuf },
+}
+
+struct DiffLoadSide {
+    label: String,
+    kind: DiffLoadKind,
+}
+
+struct DiffBuildOutcome {
+    a_label: String,
+    b_label: String,
+    a_text: String,
+    b_text: String,
+    a_target: Option<CompareTarget>,
+    b_target: Option<CompareTarget>,
+    hunks: Vec<history::DiffHunk>,
+}
+
+fn load_diff_side_text(side: DiffLoadSide, history_dir: &Path) -> Result<String, String> {
+    match side.kind {
+        DiffLoadKind::DocSnapshot(snapshot) => {
+            let rope = snapshot.rope();
+            let text = rope.text_for_range(0..rope.len());
+            Ok(history::normalize_lf(&text))
+        }
+        DiffLoadKind::Saved { path, encoding } => {
+            let bytes = std::fs::read(&path)
+                .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+            if bytes.len() > 1 << 20 {
+                return Err("Each compare side is limited to 1 MB".into());
+            }
+            let text = encoding::decode(&bytes, encoding)
+                .map_err(|err| format!("Cannot decode {}: {err}", path.display()))?;
+            Ok(history::normalize_lf(&text))
+        }
+        DiffLoadKind::History { entry } => {
+            let text = history::entry_text(history_dir, &entry)
+                .map_err(|err| format!("Cannot read history snapshot: {err}"))?;
+            Ok(history::normalize_lf(&text))
+        }
+        DiffLoadKind::GitHead { path } => {
+            let repo = git::repo_for_path(&path)
+                .ok_or_else(|| "File is not inside a Git repository".to_string())?;
+            let text = git::head_text(&repo.root, &path)
+                .map_err(|err| format!("git show HEAD failed: {err}"))?
+                .unwrap_or_default();
+            Ok(history::normalize_lf(&text))
+        }
+    }
+}
+
 #[derive(Clone)]
 struct FormatterTestState {
     language: String,
@@ -976,6 +1101,13 @@ struct EffectiveSettingsView {
     soft_wrap_source: &'static str,
     label: String,
 }
+
+const QUICK_FILE_SCAN_LIMIT: usize = 50_000;
+const QUICK_OPEN_RESULT_LIMIT: usize = 80;
+const WORKSPACE_SYMBOL_FILE_LIMIT: usize = 5_000;
+const WORKSPACE_SYMBOL_LIMIT: usize = 20_000;
+const WORKSPACE_SYMBOL_RESULT_LIMIT: usize = 120;
+const HISTORY_SIDEBAR_LIMIT: usize = 1_000;
 
 const OVERRIDE_LANGUAGES: &[(&str, &str)] = &[
     ("rust", "Rust"),
@@ -1001,11 +1133,51 @@ const OVERRIDE_LANGUAGES: &[(&str, &str)] = &[
     ("dockerfile", "Dockerfile"),
 ];
 
-fn effective_settings_view(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffectiveSettingsKey {
+    path: Option<PathBuf>,
+    language: Option<String>,
+    manual_tab: Option<u32>,
+    tab_size: u32,
+    use_tabs: bool,
+    soft_wrap: bool,
+    override_tab_size: Option<u32>,
+    override_use_tabs: Option<bool>,
+    override_soft_wrap: Option<bool>,
+}
+
+struct EffectiveSettingsCache {
+    key: EffectiveSettingsKey,
+    view: EffectiveSettingsView,
+    pending: bool,
+}
+
+fn effective_settings_key(
     settings: &Settings,
     path: Option<&Path>,
     language: Option<&str>,
     manual_tab: Option<u32>,
+) -> EffectiveSettingsKey {
+    let over = settings.language_override(language);
+    EffectiveSettingsKey {
+        path: path.map(Path::to_path_buf),
+        language: language.map(str::to_string),
+        manual_tab,
+        tab_size: settings.tab_size,
+        use_tabs: settings.use_tabs,
+        soft_wrap: settings.soft_wrap,
+        override_tab_size: over.and_then(|value| value.tab_size),
+        override_use_tabs: over.and_then(|value| value.use_tabs),
+        override_soft_wrap: over.and_then(|value| value.soft_wrap),
+    }
+}
+
+fn effective_settings_view_with_editorconfig(
+    settings: &Settings,
+    path: Option<&Path>,
+    language: Option<&str>,
+    manual_tab: Option<u32>,
+    resolved: Option<&editorconfig::Resolved>,
 ) -> EffectiveSettingsView {
     let mut tab_size = settings.tab_size;
     let mut tab_size_source = "Global";
@@ -1027,8 +1199,7 @@ fn effective_settings_view(
             soft_wrap_source = "Language override";
         }
     }
-    if let Some(path) = path {
-        let resolved = editorconfig::resolve_for_file(path);
+    if let Some(resolved) = resolved {
         if let Some(style) = resolved.indent_style {
             use_tabs = matches!(style, editorconfig::IndentStyle::Tabs);
             use_tabs_source = "EditorConfig";
@@ -1054,6 +1225,25 @@ fn effective_settings_view(
         soft_wrap_source,
         label,
     }
+}
+
+/// Computes the effective view synchronously for tests and one-off callers;
+/// the render path uses the cached background resolution.
+#[cfg(test)]
+fn effective_settings_view(
+    settings: &Settings,
+    path: Option<&Path>,
+    language: Option<&str>,
+    manual_tab: Option<u32>,
+) -> EffectiveSettingsView {
+    let resolved = path.map(editorconfig::resolve_for_file);
+    effective_settings_view_with_editorconfig(
+        settings,
+        path,
+        language,
+        manual_tab,
+        resolved.as_ref(),
+    )
 }
 
 fn formatter_sample_for(language: &str) -> (String, Option<PathBuf>) {
@@ -1106,19 +1296,49 @@ struct GitHunkPreview {
 
 struct GitRefreshResult {
     status: Option<GitStatusState>,
+    status_refreshed: bool,
     path: PathBuf,
     hunks: Option<Vec<history::DiffHunk>>,
     line_changes: Option<Vec<history::WorkingLineChange>>,
     model_version: Option<usize>,
+    /// Present when this refresh actually ran `repo_for_path`; updates the
+    /// UI-thread repository cache.
+    repo_lookup: Option<Option<git::RepoInfo>>,
+    head_update: Option<CachedGitHead>,
+}
+
+#[derive(Clone)]
+struct QuickFileEntry {
+    path: PathBuf,
+    path_lower: String,
+    name_lower: String,
+}
+
+impl QuickFileEntry {
+    fn new(path: PathBuf) -> Self {
+        let path_lower = path.to_string_lossy().to_lowercase();
+        let name_lower = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        Self {
+            path,
+            path_lower,
+            name_lower,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct WorkspaceSymbolItem {
     name: String,
+    name_lower: String,
     kind: String,
     glyph: &'static str,
     path: PathBuf,
+    path_lower: String,
     relative: String,
+    relative_lower: String,
     /// Zero-based line and UTF-16 column.
     line: u32,
     column: u32,
@@ -1159,14 +1379,6 @@ struct CompareState {
     a_target: Option<CompareTarget>,
     b_target: Option<CompareTarget>,
     hunks: Vec<history::DiffHunk>,
-}
-
-#[derive(Clone)]
-struct DiffPickerItem {
-    label: String,
-    detail: String,
-    selected: bool,
-    source: DiffSource,
 }
 
 struct HistoryPreviewState {
@@ -2839,6 +3051,8 @@ struct Tab {
     /// Code outline panel and its latest tree-sitter symbols.
     show_code_outline: bool,
     code_outline: Vec<gpui_monaco::providers::DocumentSymbol>,
+    /// Flattened, owned outline rows cached when `code_outline` is refreshed.
+    flat_outline: Rc<Vec<FlatSymbolItem>>,
     /// A source/preview scroll ratio waiting for the preview layout.
     preview_sync: Option<f32>,
     /// Last ratio both the editor and the preview were synchronized to.
@@ -3022,6 +3236,8 @@ struct ZPad {
     tree_filter: String,
     tree_anchor: Option<PathBuf>,
     tree_visible: Vec<PathBuf>,
+    tree_visible_source: Option<Rc<Vec<TreeRow>>>,
+    last_window_title: String,
     inline_rename: Option<InlineRename>,
     show_settings: bool,
     settings_query: String,
@@ -3034,20 +3250,28 @@ struct ZPad {
     quick_open: bool,
     quick_query: String,
     quick_sel: usize,
-    quick_files: Vec<PathBuf>,
-    quick_results: Vec<PathBuf>,
+    quick_files: Arc<Vec<QuickFileEntry>>,
+    quick_results: Arc<Vec<PathBuf>>,
     quick_scanning: bool,
     quick_scan_root: Option<PathBuf>,
     quick_generation: u64,
     quick_cancel: Option<Arc<AtomicBool>>,
+    quick_filter_generation: u64,
+    quick_filter_cancel: Option<Arc<AtomicBool>>,
+    quick_filtering: bool,
+    quick_files_truncated: bool,
     workspace_symbol_open: bool,
     workspace_symbol_query: String,
     workspace_symbol_sel: usize,
-    workspace_symbols: Vec<WorkspaceSymbolItem>,
-    workspace_symbol_results: Vec<WorkspaceSymbolItem>,
+    workspace_symbols: Arc<Vec<WorkspaceSymbolItem>>,
+    workspace_symbol_results: Arc<Vec<WorkspaceSymbolItem>>,
     workspace_symbol_scanning: bool,
     workspace_symbol_generation: u64,
     workspace_symbol_cancel: Option<Arc<AtomicBool>>,
+    workspace_symbol_filter_generation: u64,
+    workspace_symbol_filter_cancel: Option<Arc<AtomicBool>>,
+    workspace_symbol_filtering: bool,
+    workspace_symbol_truncated: bool,
     workspace_symbol_cache: HashMap<PathBuf, CachedWorkspaceSymbols>,
     workspace_symbol_root: Option<PathBuf>,
     workspace_symbol_files: usize,
@@ -3107,10 +3331,16 @@ struct ZPad {
     replace_generation: u64,
     replace_transaction: Option<history::Transaction>,
     history_entries: Vec<history::Entry>,
+    history_rows: Rc<Vec<HistoryRowView>>,
     history_path: Option<String>,
     /// History sidebar browses every file in the index instead of only the
     /// active document.
     history_scope_all: bool,
+    history_loading: bool,
+    history_generation: u64,
+    history_index_cache: Option<HistoryIndexCache>,
+    history_opening: HashSet<String>,
+    history_compare_generation: u64,
     history_preview: Option<HistoryPreviewState>,
     file_clipboard: Option<FileClipboard>,
     format_busy: bool,
@@ -3119,6 +3349,8 @@ struct ZPad {
     settings_lang_picker_open: bool,
     formatter_test: Option<FormatterTestState>,
     formatter_test_generation: u64,
+    effective_settings_cache: Option<EffectiveSettingsCache>,
+    effective_settings_generation: u64,
     large_find_open: bool,
     large_find_query: String,
     large_find_case: bool,
@@ -3149,6 +3381,12 @@ struct ZPad {
     diff_b: Option<DiffSource>,
     compare: Option<CompareState>,
     diff_picker: Option<u8>,
+    diff_picker_items: Rc<Vec<DiffPickerCacheItem>>,
+    diff_picker_loading: bool,
+    diff_picker_generation: u64,
+    diff_loading: bool,
+    diff_load_error: Option<String>,
+    diff_load_generation: u64,
     diff_identical: bool,
     diff_ignore_whitespace: bool,
     diff_ignore_case: bool,
@@ -3172,6 +3410,8 @@ struct ZPad {
     git_status: Option<GitStatusState>,
     git_status_path: Option<PathBuf>,
     git_generation: u64,
+    git_repo_cache: HashMap<PathBuf, CachedGitRepo>,
+    git_head_cache: HashMap<PathBuf, CachedGitHead>,
     git_docs: HashMap<u64, GitDocMarkers>,
     git_hunk_preview: Option<GitHunkPreview>,
     nav_back: Vec<NavEntry>,
@@ -3347,6 +3587,8 @@ impl ZPad {
             tree_filter: String::new(),
             tree_anchor: None,
             tree_visible: Vec::new(),
+            tree_visible_source: None,
+            last_window_title: String::new(),
             inline_rename: None,
             show_settings: false,
             settings_query: String::new(),
@@ -3359,20 +3601,28 @@ impl ZPad {
             quick_open: false,
             quick_query: String::new(),
             quick_sel: 0,
-            quick_files: Vec::new(),
-            quick_results: Vec::new(),
+            quick_files: Arc::new(Vec::new()),
+            quick_results: Arc::new(Vec::new()),
             quick_scanning: false,
             quick_scan_root: None,
             quick_generation: 0,
             quick_cancel: None,
+            quick_filter_generation: 0,
+            quick_filter_cancel: None,
+            quick_filtering: false,
+            quick_files_truncated: false,
             workspace_symbol_open: false,
             workspace_symbol_query: String::new(),
             workspace_symbol_sel: 0,
-            workspace_symbols: Vec::new(),
-            workspace_symbol_results: Vec::new(),
+            workspace_symbols: Arc::new(Vec::new()),
+            workspace_symbol_results: Arc::new(Vec::new()),
             workspace_symbol_scanning: false,
             workspace_symbol_generation: 0,
             workspace_symbol_cancel: None,
+            workspace_symbol_filter_generation: 0,
+            workspace_symbol_filter_cancel: None,
+            workspace_symbol_filtering: false,
+            workspace_symbol_truncated: false,
             workspace_symbol_cache: HashMap::new(),
             workspace_symbol_root: None,
             workspace_symbol_files: 0,
@@ -3430,8 +3680,14 @@ impl ZPad {
             replace_generation: 0,
             replace_transaction: None,
             history_entries: Vec::new(),
+            history_rows: Rc::new(Vec::new()),
             history_path: None,
             history_scope_all: true,
+            history_loading: false,
+            history_generation: 0,
+            history_index_cache: None,
+            history_opening: HashSet::new(),
+            history_compare_generation: 0,
             history_preview: None,
             file_clipboard: None,
             format_busy: false,
@@ -3440,6 +3696,8 @@ impl ZPad {
             settings_lang_picker_open: false,
             formatter_test: None,
             formatter_test_generation: 0,
+            effective_settings_cache: None,
+            effective_settings_generation: 0,
             large_find_open: false,
             large_find_query: String::new(),
             large_find_case: false,
@@ -3470,6 +3728,12 @@ impl ZPad {
             diff_b: None,
             compare: None,
             diff_picker: None,
+            diff_picker_items: Rc::new(Vec::new()),
+            diff_picker_loading: false,
+            diff_picker_generation: 0,
+            diff_loading: false,
+            diff_load_error: None,
+            diff_load_generation: 0,
             diff_identical: false,
             diff_ignore_whitespace: true,
             diff_ignore_case: false,
@@ -3484,6 +3748,8 @@ impl ZPad {
             git_status: None,
             git_status_path: None,
             git_generation: 0,
+            git_repo_cache: HashMap::new(),
+            git_head_cache: HashMap::new(),
             git_docs: HashMap::new(),
             git_hunk_preview: None,
             nav_back: Vec::new(),
@@ -3970,6 +4236,7 @@ impl ZPad {
             large_search_line: None,
             show_code_outline: false,
             code_outline: Vec::new(),
+            flat_outline: Rc::new(Vec::new()),
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
@@ -4150,7 +4417,7 @@ impl ZPad {
                         .get(index)
                         .is_some_and(|doc| doc.suppress_edit_events);
                     if suppressed || this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
-                        this.schedule_git_refresh(cx);
+                        this.schedule_git_marker_refresh(cx);
                     }
                     this.status.clear();
                     this.session_notice = None;
@@ -4219,6 +4486,15 @@ impl ZPad {
         if active_is_doc {
             window.focus(&editor.focus_handle(cx), cx);
         }
+        if self.docs[doc_index]
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name == ".editorconfig")
+        {
+            self.invalidate_effective_settings_cache();
+        }
+        self.schedule_git_refresh(cx);
         cx.notify();
     }
 
@@ -4420,6 +4696,7 @@ impl ZPad {
                     self.flash_saved(cx);
                 }
                 self.refresh_history_if_visible(cx);
+                self.invalidate_effective_settings_cache();
                 self.schedule_git_refresh(cx);
             }
             persist::AutosaveOutcome::Conflict => {
@@ -4439,67 +4716,128 @@ impl ZPad {
         cx.notify();
     }
 
-    fn load_history_entries(&mut self) {
-        let key = self
+    fn history_wanted_key(&self) -> (String, Option<String>) {
+        let active_key = self
             .active_doc()
             .and_then(|doc| doc.path.as_deref())
             .map(history::path_key);
-        let mut all = history::read_index(&history::dir(&self.data_dir));
-        let entries = if self.history_scope_all {
-            if all.len() > 1000 {
-                all.truncate(1000);
-            }
-            all
+        let wanted = if self.history_scope_all {
+            "all".to_string()
         } else {
-            match &key {
-                Some(key) => {
-                    all.retain(|entry| &entry.path == key);
-                    all
-                }
-                None => Vec::new(),
-            }
+            format!("file:{}", active_key.as_deref().unwrap_or(""))
         };
-        self.history_path = Some(format!(
-            "{}:{}",
-            if self.history_scope_all {
-                "all"
-            } else {
-                "file"
-            },
-            key.as_deref().unwrap_or("")
-        ));
-        self.history_entries = entries;
+        (wanted, active_key)
+    }
+
+    /// Loads the history index and builds sidebar rows on a background
+    /// worker. The parsed index is cached by file mtime/length, and the
+    /// active file is only part of the refresh key in "This file" scope.
+    fn request_history_refresh(&mut self, cx: &mut Context<Self>) {
+        let (wanted, active_key) = self.history_wanted_key();
+        self.history_generation = self.history_generation.wrapping_add(1);
+        let generation = self.history_generation;
+        if self.history_path.as_deref() != Some(wanted.as_str()) {
+            self.history_entries.clear();
+            self.history_rows = Rc::new(Vec::new());
+        }
+        self.history_path = Some(wanted);
+        self.history_loading = true;
+        let dir = history::dir(&self.data_dir);
+        let old_cache = self
+            .history_index_cache
+            .as_ref()
+            .map(|cache| (cache.modified, cache.len, cache.entries.clone()));
+        let scope_all = self.history_scope_all;
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let index_file = dir.join(history::INDEX_FILE);
+                let meta = std::fs::metadata(&index_file).ok();
+                let modified = meta.as_ref().and_then(|meta| meta.modified().ok());
+                let len = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+                let (all, modified, len) = match old_cache {
+                    Some((cached_modified, cached_len, entries))
+                        if cached_modified == modified && cached_len == len =>
+                    {
+                        (entries, modified, len)
+                    }
+                    _ => (Arc::new(history::read_index(&dir)), modified, len),
+                };
+                let now = history::now_unix();
+                let mut entries = Vec::new();
+                let mut rows = Vec::new();
+                for entry in all.iter() {
+                    if entries.len() >= HISTORY_SIDEBAR_LIMIT {
+                        break;
+                    }
+                    if !scope_all && active_key.as_deref() != Some(entry.path.as_str()) {
+                        continue;
+                    }
+                    let time = relative_time_label(entry.created_at, now);
+                    let file_name = Path::new(&entry.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.path.clone());
+                    let detail = if scope_all {
+                        format!(
+                            "{} · {} · {} · {}",
+                            file_name,
+                            history_source_label(&entry.source),
+                            history::format_bytes(entry.size),
+                            time
+                        )
+                    } else {
+                        format!(
+                            "{} · {} · {}",
+                            history_source_label(&entry.source),
+                            history::format_bytes(entry.size),
+                            time
+                        )
+                    };
+                    rows.push(HistoryRowView {
+                        time,
+                        detail,
+                        entry: entry.clone(),
+                    });
+                    entries.push(entry.clone());
+                }
+                (entries, rows, modified, len, all)
+            });
+            let (entries, rows, modified, len, all) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.history_generation != generation {
+                    return;
+                }
+                this.history_loading = false;
+                this.history_entries = entries;
+                this.history_rows = Rc::new(rows);
+                this.history_index_cache = Some(HistoryIndexCache {
+                    modified,
+                    len,
+                    entries: all,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_history_entries(&mut self, cx: &mut Context<Self>) {
-        self.load_history_entries();
+        self.request_history_refresh(cx);
         cx.notify();
     }
 
     fn refresh_history_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_open && self.sidebar_tab == SidebarTab::History && !self.distraction_free {
-            self.load_history_entries();
+            self.request_history_refresh(cx);
             cx.notify();
         }
     }
 
-    fn refresh_history_if_needed(&mut self) {
+    fn refresh_history_if_needed(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_open && self.sidebar_tab == SidebarTab::History && !self.distraction_free {
-            let key = self
-                .active_doc()
-                .and_then(|doc| doc.path.as_deref())
-                .map(history::path_key);
-            let wanted = format!(
-                "{}:{}",
-                if self.history_scope_all {
-                    "all"
-                } else {
-                    "file"
-                },
-                key.as_deref().unwrap_or("")
-            );
+            let (wanted, _) = self.history_wanted_key();
             if self.history_path.as_deref() != Some(wanted.as_str()) {
-                self.load_history_entries();
+                self.request_history_refresh(cx);
             }
         }
     }
@@ -4509,9 +4847,9 @@ impl ZPad {
         self.refresh_history_entries(cx);
     }
 
-    /// Opens a local-history snapshot as a read-only virtual tab. Its name
-    /// and language come from the recorded original path, while `path` stays
-    /// `None`, so it is never saved over the live file or restored as one.
+    /// Opens a local-history snapshot as a read-only virtual tab. Decoding,
+    /// decompression and rope construction run off the UI thread; the tab is
+    /// created when the snapshot is ready.
     fn open_history_tab(
         &mut self,
         entry: history::Entry,
@@ -4528,33 +4866,65 @@ impl ZPad {
             self.activate_tab(tab_index, pane, window, cx);
             return;
         }
+        if !self.history_opening.insert(entry.id.clone()) {
+            self.status = "History snapshot is already loading".into();
+            cx.notify();
+            return;
+        }
         let dir = history::dir(&self.data_dir);
-        let text = match history::entry_text(&dir, &entry) {
-            Ok(text) => history::normalize_lf(&text),
-            Err(err) => {
-                self.status = format!("Cannot open history snapshot: {err}");
-                cx.notify();
-                return;
-            }
-        };
-        let original = PathBuf::from(&entry.path);
-        let name = original
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| entry.path.clone());
-        let now = history::now_unix();
-        let when = relative_time_label(entry.created_at, now);
-        let display_name = format!("{name} · {when} (history)");
-        let encoding = Encoding::parse(&entry.encoding);
-        let line_count = file::line_count(&text);
-        let doc = self.push_document_shell(None, false, cx);
-        self.docs[doc].display_name = Some(display_name);
-        self.docs[doc].language_path = Some(original);
-        self.docs[doc].history_entry_id = Some(entry.id.clone());
-        let buffer = gpui_monaco::text::Buffer::new(&text);
-        self.install_text_document(doc, None, buffer, encoding, true, line_count, window, cx);
-        self.status = format!("Opened read-only history snapshot: {name}");
+        let entry_for_worker = entry.clone();
+        self.status = "Loading history snapshot…".into();
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let text = history::entry_text(&dir, &entry_for_worker)
+                    .map(|text| history::normalize_lf(&text))?;
+                let line_count = file::line_count(&text);
+                let buffer = gpui_monaco::text::Buffer::new(&text);
+                Ok::<_, anyhow::Error>((buffer, line_count))
+            });
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.history_opening.remove(&entry.id);
+                match result {
+                    Ok((buffer, line_count)) => {
+                        if let Some(tab_index) = this.tabs.iter().position(|tab| {
+                            this.docs
+                                .get(tab.doc)
+                                .and_then(|doc| doc.history_entry_id.as_deref())
+                                == Some(entry.id.as_str())
+                        }) {
+                            let pane = this.tabs[tab_index].pane;
+                            this.activate_tab(tab_index, pane, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        let original = PathBuf::from(&entry.path);
+                        let name = original
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| entry.path.clone());
+                        let now = history::now_unix();
+                        let when = relative_time_label(entry.created_at, now);
+                        let display_name = format!("{name} · {when} (history)");
+                        let encoding = Encoding::parse(&entry.encoding);
+                        let doc = this.push_document_shell(None, false, cx);
+                        this.docs[doc].display_name = Some(display_name);
+                        this.docs[doc].language_path = Some(original);
+                        this.docs[doc].history_entry_id = Some(entry.id.clone());
+                        this.install_text_document(
+                            doc, None, buffer, encoding, true, line_count, window, cx,
+                        );
+                        this.status = format!("Opened read-only history snapshot: {name}");
+                    }
+                    Err(err) => {
+                        this.status = format!("Cannot open history snapshot: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_history_entry(&mut self, entry: history::Entry, cx: &mut Context<Self>) {
@@ -4576,12 +4946,7 @@ impl ZPad {
         }
         let version = model.read(cx).version();
         let doc_id = self.docs[doc_index].id;
-        let current = {
-            let model = model.read(cx);
-            let rope = model.buffer().rope();
-            rope.text_for_range(0..rope.len())
-        };
-        let current_for_worker = current;
+        let snapshot = model.read(cx).buffer().snapshot();
         let history_dir = history::dir(&self.data_dir);
         let entry_for_worker = entry.clone();
         self.status = "Loading history preview…".into();
@@ -4592,7 +4957,9 @@ impl ZPad {
                 .spawn(async move {
                     let text = history::entry_text(&history_dir, &entry_for_worker)
                         .map(|text| history::normalize_lf(&text))?;
-                    let hunks = history::diff_hunks(&current_for_worker, &text);
+                    let rope = snapshot.rope();
+                    let current = rope.text_for_range(0..rope.len());
+                    let hunks = history::diff_hunks(&current, &text);
                     Ok::<_, anyhow::Error>((text, hunks))
                 })
                 .await;
@@ -4807,7 +5174,88 @@ impl ZPad {
         self.configure_formatter_for(language, cx);
     }
 
+    fn effective_settings_key_for_active(&self, cx: &App) -> EffectiveSettingsKey {
+        let doc = self.active_doc();
+        let path = doc.and_then(|doc| doc.path.clone());
+        let language =
+            doc.and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()));
+        let manual_tab = doc.and_then(|doc| doc.tab_size_override);
+        effective_settings_key(
+            &self.settings,
+            path.as_deref(),
+            language.as_deref(),
+            manual_tab,
+        )
+    }
+
+    fn invalidate_effective_settings_cache(&mut self) {
+        self.effective_settings_cache = None;
+        self.effective_settings_generation = self.effective_settings_generation.wrapping_add(1);
+    }
+
+    /// Resolves `.editorconfig` off the UI thread and caches the effective
+    /// view. Render calls this only when the key changes so typing in
+    /// Settings never performs filesystem I/O on the frame path.
+    fn ensure_effective_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.show_settings {
+            return;
+        }
+        let key = self.effective_settings_key_for_active(cx);
+        if self
+            .effective_settings_cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key)
+        {
+            return;
+        }
+        let settings = self.settings.clone();
+        let path = key.path.clone();
+        let language = key.language.clone();
+        let manual_tab = key.manual_tab;
+        let base = effective_settings_view_with_editorconfig(
+            &settings,
+            path.as_deref(),
+            language.as_deref(),
+            manual_tab,
+            None,
+        );
+        self.effective_settings_generation = self.effective_settings_generation.wrapping_add(1);
+        let generation = self.effective_settings_generation;
+        self.effective_settings_cache = Some(EffectiveSettingsCache {
+            key: key.clone(),
+            view: base,
+            pending: true,
+        });
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let resolved = path.as_deref().map(editorconfig::resolve_for_file);
+                effective_settings_view_with_editorconfig(
+                    &settings,
+                    path.as_deref(),
+                    language.as_deref(),
+                    manual_tab,
+                    resolved.as_ref(),
+                )
+            });
+            let view = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.effective_settings_generation != generation {
+                    return;
+                }
+                if let Some(cache) = &mut this.effective_settings_cache
+                    && cache.key == key
+                {
+                    cache.view = view;
+                    cache.pending = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn prepare_settings(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_effective_settings_cache();
         self.settings_query.clear();
         self.settings_lang_picker_open = false;
         self.formatter_test = None;
@@ -7013,6 +7461,7 @@ impl ZPad {
                 if batch {
                     self.complete_batch_save(true, cx);
                     self.refresh_history_if_visible(cx);
+                    self.invalidate_effective_settings_cache();
                     self.schedule_git_refresh(cx);
                     return;
                 }
@@ -7029,6 +7478,7 @@ impl ZPad {
                     format!("{verb} {} · newer edits pending{suffix}", path.display())
                 };
                 self.refresh_history_if_visible(cx);
+                self.invalidate_effective_settings_cache();
                 self.schedule_git_refresh(cx);
                 self.save_session(cx);
                 if clean {
@@ -7886,6 +8336,7 @@ impl ZPad {
             large_search_line: None,
             show_code_outline: false,
             code_outline: Vec::new(),
+            flat_outline: Rc::new(Vec::new()),
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
@@ -7922,6 +8373,13 @@ impl ZPad {
         self.diff_b = None;
         self.compare = None;
         self.diff_picker = None;
+        self.diff_picker_items = Rc::new(Vec::new());
+        self.diff_picker_loading = false;
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        self.diff_identical = false;
+        self.diff_loading = false;
+        self.diff_load_error = None;
+        self.diff_load_generation = self.diff_load_generation.wrapping_add(1);
         unused.sort_unstable_by(|a, b| b.cmp(a));
         for index in &unused {
             if let Some(doc) = self.docs.get(*index) {
@@ -8140,6 +8598,7 @@ impl ZPad {
             large_search_line: None,
             show_code_outline: false,
             code_outline: Vec::new(),
+            flat_outline: Rc::new(Vec::new()),
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
@@ -9330,6 +9789,7 @@ impl ZPad {
             self.status = "Code outline".into();
         } else {
             self.tabs[index].code_outline.clear();
+            self.tabs[index].flat_outline = Rc::new(Vec::new());
             self.function_list_loaded = None;
             self.status.clear();
         }
@@ -9408,6 +9868,7 @@ impl ZPad {
                 let active_tab_id = this.focused_index().map(|index| this.tabs[index].id);
                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.code_outline = symbols;
+                    tab.flat_outline = Rc::new(flatten_symbol_items(&tab.code_outline));
                     if this.function_list_loading == Some(tab_id) {
                         this.function_list_loading = None;
                     }
@@ -9826,6 +10287,7 @@ impl ZPad {
         self.quick_open = true;
         self.quick_query.clear();
         self.quick_sel = 0;
+        self.quick_results = Arc::new(Vec::new());
         self.show_command_palette = false;
         self.show_app_menu = false;
         self.show_recent = false;
@@ -9834,7 +10296,7 @@ impl ZPad {
         self.show_tools = false;
         self.context_menu = None;
         self.tab_context = None;
-        self.refresh_quick_results();
+        self.schedule_quick_filter(cx);
         let root = self.workspace.clone();
         let needs_scan =
             root.is_some() && (self.quick_scan_root != root || self.quick_files.is_empty());
@@ -9858,7 +10320,7 @@ impl ZPad {
         });
         let Some(root) = root else {
             self.quick_scanning = false;
-            self.refresh_quick_results();
+            self.schedule_quick_filter(cx);
             return;
         };
         let show_hidden = self.settings.show_hidden;
@@ -9869,10 +10331,18 @@ impl ZPad {
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
                 let mut files = Vec::new();
-                collect_search_files(&root, show_hidden, &cancel, &mut files);
-                files
+                let truncated = collect_search_files_limited(
+                    &root,
+                    show_hidden,
+                    &cancel,
+                    QUICK_FILE_SCAN_LIMIT,
+                    &mut files,
+                );
+                let entries: Vec<QuickFileEntry> =
+                    files.into_iter().map(QuickFileEntry::new).collect();
+                (Arc::new(entries), truncated)
             });
-            let files = task.await;
+            let (files, truncated) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.quick_generation != generation {
                     return;
@@ -9880,62 +10350,88 @@ impl ZPad {
                 this.quick_scanning = false;
                 this.quick_cancel = None;
                 this.quick_files = files;
-                this.refresh_quick_results();
+                this.quick_files_truncated = truncated;
+                if this.quick_open {
+                    this.schedule_quick_filter(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn quick_candidates(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let push = |path: PathBuf, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
-            if seen.insert(path.clone()) {
-                out.push(path);
-            }
-        };
-        for tab in &self.tabs {
-            if let Some(path) = self.docs[tab.doc].path.clone() {
-                push(path, &mut out, &mut seen);
-            }
-        }
-        for path in &self.settings.recent_files {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                push(path, &mut out, &mut seen);
-            }
-        }
-        for path in &self.quick_files {
-            push(path.clone(), &mut out, &mut seen);
-        }
-        out
+    /// Paths that should be considered ahead of the workspace scan: open tabs
+    /// and recent files. This only copies state on the UI thread; the file
+    /// existence checks and lowercase keys are computed by the background
+    /// filter worker, so typing and opening Quick Open never touch the disk.
+    fn quick_candidate_inputs(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let open: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| self.docs.get(tab.doc)?.path.clone())
+            .collect();
+        let recent: Vec<PathBuf> = self
+            .settings
+            .recent_files
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        (open, recent)
     }
 
-    fn refresh_quick_results(&mut self) {
-        const MAX_RESULTS: usize = 80;
-        let candidates = self.quick_candidates();
-        let query = self.quick_query.trim();
-        if query.is_empty() {
-            self.quick_results = candidates;
-        } else {
-            let mut scored: Vec<(i32, PathBuf)> = candidates
-                .into_iter()
-                .filter_map(|path| fuzzy_path_score(query, &path).map(|score| (score, path)))
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            self.quick_results = scored.into_iter().map(|(_, path)| path).collect();
+    fn schedule_quick_filter(&mut self, cx: &mut Context<Self>) {
+        self.quick_filter_generation = self.quick_filter_generation.wrapping_add(1);
+        let generation = self.quick_filter_generation;
+        if let Some(cancel) = self.quick_filter_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
-        self.quick_results.truncate(MAX_RESULTS);
-        self.quick_sel = self
-            .quick_sel
-            .min(self.quick_results.len().saturating_sub(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.quick_filter_cancel = Some(cancel.clone());
+        self.quick_filtering = true;
+        let files = self.quick_files.clone();
+        let (open, recent) = self.quick_candidate_inputs();
+        let query = self.quick_query.trim().to_string();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let results = filter_quick_candidates(
+                    &files,
+                    &open,
+                    &recent,
+                    &query,
+                    QUICK_OPEN_RESULT_LIMIT,
+                    &cancel,
+                );
+                let cancelled = cancel.load(Ordering::Relaxed);
+                (results, cancelled)
+            });
+            let (results, cancelled) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.quick_filter_generation != generation {
+                    return;
+                }
+                this.quick_filtering = false;
+                this.quick_filter_cancel = None;
+                if !cancelled {
+                    this.quick_results = Arc::new(results);
+                    this.quick_sel = this
+                        .quick_sel
+                        .min(this.quick_results.len().saturating_sub(1));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close_quick_open(&mut self, cx: &mut Context<Self>) {
         self.quick_open = false;
         self.quick_query.clear();
         self.quick_sel = 0;
+        self.quick_filtering = false;
+        self.quick_filter_generation = self.quick_filter_generation.wrapping_add(1);
+        if let Some(cancel) = self.quick_filter_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         cx.notify();
     }
 
@@ -9954,7 +10450,9 @@ impl ZPad {
                 return true;
             }
             "enter" => {
-                if let Some(path) = self.quick_results.get(self.quick_sel).cloned() {
+                if !self.quick_filtering
+                    && let Some(path) = self.quick_results.get(self.quick_sel).cloned()
+                {
                     self.close_quick_open(cx);
                     self.open_path(path, window, cx);
                 }
@@ -9975,7 +10473,7 @@ impl ZPad {
             "backspace" => {
                 self.quick_query.pop();
                 self.quick_sel = 0;
-                self.refresh_quick_results();
+                self.schedule_quick_filter(cx);
                 cx.notify();
                 return true;
             }
@@ -9989,7 +10487,7 @@ impl ZPad {
         {
             self.quick_query.push_str(text);
             self.quick_sel = 0;
-            self.refresh_quick_results();
+            self.schedule_quick_filter(cx);
             cx.notify();
         }
         true
@@ -10015,6 +10513,10 @@ impl ZPad {
         self.workspace_symbol_open = true;
         self.workspace_symbol_query.clear();
         self.workspace_symbol_sel = 0;
+        self.workspace_symbols = Arc::new(Vec::new());
+        self.workspace_symbol_results = Arc::new(Vec::new());
+        self.workspace_symbol_filtering = false;
+        self.workspace_symbol_truncated = false;
         self.show_command_palette = false;
         self.quick_open = false;
         self.show_settings = false;
@@ -10031,8 +10533,14 @@ impl ZPad {
         if let Some(cancel) = self.workspace_symbol_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.workspace_symbol_filter_generation =
+            self.workspace_symbol_filter_generation.wrapping_add(1);
+        if let Some(cancel) = self.workspace_symbol_filter_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.workspace_symbol_open = false;
         self.workspace_symbol_scanning = false;
+        self.workspace_symbol_filtering = false;
         cx.notify();
     }
 
@@ -10045,6 +10553,12 @@ impl ZPad {
         let show_hidden = self.settings.show_hidden;
         let cancel = Arc::new(AtomicBool::new(false));
         self.workspace_symbol_cancel = Some(cancel.clone());
+        self.workspace_symbol_filter_generation =
+            self.workspace_symbol_filter_generation.wrapping_add(1);
+        if let Some(filter_cancel) = self.workspace_symbol_filter_cancel.take() {
+            filter_cancel.store(true, Ordering::Relaxed);
+        }
+        self.workspace_symbol_filtering = false;
         self.workspace_symbol_scanning = true;
         let old_cache = if self.workspace_symbol_root.as_ref() == Some(&root) {
             std::mem::take(&mut self.workspace_symbol_cache)
@@ -10057,16 +10571,26 @@ impl ZPad {
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
                 let mut files = Vec::new();
-                collect_search_files(&root, show_hidden, &cancel, &mut files);
-                let supported: Vec<PathBuf> = files
+                let walk_truncated = collect_search_files_limited(
+                    &root,
+                    show_hidden,
+                    &cancel,
+                    WORKSPACE_SYMBOL_FILE_LIMIT.saturating_mul(4).max(1),
+                    &mut files,
+                );
+                let mut supported: Vec<PathBuf> = files
                     .into_iter()
                     .filter(|path| languages::workspace_language_for_path(path).is_some())
                     .collect();
+                let mut truncated = walk_truncated || supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT;
+                if supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT {
+                    supported.truncate(WORKSPACE_SYMBOL_FILE_LIMIT);
+                }
                 let total_files = supported.len();
                 let mut cache = HashMap::new();
                 let mut symbols = Vec::new();
                 let mut cache_hits = 0usize;
-                for path in supported {
+                'files: for path in supported {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
@@ -10081,6 +10605,12 @@ impl ZPad {
                     {
                         cache_hits += 1;
                         cache.insert(path.clone(), old.clone());
+                        if symbols.len() + old.symbols.len() > WORKSPACE_SYMBOL_LIMIT {
+                            truncated = true;
+                            let room = WORKSPACE_SYMBOL_LIMIT - symbols.len();
+                            symbols.extend(old.symbols.iter().take(room).cloned());
+                            break 'files;
+                        }
                         symbols.extend(old.symbols.iter().cloned());
                         continue;
                     }
@@ -10099,16 +10629,24 @@ impl ZPad {
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .into_owned();
+                    let relative_lower = relative.to_lowercase();
+                    let path_lower = path.to_string_lossy().to_lowercase();
                     let items: Vec<WorkspaceSymbolItem> = records
                         .into_iter()
-                        .map(|record| WorkspaceSymbolItem {
-                            name: record.name,
-                            glyph: workspace_symbol_glyph(&record.kind),
-                            kind: record.kind,
-                            path: path.clone(),
-                            relative: relative.clone(),
-                            line: record.line,
-                            column: record.column,
+                        .map(|record| {
+                            let name_lower = record.name.to_lowercase();
+                            WorkspaceSymbolItem {
+                                name: record.name,
+                                name_lower,
+                                glyph: workspace_symbol_glyph(&record.kind),
+                                kind: record.kind,
+                                path: path.clone(),
+                                path_lower: path_lower.clone(),
+                                relative: relative.clone(),
+                                relative_lower: relative_lower.clone(),
+                                line: record.line,
+                                column: record.column,
+                            }
                         })
                         .collect();
                     cache.insert(
@@ -10119,15 +10657,25 @@ impl ZPad {
                             symbols: items.clone(),
                         },
                     );
-                    symbols.extend(items);
-                    if symbols.len() >= 50_000 {
-                        break;
+                    if symbols.len() + items.len() > WORKSPACE_SYMBOL_LIMIT {
+                        truncated = true;
+                        let room = WORKSPACE_SYMBOL_LIMIT - symbols.len();
+                        symbols.extend(items.into_iter().take(room));
+                        break 'files;
                     }
+                    symbols.extend(items);
                 }
                 let cancelled = cancel.load(Ordering::Relaxed);
-                (symbols, cache, total_files, cache_hits, cancelled)
+                (
+                    symbols,
+                    cache,
+                    total_files,
+                    cache_hits,
+                    cancelled,
+                    truncated,
+                )
             });
-            let (symbols, cache, total_files, cache_hits, cancelled) = task.await;
+            let (symbols, cache, total_files, cache_hits, cancelled, truncated) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.workspace_symbol_generation != generation {
                     return;
@@ -10141,22 +10689,24 @@ impl ZPad {
                 this.workspace_symbol_files = total_files;
                 this.workspace_symbol_cache_hits = cache_hits;
                 this.workspace_symbol_cache = cache;
-                this.workspace_symbols = symbols;
+                this.workspace_symbols = Arc::new(symbols);
+                this.workspace_symbol_truncated = truncated;
                 this.workspace_symbol_cache.retain(|path, _| {
                     this.workspace_symbol_root
                         .as_ref()
                         .is_some_and(|root| path.starts_with(root))
                 });
-                this.refresh_workspace_symbol_results();
+                this.schedule_workspace_symbol_filter(cx);
                 this.status = format!(
-                    "{} symbols in {} files{}",
+                    "{} symbols in {} files{}{}",
                     this.workspace_symbols.len(),
                     this.workspace_symbol_files,
                     if this.workspace_symbol_cache_hits > 0 {
                         format!(" ({} cached)", this.workspace_symbol_cache_hits)
                     } else {
                         String::new()
-                    }
+                    },
+                    if truncated { " (truncated)" } else { "" }
                 );
                 cx.notify();
             });
@@ -10164,50 +10714,52 @@ impl ZPad {
         .detach();
     }
 
-    fn refresh_workspace_symbol_results(&mut self) {
-        const MAX_RESULTS: usize = 120;
-        let query = self.workspace_symbol_query.trim();
-        if query.is_empty() {
-            let mut sorted = self.workspace_symbols.clone();
-            sorted.sort_by(|a, b| {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-                    .then_with(|| a.relative.cmp(&b.relative))
-                    .then_with(|| a.line.cmp(&b.line))
-            });
-            sorted.truncate(MAX_RESULTS);
-            self.workspace_symbol_results = sorted;
-        } else {
-            let mut scored: Vec<(i32, WorkspaceSymbolItem)> = self
-                .workspace_symbols
-                .iter()
-                .filter_map(|item| {
-                    let name_score = fuzzy_name_score(query, &item.name);
-                    let path_score = fuzzy_path_score(query, &item.path).map(|score| score / 4);
-                    let score = match (name_score, path_score) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    }?;
-                    Some((score, item.clone()))
-                })
-                .collect();
-            scored.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.name.cmp(&b.1.name))
-                    .then_with(|| a.1.relative.cmp(&b.1.relative))
-            });
-            self.workspace_symbol_results = scored
-                .into_iter()
-                .take(MAX_RESULTS)
-                .map(|(_, item)| item)
-                .collect();
+    /// Filters symbols off the UI thread. The item's lowercase keys are
+    /// precomputed during the scan and the query is lowered once, so typing
+    /// in this overlay never allocates per-symbol strings or blocks the input.
+    fn schedule_workspace_symbol_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace_symbol_open {
+            return;
         }
-        self.workspace_symbol_sel = self
-            .workspace_symbol_sel
-            .min(self.workspace_symbol_results.len().saturating_sub(1));
+        self.workspace_symbol_filter_generation =
+            self.workspace_symbol_filter_generation.wrapping_add(1);
+        let generation = self.workspace_symbol_filter_generation;
+        if let Some(cancel) = self.workspace_symbol_filter_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.workspace_symbol_filter_cancel = Some(cancel.clone());
+        self.workspace_symbol_filtering = true;
+        let symbols = self.workspace_symbols.clone();
+        let query = self.workspace_symbol_query.trim().to_string();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let results = filter_workspace_symbols(
+                    &symbols,
+                    &query,
+                    WORKSPACE_SYMBOL_RESULT_LIMIT,
+                    &cancel,
+                );
+                let cancelled = cancel.load(Ordering::Relaxed);
+                (results, cancelled)
+            });
+            let (results, cancelled) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace_symbol_filter_generation != generation {
+                    return;
+                }
+                this.workspace_symbol_filtering = false;
+                this.workspace_symbol_filter_cancel = None;
+                if !cancelled {
+                    this.workspace_symbol_results = Arc::new(results);
+                    this.workspace_symbol_sel = this
+                        .workspace_symbol_sel
+                        .min(this.workspace_symbol_results.len().saturating_sub(1));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn jump_to_file_location(
@@ -10243,10 +10795,11 @@ impl ZPad {
                 return true;
             }
             "enter" => {
-                if let Some(item) = self
-                    .workspace_symbol_results
-                    .get(self.workspace_symbol_sel)
-                    .cloned()
+                if !self.workspace_symbol_filtering
+                    && let Some(item) = self
+                        .workspace_symbol_results
+                        .get(self.workspace_symbol_sel)
+                        .cloned()
                 {
                     self.close_workspace_symbols(cx);
                     self.jump_to_file_location(item.path, item.line, item.column, window, cx);
@@ -10268,7 +10821,7 @@ impl ZPad {
             "backspace" => {
                 self.workspace_symbol_query.pop();
                 self.workspace_symbol_sel = 0;
-                self.refresh_workspace_symbol_results();
+                self.schedule_workspace_symbol_filter(cx);
                 cx.notify();
                 return true;
             }
@@ -10282,7 +10835,7 @@ impl ZPad {
         {
             self.workspace_symbol_query.push_str(text);
             self.workspace_symbol_sel = 0;
-            self.refresh_workspace_symbol_results();
+            self.schedule_workspace_symbol_filter(cx);
             cx.notify();
         }
         true
@@ -12544,15 +13097,26 @@ impl ZPad {
     }
 
     fn schedule_git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.schedule_git_refresh_inner(true, cx);
+    }
+
+    /// Edit-driven marker refresh: never runs `git status` and reuses the
+    /// cached repository/HEAD baseline when possible.
+    fn schedule_git_marker_refresh(&mut self, cx: &mut Context<Self>) {
+        self.schedule_git_refresh_inner(false, cx);
+    }
+
+    fn schedule_git_refresh_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
+        let delay = if refresh_status { 180 } else { 260 };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(180))
+                .timer(Duration::from_millis(delay))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.git_generation == generation {
-                    this.refresh_git_state(cx);
+                    this.refresh_git_state_inner(refresh_status, cx);
                 }
             });
         })
@@ -12675,7 +13239,7 @@ impl ZPad {
         );
     }
 
-    fn refresh_git_state(&mut self, cx: &mut Context<Self>) {
+    fn refresh_git_state_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
@@ -12694,55 +13258,107 @@ impl ZPad {
             return;
         };
         self.git_status_path = Some(path.clone());
-        let (current_text, model_version) = match self.docs[doc_index].model().cloned() {
+        let (snapshot, model_version) = match self.docs[doc_index].model().cloned() {
             Some(model)
                 if !self.docs[doc_index].is_large()
                     && !self.docs[doc_index].is_qem()
                     && !self.docs[doc_index].is_hex() =>
             {
-                let version = model.read(cx).version();
-                let text = history::normalize_lf(&model.read(cx).text());
-                (Some(text), Some(version))
+                let model_ref = model.read(cx);
+                let version = model_ref.version();
+                (Some(model_ref.buffer().snapshot()), Some(version))
             }
             _ => (None, None),
         };
+        // Full refreshes re-discover the repository (branch/HEAD can move
+        // externally). Marker-only refreshes reuse a fresh cache entry.
+        let (repo_seed, repo_needs_lookup) = if refresh_status {
+            (None, true)
+        } else {
+            match self.git_repo_cache.get(&path) {
+                Some(cached) if cached.checked.elapsed() <= GIT_REPO_CACHE_TTL => {
+                    (cached.repo.clone(), false)
+                }
+                _ => (None, true),
+            }
+        };
+        let cached_head = self.git_head_cache.get(&path).cloned();
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
-                let Some(repo) = git::repo_for_path(&path) else {
+                let (repo, repo_lookup) = if repo_needs_lookup {
+                    let found = git::repo_for_path(&path);
+                    (found.clone(), Some(found))
+                } else {
+                    (repo_seed, None)
+                };
+                let Some(repo) = repo else {
                     return GitRefreshResult {
                         status: None,
+                        status_refreshed: refresh_status,
                         path,
                         hunks: None,
                         line_changes: None,
                         model_version,
+                        repo_lookup,
+                        head_update: None,
                     };
                 };
-                let file_status = git::file_status(&repo.root, &path).unwrap_or(git::FileStatus {
-                    index: ' ',
-                    worktree: ' ',
-                });
-                let (hunks, line_changes) = match &current_text {
-                    Some(text) => match git::head_text(&repo.root, &path) {
-                        Ok(head) => {
-                            let head = history::normalize_lf(head.as_deref().unwrap_or(""));
-                            (
-                                Some(history::diff_hunks(text, &head)),
-                                Some(history::working_line_changes(text, &head)),
-                            )
+                let file_status = if refresh_status {
+                    Some(
+                        git::file_status(&repo.root, &path).unwrap_or(git::FileStatus {
+                            index: ' ',
+                            worktree: ' ',
+                        }),
+                    )
+                } else {
+                    None
+                };
+                let mut head_update = None;
+                let (hunks, line_changes) = match snapshot {
+                    Some(snapshot) => {
+                        let rope = snapshot.rope();
+                        let text = history::normalize_lf(&rope.text_for_range(0..rope.len()));
+                        let head = match cached_head {
+                            Some(cached) if cached.head == repo.head => Some(cached.text),
+                            _ => match git::head_text(&repo.root, &path) {
+                                Ok(head) => {
+                                    let head = history::normalize_lf(head.as_deref().unwrap_or(""));
+                                    if head.len() <= 2 << 20 {
+                                        head_update = Some(CachedGitHead {
+                                            head: repo.head.clone(),
+                                            text: head.clone(),
+                                        });
+                                    }
+                                    Some(head)
+                                }
+                                Err(_) => None,
+                            },
+                        };
+                        match head {
+                            Some(head) => (
+                                Some(history::diff_hunks(&text, &head)),
+                                Some(history::working_line_changes(&text, &head)),
+                            ),
+                            None => (None, None),
                         }
-                        Err(_) => (None, None),
-                    },
+                    }
                     None => (None, None),
                 };
                 GitRefreshResult {
-                    status: Some(GitStatusState {
+                    status: refresh_status.then(|| GitStatusState {
                         branch: repo.branch,
-                        file_status,
+                        file_status: file_status.unwrap_or(git::FileStatus {
+                            index: ' ',
+                            worktree: ' ',
+                        }),
                     }),
+                    status_refreshed: refresh_status,
                     path,
                     hunks,
                     line_changes,
                     model_version,
+                    repo_lookup,
+                    head_update,
                 }
             });
             let result = task.await;
@@ -12750,7 +13366,37 @@ impl ZPad {
                 if this.git_generation != generation {
                     return;
                 }
-                this.git_status = result.status;
+                let repo_missing = result
+                    .repo_lookup
+                    .as_ref()
+                    .is_some_and(|repo| repo.is_none());
+                if let Some(repo_lookup) = result.repo_lookup {
+                    if this.git_repo_cache.len() >= 64
+                        && !this.git_repo_cache.contains_key(&result.path)
+                    {
+                        this.git_repo_cache.clear();
+                    }
+                    this.git_repo_cache.insert(
+                        result.path.clone(),
+                        CachedGitRepo {
+                            repo: repo_lookup,
+                            checked: Instant::now(),
+                        },
+                    );
+                }
+                if let Some(head_update) = result.head_update {
+                    if this.git_head_cache.len() >= 32
+                        && !this.git_head_cache.contains_key(&result.path)
+                    {
+                        this.git_head_cache.clear();
+                    }
+                    this.git_head_cache.insert(result.path.clone(), head_update);
+                }
+                if result.status_refreshed {
+                    this.git_status = result.status;
+                } else if repo_missing {
+                    this.git_status = None;
+                }
                 let Some(index) = this.doc_index_by_id(doc_id) else {
                     cx.notify();
                     return;
@@ -12794,7 +13440,7 @@ impl ZPad {
         };
         if markers.version != version {
             self.status = "Git markers are refreshing; click again".into();
-            self.schedule_git_refresh(cx);
+            self.schedule_git_marker_refresh(cx);
             cx.notify();
             return;
         }
@@ -17460,8 +18106,28 @@ impl ZPad {
         self.diff_a = Some(a);
         self.diff_b = Some(b);
         self.diff_picker = None;
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        self.diff_picker_loading = false;
+        self.diff_picker_items = Rc::new(Vec::new());
         self.show_diff = true;
         self.build_diff(window, cx);
+    }
+
+    fn close_diff(&mut self, cx: &mut Context<Self>) {
+        self.show_diff = false;
+        self.diff = None;
+        self.diff_a = None;
+        self.diff_b = None;
+        self.compare = None;
+        self.diff_picker = None;
+        self.diff_picker_items = Rc::new(Vec::new());
+        self.diff_picker_loading = false;
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        self.diff_identical = false;
+        self.diff_loading = false;
+        self.diff_load_error = None;
+        self.diff_load_generation = self.diff_load_generation.wrapping_add(1);
+        cx.notify();
     }
 
     fn diff_source_label(&self, source: &DiffSource) -> String {
@@ -17477,8 +18143,12 @@ impl ZPad {
         }
     }
 
-    fn diff_source_text(&self, source: &DiffSource, cx: &App) -> Result<String, String> {
-        match source {
+    /// Captures everything needed to load a compare side. Open documents
+    /// contribute a cheap shared rope snapshot; disk/history/Git sources are
+    /// read by `load_diff_side_text` on a background worker.
+    fn diff_load_side_for(&self, source: &DiffSource, cx: &App) -> Result<DiffLoadSide, String> {
+        let label = self.diff_source_label(source);
+        let kind = match source {
             DiffSource::Doc(index) => {
                 let doc = self
                     .docs
@@ -17490,32 +18160,19 @@ impl ZPad {
                 let model = doc
                     .model()
                     .ok_or_else(|| "The document is still loading".to_string())?;
-                Ok(history::normalize_lf(&model.read(cx).text()))
+                let snapshot = model.read(cx).buffer().snapshot();
+                DiffLoadKind::DocSnapshot(snapshot)
             }
-            DiffSource::Saved { path, encoding, .. } => {
-                let bytes = std::fs::read(path)
-                    .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
-                if bytes.len() > 1 << 20 {
-                    return Err("Each compare side is limited to 1 MB".into());
-                }
-                let text = encoding::decode(&bytes, *encoding)
-                    .map_err(|err| format!("Cannot decode {}: {err}", path.display()))?;
-                Ok(history::normalize_lf(&text))
-            }
-            DiffSource::History { entry, .. } => {
-                let text = history::entry_text(&history::dir(&self.data_dir), entry)
-                    .map_err(|err| format!("Cannot read history snapshot: {err}"))?;
-                Ok(history::normalize_lf(&text))
-            }
-            DiffSource::GitHead { path, .. } => {
-                let repo = git::repo_for_path(path)
-                    .ok_or_else(|| "File is not inside a Git repository".to_string())?;
-                let text = git::head_text(&repo.root, path)
-                    .map_err(|err| format!("git show HEAD failed: {err}"))?
-                    .unwrap_or_default();
-                Ok(history::normalize_lf(&text))
-            }
-        }
+            DiffSource::Saved { path, encoding, .. } => DiffLoadKind::Saved {
+                path: path.clone(),
+                encoding: *encoding,
+            },
+            DiffSource::History { entry, .. } => DiffLoadKind::History {
+                entry: entry.clone(),
+            },
+            DiffSource::GitHead { path, .. } => DiffLoadKind::GitHead { path: path.clone() },
+        };
+        Ok(DiffLoadSide { label, kind })
     }
 
     fn compare_target_for(&self, source: &DiffSource, cx: &App) -> Option<CompareTarget> {
@@ -17550,11 +18207,6 @@ impl ZPad {
             cx.notify();
             return;
         };
-        if !path.is_file() {
-            self.status = "The saved file does not exist yet".into();
-            cx.notify();
-            return;
-        }
         let encoding = doc.encoding;
         let name = self.doc_name(doc);
         let saved = DiffSource::Saved {
@@ -17581,16 +18233,17 @@ impl ZPad {
             cx.notify();
             return;
         }
-        let Some(repo) = git::repo_for_path(&path) else {
-            self.status = "File is not inside a Git repository".into();
-            cx.notify();
-            return;
-        };
         let name = self.doc_name(&self.docs[index]);
-        let head = DiffSource::GitHead {
-            path,
-            label: format!("HEAD ({}) · {name}", repo.branch),
+        let branch = self
+            .git_repo_cache
+            .get(&path)
+            .and_then(|cached| cached.repo.as_ref())
+            .map(|repo| repo.branch.clone());
+        let label = match branch {
+            Some(branch) => format!("HEAD ({branch}) · {name}"),
+            None => format!("HEAD · {name}"),
         };
+        let head = DiffSource::GitHead { path, label };
         self.open_compare_sources(head, DiffSource::Doc(index), window, cx);
     }
 
@@ -17606,29 +18259,65 @@ impl ZPad {
             return;
         };
         let key = history::path_key(&path);
-        let latest = history::read_index(&history::dir(&self.data_dir))
-            .into_iter()
-            .find(|entry| entry.path == key);
-        let Some(entry) = latest else {
-            self.status = "No local history for this file yet".into();
-            cx.notify();
-            return;
-        };
-        let now = history::now_unix();
-        let when = relative_time_label(entry.created_at, now);
-        let name = self.doc_name(&self.docs[index]);
-        let source = DiffSource::History {
-            label: format!(
-                "History ({when}, {}) · {name}",
-                history::format_bytes(entry.size)
-            ),
-            entry,
-        };
-        self.open_compare_sources(source, DiffSource::Doc(index), window, cx);
-        // Side A's picker offers every open document, Saved, HEAD and each
-        // history version of this file for arbitrary comparisons.
-        self.diff_picker = Some(0);
+        let dir = history::dir(&self.data_dir);
+        let base_doc = self.docs[index].id;
+        self.history_compare_generation = self.history_compare_generation.wrapping_add(1);
+        let generation = self.history_compare_generation;
+        self.status = "Loading latest local history…".into();
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let latest = cx
+                .background_executor()
+                .spawn(async move {
+                    history::read_index(&dir)
+                        .into_iter()
+                        .find(|entry| entry.path == key)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.history_compare_generation != generation {
+                    return;
+                }
+                let Some(entry) = latest else {
+                    this.status = "No local history for this file yet".into();
+                    cx.notify();
+                    return;
+                };
+                let Some(index) = this.doc_index_by_id(base_doc) else {
+                    this.status = "The document is no longer open".into();
+                    cx.notify();
+                    return;
+                };
+                if this.docs[index]
+                    .path
+                    .as_deref()
+                    .map(history::path_key)
+                    .as_deref()
+                    != Some(entry.path.as_str())
+                {
+                    this.status = "The active document changed; compare again".into();
+                    cx.notify();
+                    return;
+                }
+                let now = history::now_unix();
+                let when = relative_time_label(entry.created_at, now);
+                let name = this.doc_name(&this.docs[index]);
+                let source = DiffSource::History {
+                    label: format!(
+                        "History ({when}, {}) · {name}",
+                        history::format_bytes(entry.size)
+                    ),
+                    entry,
+                };
+                this.open_compare_sources(source, DiffSource::Doc(index), window, cx);
+                // Side A's picker offers every open document, Saved, HEAD and
+                // each history version of this file for arbitrary comparisons.
+                this.diff_picker = Some(0);
+                this.start_diff_picker_load(0, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn compare_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -17707,6 +18396,8 @@ impl ZPad {
         self.diff = None;
         self.compare = None;
         self.diff_identical = false;
+        self.diff_load_error = None;
+        self.diff_loading = false;
         self.status.clear();
         let (Some(a_source), Some(b_source)) = (self.diff_a.clone(), self.diff_b.clone()) else {
             self.status = "Choose two comparison sides".into();
@@ -17720,77 +18411,115 @@ impl ZPad {
             cx.notify();
             return;
         }
-        let a_label = self.diff_source_label(&a_source);
-        let b_label = self.diff_source_label(&b_source);
-        let a_text = match self.diff_source_text(&a_source, cx) {
-            Ok(text) => text,
+        let a_side = match self.diff_load_side_for(&a_source, cx) {
+            Ok(side) => side,
             Err(err) => {
                 self.status = err;
                 cx.notify();
                 return;
             }
         };
-        let b_text = match self.diff_source_text(&b_source, cx) {
-            Ok(text) => text,
+        let b_side = match self.diff_load_side_for(&b_source, cx) {
+            Ok(side) => side,
             Err(err) => {
                 self.status = err;
                 cx.notify();
                 return;
             }
         };
-        for text in [&a_text, &b_text] {
-            if text.len() > 1 << 20 || file::line_count(text) > 20_000 {
-                self.status = "Each side is limited to 1 MB and 20,000 lines".into();
-                cx.notify();
-                return;
-            }
-        }
+        let a_label = a_side.label.clone();
+        let b_label = b_side.label.clone();
         let a_target = self.compare_target_for(&a_source, cx);
         let b_target = self.compare_target_for(&b_source, cx);
-        let hunks = if a_text == b_text {
-            Vec::new()
-        } else {
-            history::diff_hunks(&a_text, &b_text)
-        };
-        if a_text == b_text {
-            self.diff_identical = true;
-            self.compare = Some(CompareState {
-                a_label,
-                b_label,
-                a_text,
-                b_text,
-                a_target,
-                b_target,
-                hunks,
-            });
-            self.status = "The two sides are identical".into();
-            cx.notify();
-            return;
-        }
-        let old = cx.new(|_| TextModel::new(&a_text));
-        let new = cx.new(|_| TextModel::new(&b_text));
-        let diff = cx.new(|cx| DiffEditor::new(old, new, window, cx));
-        let ignore_whitespace = self.diff_ignore_whitespace;
-        let ignore_case = self.diff_ignore_case;
-        let ignore_blank_lines = self.diff_ignore_blank_lines;
-        diff.update(cx, |diff, cx| {
-            let mut options = diff.options().clone();
-            options.ignore_trim_whitespace = ignore_whitespace;
-            options.ignore_case = ignore_case;
-            options.ignore_blank_lines = ignore_blank_lines;
-            diff.update_options(options, cx);
-        });
-        self.diff = Some(diff);
-        self.compare = Some(CompareState {
-            a_label,
-            b_label,
-            a_text,
-            b_text,
-            a_target,
-            b_target,
-            hunks,
-        });
+        self.diff_load_generation = self.diff_load_generation.wrapping_add(1);
+        let generation = self.diff_load_generation;
+        self.diff_loading = true;
+        let history_dir = history::dir(&self.data_dir);
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let a_text = load_diff_side_text(a_side, &history_dir)?;
+                    let b_text = load_diff_side_text(b_side, &history_dir)?;
+                    for text in [&a_text, &b_text] {
+                        if text.len() > 1 << 20 || file::line_count(text) > 20_000 {
+                            return Err("Each side is limited to 1 MB and 20,000 lines".to_string());
+                        }
+                    }
+                    let identical = a_text == b_text;
+                    let hunks = if identical {
+                        Vec::new()
+                    } else {
+                        history::diff_hunks(&a_text, &b_text)
+                    };
+                    Ok::<_, String>(DiffBuildOutcome {
+                        a_label,
+                        b_label,
+                        a_text,
+                        b_text,
+                        a_target,
+                        b_target,
+                        hunks,
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.diff_load_generation != generation {
+                    return;
+                }
+                this.diff_loading = false;
+                match result {
+                    Ok(outcome) => {
+                        let identical = outcome.a_text == outcome.b_text;
+                        let old = if identical {
+                            None
+                        } else {
+                            Some(cx.new(|_| TextModel::new(&outcome.a_text)))
+                        };
+                        let new = if identical {
+                            None
+                        } else {
+                            Some(cx.new(|_| TextModel::new(&outcome.b_text)))
+                        };
+                        let diff = match (old, new) {
+                            (Some(old), Some(new)) => {
+                                let diff = cx.new(|cx| DiffEditor::new(old, new, window, cx));
+                                let ignore_whitespace = this.diff_ignore_whitespace;
+                                let ignore_case = this.diff_ignore_case;
+                                let ignore_blank_lines = this.diff_ignore_blank_lines;
+                                diff.update(cx, |diff, cx| {
+                                    let mut options = diff.options().clone();
+                                    options.ignore_trim_whitespace = ignore_whitespace;
+                                    options.ignore_case = ignore_case;
+                                    options.ignore_blank_lines = ignore_blank_lines;
+                                    diff.update_options(options, cx);
+                                });
+                                Some(diff)
+                            }
+                            _ => None,
+                        };
+                        this.diff_identical = identical;
+                        this.diff = diff;
+                        this.compare = Some(CompareState {
+                            a_label: outcome.a_label,
+                            b_label: outcome.b_label,
+                            a_text: outcome.a_text,
+                            b_text: outcome.b_text,
+                            a_target: outcome.a_target,
+                            b_target: outcome.b_target,
+                            hunks: outcome.hunks,
+                        });
+                    }
+                    Err(err) => {
+                        this.diff_load_error = Some(err.clone());
+                        this.status = err;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn update_diff_options(&mut self, cx: &mut Context<Self>) {
@@ -17862,82 +18591,138 @@ impl ZPad {
         cx.notify();
     }
 
-    fn diff_picker_items(&mut self, side: u8) -> Vec<DiffPickerItem> {
+    fn start_diff_picker_load(&mut self, side: u8, cx: &mut Context<Self>) {
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        let generation = self.diff_picker_generation;
+        self.diff_picker_loading = true;
+        self.diff_picker_items = Rc::new(Vec::new());
         let current = if side == 0 {
-            self.diff_a.as_ref()
+            self.diff_a.clone()
         } else {
-            self.diff_b.as_ref()
+            self.diff_b.clone()
         };
-        let mut out = Vec::new();
-        for doc in self.open_doc_indices() {
-            let name = self.doc_name(&self.docs[doc]);
-            let source = DiffSource::Doc(doc);
-            out.push(DiffPickerItem {
-                label: name,
-                detail: "Open document".into(),
-                selected: current.is_some_and(|s| s.same_kind(&source)),
-                source,
+        let open_docs: Vec<(usize, String)> = self
+            .open_doc_indices()
+            .into_iter()
+            .map(|doc| (doc, self.doc_name(&self.docs[doc])))
+            .collect();
+        let active_info = self
+            .active_tab()
+            .map(|tab| tab.doc)
+            .and_then(|index| self.docs.get(index))
+            .and_then(|doc| {
+                doc.path
+                    .clone()
+                    .map(|path| (path, doc.encoding, self.doc_name(doc)))
             });
-        }
-        let active_doc = self.active_tab().map(|tab| tab.doc);
-        if let Some(doc_index) = active_doc
-            && let Some(doc) = self.docs.get(doc_index)
-            && let Some(path) = doc.path.clone()
-        {
-            let name = self.doc_name(doc);
-            let saved = DiffSource::Saved {
-                path: path.clone(),
-                encoding: doc.encoding,
-                label: format!("Saved · {name}"),
-            };
-            out.push(DiffPickerItem {
-                label: format!("Saved · {name}"),
-                detail: "Bytes on disk".into(),
-                selected: current.is_some_and(|s| s.same_kind(&saved)),
-                source: saved,
+        let history_dir = history::dir(&self.data_dir);
+        cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for (doc, name) in open_docs {
+                        let source = DiffSource::Doc(doc);
+                        let selected = current
+                            .as_ref()
+                            .is_some_and(|selected| selected.same_kind(&source));
+                        out.push(DiffPickerCacheItem {
+                            label: name,
+                            detail: "Open document".into(),
+                            selected,
+                            source,
+                        });
+                    }
+                    if let Some((path, encoding, name)) = active_info {
+                        let label = format!("Saved · {name}");
+                        let saved = DiffSource::Saved {
+                            path: path.clone(),
+                            encoding,
+                            label: label.clone(),
+                        };
+                        let selected = current
+                            .as_ref()
+                            .is_some_and(|selected| selected.same_kind(&saved));
+                        out.push(DiffPickerCacheItem {
+                            label,
+                            detail: "Bytes on disk".into(),
+                            selected,
+                            source: saved,
+                        });
+                        if let Some(repo) = git::repo_for_path(&path) {
+                            let label = format!("HEAD ({}) · {name}", repo.branch);
+                            let head = DiffSource::GitHead {
+                                path: path.clone(),
+                                label: label.clone(),
+                            };
+                            let selected = current
+                                .as_ref()
+                                .is_some_and(|selected| selected.same_kind(&head));
+                            out.push(DiffPickerCacheItem {
+                                label,
+                                detail: "Repository HEAD version".into(),
+                                selected,
+                                source: head,
+                            });
+                        }
+                        let key = history::path_key(&path);
+                        let now = history::now_unix();
+                        for entry in history::read_index(&history_dir)
+                            .into_iter()
+                            .filter(|entry| entry.path == key)
+                            .take(30)
+                        {
+                            let when = relative_time_label(entry.created_at, now);
+                            let label = format!(
+                                "History ({when}, {}) · {name}",
+                                history::format_bytes(entry.size)
+                            );
+                            let detail = format!(
+                                "{} · {}",
+                                history_source_label(&entry.source),
+                                history::format_bytes(entry.size)
+                            );
+                            let source = DiffSource::History {
+                                label: label.clone(),
+                                entry,
+                            };
+                            let selected = current
+                                .as_ref()
+                                .is_some_and(|selected| selected.same_kind(&source));
+                            out.push(DiffPickerCacheItem {
+                                label,
+                                detail,
+                                selected,
+                                source,
+                            });
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_picker_generation != generation {
+                    return;
+                }
+                this.diff_picker_loading = false;
+                this.diff_picker_items = Rc::new(items);
+                cx.notify();
             });
-            if let Some(repo) = git::repo_for_path(&path) {
-                let head = DiffSource::GitHead {
-                    path: path.clone(),
-                    label: format!("HEAD ({}) · {name}", repo.branch),
-                };
-                out.push(DiffPickerItem {
-                    label: format!("HEAD ({}) · {name}", repo.branch),
-                    detail: "Repository HEAD version".into(),
-                    selected: current.is_some_and(|s| s.same_kind(&head)),
-                    source: head,
-                });
-            }
-            let key = history::path_key(&path);
-            let now = history::now_unix();
-            for entry in history::read_index(&history::dir(&self.data_dir))
-                .into_iter()
-                .filter(|entry| entry.path == key)
-                .take(30)
-            {
-                let when = relative_time_label(entry.created_at, now);
-                let label = format!(
-                    "History ({when}, {}) · {name}",
-                    history::format_bytes(entry.size)
-                );
-                let detail = format!(
-                    "{} · {}",
-                    history_source_label(&entry.source),
-                    history::format_bytes(entry.size)
-                );
-                let source = DiffSource::History {
-                    label: label.clone(),
-                    entry,
-                };
-                out.push(DiffPickerItem {
-                    label,
-                    detail,
-                    selected: current.is_some_and(|s| s.same_kind(&source)),
-                    source,
-                });
-            }
+        })
+        .detach();
+    }
+
+    fn toggle_diff_picker(&mut self, side: u8, cx: &mut Context<Self>) {
+        if self.diff_picker == Some(side) {
+            self.diff_picker = None;
+            self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+            self.diff_picker_loading = false;
+            self.diff_picker_items = Rc::new(Vec::new());
+        } else {
+            self.diff_picker = Some(side);
+            self.start_diff_picker_load(side, cx);
         }
-        out
+        cx.notify();
     }
 
     fn set_diff_side_source(
@@ -17953,6 +18738,9 @@ impl ZPad {
             self.diff_b = Some(source);
         }
         self.diff_picker = None;
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        self.diff_picker_loading = false;
+        self.diff_picker_items = Rc::new(Vec::new());
         self.build_diff(window, cx);
     }
 
@@ -20252,6 +21040,15 @@ impl ZPad {
         self.diff = None;
         self.diff_a = None;
         self.diff_b = None;
+        self.compare = None;
+        self.diff_picker = None;
+        self.diff_picker_items = Rc::new(Vec::new());
+        self.diff_picker_loading = false;
+        self.diff_picker_generation = self.diff_picker_generation.wrapping_add(1);
+        self.diff_identical = false;
+        self.diff_loading = false;
+        self.diff_load_error = None;
+        self.diff_load_generation = self.diff_load_generation.wrapping_add(1);
         self.search_open = false;
         self.show_statistics = false;
         self.show_characters = false;
@@ -20330,7 +21127,11 @@ impl ZPad {
         let preview = tab.preview;
         let editor = tab.editor.clone();
         let show_outline = tab.show_code_outline;
-        let outline = tab.code_outline.clone();
+        let outline = if show_outline {
+            tab.code_outline.clone()
+        } else {
+            Vec::new()
+        };
         if self.docs[doc_index].is_deferred() {
             let name = self.doc_name(&self.docs[doc_index]);
             return div()
@@ -20592,7 +21393,7 @@ impl Render for ZPad {
             });
         }
         self.sync_window_state(window, false, cx);
-        self.refresh_history_if_needed();
+        self.refresh_history_if_needed(cx);
         if self.show_settings && self.settings_language.is_empty() {
             self.settings_language = self
                 .active_doc()
@@ -20714,45 +21515,30 @@ impl Render for ZPad {
         if self.show_settings || self.show_font_picker {
             self.ensure_font_families(cx);
         }
+        if self.show_settings {
+            self.ensure_effective_settings(cx);
+        }
         let t = self.palette();
-        let settings_language = self.settings_language.clone();
-        let settings_lang_picker_open = self.settings_lang_picker_open;
-        let formatter_test = self.formatter_test.clone();
-        let settings_effective = if self.show_settings {
-            let doc = self.active_doc();
-            let path = doc.and_then(|doc| doc.path.clone());
-            let language =
-                doc.and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()));
-            effective_settings_view(
-                &self.settings,
-                path.as_deref(),
-                language.as_deref(),
-                doc.and_then(|doc| doc.tab_size_override),
-            )
-        } else {
-            EffectiveSettingsView {
-                tab_size: self.settings.tab_size,
-                tab_size_source: "Global",
-                use_tabs: self.settings.use_tabs,
-                use_tabs_source: "Global",
-                soft_wrap: self.settings.soft_wrap,
-                soft_wrap_source: "Global",
-                label: String::new(),
-            }
-        };
         let title = self
             .active_doc()
             .map(|doc| self.doc_name(doc))
             .unwrap_or_else(|| "ZPad".into());
-        window.set_window_title(&format!("{title} — ZPad"));
+        let window_title = format!("{title} — ZPad");
+        if self.last_window_title != window_title {
+            window.set_window_title(&window_title);
+            self.last_window_title = window_title;
+        }
 
         let distraction_free = self.distraction_free;
         let sidebar_open = self.sidebar_open && !distraction_free;
         let sidebar_tab = self.sidebar_tab;
-        let history_active_key = self
-            .active_doc()
-            .and_then(|doc| doc.path.as_deref())
-            .map(history::path_key);
+        let history_active_key = if sidebar_open && sidebar_tab == SidebarTab::History {
+            self.active_doc()
+                .and_then(|doc| doc.path.as_deref())
+                .map(history::path_key)
+        } else {
+            None
+        };
         let workspace = self.workspace.clone();
         let show_settings = self.show_settings;
         let show_app_menu = self.show_app_menu;
@@ -20763,18 +21549,15 @@ impl Render for ZPad {
             Vec::new()
         };
         let layout = self.layout.clone();
-        let palette_commands = self.cached_commands();
         let quick_results = if self.quick_open {
             self.quick_results.clone()
         } else {
-            Vec::new()
+            Arc::new(Vec::new())
         };
         let quick_scanning = self.quick_scanning;
-        let workspace_symbol_results = if self.workspace_symbol_open {
-            self.workspace_symbol_results.clone()
-        } else {
-            Vec::new()
-        };
+        let quick_filtering = self.quick_filtering;
+        let quick_files_truncated = self.quick_files_truncated;
+        let workspace_symbol_results = self.workspace_symbol_results.clone();
         let workspace_symbol_query = if self.workspace_symbol_open {
             self.workspace_symbol_query.clone()
         } else {
@@ -20782,13 +21565,18 @@ impl Render for ZPad {
         };
         let workspace_symbol_sel = self.workspace_symbol_sel;
         let workspace_symbol_scanning = self.workspace_symbol_scanning;
+        let workspace_symbol_filtering = self.workspace_symbol_filtering;
+        let workspace_symbol_truncated = self.workspace_symbol_truncated;
         let workspace_symbol_files = self.workspace_symbol_files;
         let workspace_symbol_cache_hits = self.workspace_symbol_cache_hits;
-        let workspace_root_label = self
-            .workspace_symbol_root
-            .as_deref()
-            .map(|root| root.display().to_string())
-            .unwrap_or_default();
+        let workspace_root_label = if self.workspace_symbol_open {
+            self.workspace_symbol_root
+                .as_deref()
+                .map(|root| root.display().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let snippet_results = if self.show_snippets {
             self.snippet_results()
         } else {
@@ -20828,6 +21616,7 @@ impl Render for ZPad {
         } else {
             Vec::new()
         };
+        let active_doc_id = self.active_doc().map(|doc| doc.id);
         let tab_rows: Vec<(usize, String, bool, bool, bool, PaneKind)> = self
             .tabs
             .iter()
@@ -20858,7 +21647,7 @@ impl Render for ZPad {
         let mut open_docs = Vec::new();
         let mut open_doc_seen = HashSet::new();
         for pane in pane_order {
-            for (tab_index, _, _, _, _, tab_pane) in &tab_rows {
+            for (tab_index, name, dirty, _, _, tab_pane) in &tab_rows {
                 if *tab_pane != pane {
                     continue;
                 }
@@ -20866,12 +21655,8 @@ impl Render for ZPad {
                 if !open_doc_seen.insert(doc_index) {
                     continue;
                 }
-                let doc = &self.docs[doc_index];
-                let dirty = self.doc_is_dirty(doc, cx);
-                let is_active = self
-                    .active_doc()
-                    .is_some_and(|active_doc| active_doc.id == doc.id);
-                open_docs.push((doc_index, self.doc_name(doc), dirty, is_active));
+                let is_active = active_doc_id == Some(self.docs[doc_index].id);
+                open_docs.push((doc_index, name.clone(), *dirty, is_active));
             }
         }
         let rename_info = self
@@ -20879,11 +21664,23 @@ impl Render for ZPad {
             .as_ref()
             .map(|rename| (rename.path.clone(), rename.display()));
         let workspace_rows = if sidebar_open && sidebar_tab == SidebarTab::Workspace {
-            self.cached_workspace_rows(rename_info.as_ref())
+            Some(self.cached_workspace_rows(rename_info.as_ref()))
         } else {
-            Rc::new(Vec::new())
+            None
         };
-        self.tree_visible = workspace_rows.iter().map(|row| row.path.clone()).collect();
+        if let Some(rows) = &workspace_rows {
+            let changed = self
+                .tree_visible_source
+                .as_ref()
+                .is_none_or(|source| !Rc::ptr_eq(source, rows));
+            if changed {
+                self.tree_visible = rows.iter().map(|row| row.path.clone()).collect();
+                self.tree_visible_source = Some(rows.clone());
+            }
+        } else if !self.tree_visible.is_empty() || self.tree_visible_source.is_some() {
+            self.tree_visible.clear();
+            self.tree_visible_source = None;
+        }
         let status = if !self.status.is_empty() {
             self.status.clone()
         } else if let Some(notice) = self.session_notice.clone() {
@@ -21206,10 +22003,7 @@ impl Render for ZPad {
                         self.show_diff,
                         cx.listener(|this, _, window, cx| {
                             if this.show_diff {
-                                this.show_diff = false;
-                                this.diff = None;
-                                this.compare = None;
-                                cx.notify();
+                                this.close_diff(cx);
                             } else {
                                 this.open_diff(window, cx);
                             }
@@ -21271,13 +22065,17 @@ impl Render for ZPad {
                             sidebar_tab,
                             workspace.as_ref(),
                             &open_docs,
-                            workspace_rows.as_slice(),
-                            &self.tree_selection,
-                            self.focused_index()
-                                .map(|index| (index, self.tabs[index].code_outline.as_slice())),
-                            &self.history_entries,
+                            workspace_rows.as_ref(),
+                            if sidebar_tab == SidebarTab::FunctionList {
+                                self.focused_index()
+                                    .map(|index| (index, self.tabs[index].flat_outline.clone()))
+                            } else {
+                                None
+                            },
+                            &self.history_rows,
                             self.history_scope_all,
                             history_active_key.as_deref(),
+                            self.history_loading,
                             self.settings.show_hidden,
                             self.sidebar_width,
                             cx,
@@ -21661,6 +22459,22 @@ impl Render for ZPad {
                 )
             })
             .when(show_settings, |el| {
+                let settings_language = self.settings_language.clone();
+                let settings_lang_picker_open = self.settings_lang_picker_open;
+                let formatter_test = self.formatter_test.clone();
+                let settings_effective = self
+                    .effective_settings_cache
+                    .as_ref()
+                    .map(|cache| cache.view.clone())
+                    .unwrap_or_else(|| {
+                        effective_settings_view_with_editorconfig(
+                            &self.settings,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
                 el.child(settings_overlay(
                     &self.settings,
                     &self.settings_query,
@@ -21741,13 +22555,27 @@ impl Render for ZPad {
                 ))
             })
             .when(self.show_diff, |el| {
-                if let Some(compare) = self.compare.clone() {
+                let compare_for_render = self.compare.clone().or_else(|| {
+                    let a = self.diff_a.as_ref()?;
+                    let b = self.diff_b.as_ref()?;
+                    Some(CompareState {
+                        a_label: self.diff_source_label(a),
+                        b_label: self.diff_source_label(b),
+                        a_text: String::new(),
+                        b_text: String::new(),
+                        a_target: None,
+                        b_target: None,
+                        hunks: Vec::new(),
+                    })
+                });
+                if let Some(compare) = compare_for_render {
                     let diff = self.diff.clone();
                     let hunks = compare.hunks.clone();
                     let picker = self.diff_picker;
-                    let picker_items = picker
-                        .map(|side| self.diff_picker_items(side))
-                        .unwrap_or_default();
+                    let picker_items = self.diff_picker_items.clone();
+                    let picker_loading = self.diff_picker_loading;
+                    let diff_loading = self.diff_loading;
+                    let diff_error = self.diff_load_error.clone();
                     let panel = div()
                         .id("diff-panel")
                         .relative()
@@ -21774,9 +22602,7 @@ impl Render for ZPad {
                                     &format!("A: {} ▾", clip_text(&compare.a_label, 26)),
                                     cx,
                                     |this, _window, cx| {
-                                        this.diff_picker =
-                                            (this.diff_picker != Some(0)).then_some(0);
-                                        cx.notify();
+                                        this.toggle_diff_picker(0, cx);
                                     },
                                 ))
                                 .child(diff_side_button(
@@ -21784,9 +22610,7 @@ impl Render for ZPad {
                                     &format!("B: {} ▾", clip_text(&compare.b_label, 26)),
                                     cx,
                                     |this, _window, cx| {
-                                        this.diff_picker =
-                                            (this.diff_picker != Some(1)).then_some(1);
-                                        cx.notify();
+                                        this.toggle_diff_picker(1, cx);
                                     },
                                 ))
                                 .child(diff_side_button(
@@ -21822,14 +22646,7 @@ impl Render for ZPad {
                                         .text_size(px(12.))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_diff = false;
-                                            this.diff = None;
-                                            this.diff_a = None;
-                                            this.diff_b = None;
-                                            this.compare = None;
-                                            this.diff_picker = None;
-                                            this.diff_identical = false;
-                                            cx.notify();
+                                            this.close_diff(cx);
                                         }))
                                         .child("Close"),
                                 ),
@@ -22022,11 +22839,23 @@ impl Render for ZPad {
                                         .min_h(px(0.))
                                         .when_some(diff.clone(), |area, diff| area.child(diff))
                                         .when(diff.is_none(), |area| {
+                                            let (message, color) = if diff_loading {
+                                                ("Loading comparison…".to_string(), t.muted)
+                                            } else if let Some(err) = diff_error {
+                                                (err, 0xFFF08A8A)
+                                            } else {
+                                                (
+                                                    "The two sides are identical.".to_string(),
+                                                    t.muted,
+                                                )
+                                            };
                                             area.flex().items_center().justify_center().child(
                                                 div()
+                                                    .id("diff-status-message")
+                                                    .px(px(12.))
                                                     .text_size(px(12.))
-                                                    .text_color(rgba(t.muted))
-                                                    .child("The two sides are identical."),
+                                                    .text_color(rgba(color))
+                                                    .child(message),
                                             )
                                         }),
                                 ),
@@ -22035,6 +22864,7 @@ impl Render for ZPad {
                             panel.child(diff_picker_overlay(
                                 side,
                                 &picker_items,
+                                picker_loading,
                                 t.surface,
                                 t.surface_hover,
                                 t.border,
@@ -22055,14 +22885,7 @@ impl Render for ZPad {
                             .bg(gpui::rgba(0x00000055))
                             .occlude()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_diff = false;
-                                this.diff = None;
-                                this.diff_a = None;
-                                this.diff_b = None;
-                                this.compare = None;
-                                this.diff_picker = None;
-                                this.diff_identical = false;
-                                cx.notify();
+                                this.close_diff(cx);
                             }))
                             .child(
                                 panel.on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
@@ -22415,6 +23238,8 @@ impl Render for ZPad {
                     &self.quick_query,
                     self.quick_sel,
                     quick_scanning,
+                    quick_filtering,
+                    quick_files_truncated,
                     t.surface,
                     t.border,
                     t.text,
@@ -22426,10 +23251,12 @@ impl Render for ZPad {
             })
             .when(self.workspace_symbol_open, |el| {
                 el.child(workspace_symbol_overlay(
-                    &workspace_symbol_results,
+                    workspace_symbol_results.as_slice(),
                     &workspace_symbol_query,
                     workspace_symbol_sel,
                     workspace_symbol_scanning,
+                    workspace_symbol_filtering,
+                    workspace_symbol_truncated,
                     workspace_symbol_files,
                     workspace_symbol_cache_hits,
                     &workspace_root_label,
@@ -22443,6 +23270,7 @@ impl Render for ZPad {
                 ))
             })
             .when(self.show_command_palette, |el| {
+                let palette_commands = self.cached_commands();
                 el.child(command_palette_overlay(
                     &palette_commands,
                     &self.settings,
@@ -22849,12 +23677,12 @@ fn sidebar(
     tab: SidebarTab,
     workspace: Option<&PathBuf>,
     open_docs: &[(usize, String, bool, bool)],
-    workspace_rows: &[TreeRow],
-    tree_selection: &HashSet<PathBuf>,
-    function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
-    history_entries: &[history::Entry],
+    workspace_rows: Option<&Rc<Vec<TreeRow>>>,
+    function_list: Option<(usize, Rc<Vec<FlatSymbolItem>>)>,
+    history_rows: &Rc<Vec<HistoryRowView>>,
     history_scope_all: bool,
     history_active_key: Option<&str>,
+    history_loading: bool,
     show_hidden: bool,
     width: f32,
     cx: &mut Context<ZPad>,
@@ -22928,17 +23756,18 @@ fn sidebar(
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.))
             .p(px(4.))
             .children(sidebar_content(
                 tab,
                 workspace,
                 open_docs,
                 workspace_rows,
-                tree_selection,
                 function_list,
-                history_entries,
+                history_rows,
                 history_scope_all,
                 history_active_key,
+                history_loading,
                 hover,
                 muted,
                 text,
@@ -22954,12 +23783,12 @@ fn sidebar_content(
     tab: SidebarTab,
     workspace: Option<&PathBuf>,
     open_docs: &[(usize, String, bool, bool)],
-    workspace_rows: &[TreeRow],
-    tree_selection: &HashSet<PathBuf>,
-    function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
-    history_entries: &[history::Entry],
+    workspace_rows: Option<&Rc<Vec<TreeRow>>>,
+    function_list: Option<(usize, Rc<Vec<FlatSymbolItem>>)>,
+    history_rows: &Rc<Vec<HistoryRowView>>,
     history_scope_all: bool,
     history_active_key: Option<&str>,
+    history_loading: bool,
     hover: u32,
     muted: u32,
     text: u32,
@@ -23082,121 +23911,166 @@ fn sidebar_content(
                     )
                     .into_any_element(),
             ];
-            items.extend(workspace_rows.iter().map(|row| {
-                let path = row.path.clone();
-                let path_for_menu = path.clone();
-                let path_for_drop = path.clone();
-                let drag_paths = if row.selected && tree_selection.len() > 1 {
-                    tree_selection.iter().cloned().collect::<Vec<_>>()
-                } else {
-                    vec![path.clone()]
-                };
-                let is_dir = row.is_dir;
-                let open = row.open;
-                let selected = row.selected;
-                let renaming = row.renaming.clone();
-                let id = path.to_string_lossy().into_owned();
-                div()
-                    .id(id)
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .pl(px(8. + row.depth as f32 * 12.))
-                    .pr(px(6.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .text_color(rgba(if selected { text } else { muted }))
-                    .when(selected, |el| el.bg(rgba(hover)))
-                    .hover(move |style| style.bg(rgba(hover)))
-                    .on_drag(FileDrag { paths: drag_paths }, |drag, _, _, cx| {
-                        cx.new(|_| drag.clone())
-                    })
-                    .on_drop(cx.listener(move |this, drag: &FileDrag, _, cx| {
-                        if is_dir {
-                            this.move_paths(drag.paths.clone(), path_for_drop.clone(), cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        let modifiers = event.modifiers();
-                        let double = matches!(
-                            event,
-                            ClickEvent::Mouse(click) if click.down.click_count >= 2
-                        );
-                        if modifiers.control || modifiers.platform {
-                            this.toggle_tree_selection(&path, cx);
-                            return;
-                        }
-                        if modifiers.shift {
-                            this.select_tree_range(&path, cx);
-                            return;
-                        }
-                        this.tree_selection.clear();
-                        this.tree_selection.insert(path.clone());
-                        this.tree_anchor = Some(path.clone());
-                        if is_dir {
-                            // The first click of a double-click already
-                            // toggled it; don't toggle straight back.
-                            if !double {
-                                if !this.open_folders.remove(&path) {
-                                    this.open_folders.insert(path.clone());
-                                }
-                                cx.notify();
-                            }
+            let rows = workspace_rows
+                .cloned()
+                .unwrap_or_else(|| Rc::new(Vec::new()));
+            let view = cx.entity().downgrade();
+            let list = uniform_list(
+                "workspace-tree-list",
+                rows.len(),
+                move |range, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for index in range {
+                        let Some(row) = rows.get(index).cloned() else {
+                            continue;
+                        };
+                        let path = row.path.clone();
+                        let path_for_menu = path.clone();
+                        let path_for_drop = path.clone();
+                        let drag_view = view.clone();
+                        let drag_paths = if row.selected {
+                            drag_view
+                                .upgrade()
+                                .map(|entity| {
+                                    let state = entity.read(cx);
+                                    if state.tree_selection.len() > 1 {
+                                        state.tree_selection.iter().cloned().collect::<Vec<_>>()
+                                    } else {
+                                        vec![path.clone()]
+                                    }
+                                })
+                                .unwrap_or_else(|| vec![path.clone()])
                         } else {
-                            if double {
-                                this.open_path(path.clone(), window, cx);
-                            } else {
-                                this.open_preview_path(path.clone(), window, cx);
-                            }
-                        }
-                    }))
-                    .on_aux_click(cx.listener({
-                        let path = path_for_menu;
-                        move |this, event: &gpui::ClickEvent, _window, cx| {
-                            this.select_tree_path_for_menu(&path, cx);
-                            let position = event.position();
-                            this.context_menu = Some(ContextMenu {
-                                path: path.clone(),
-                                is_dir,
-                                x: f32::from(position.x),
-                                y: f32::from(position.y),
-                            });
-                            cx.notify();
-                        }
-                    }))
-                    .child(if is_dir {
-                        if open { "▾" } else { "▸" }
-                    } else {
-                        " "
-                    })
-                    .child(if is_dir { "▣" } else { "▤" })
-                    .child(if let Some(value) = renaming {
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .px(px(3.))
-                            .rounded(px(3.))
-                            .bg(rgba(hover))
-                            .whitespace_nowrap()
-                            .child(value)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(row.name.clone())
-                            .into_any_element()
-                    })
-                    .into_any_element()
-            }));
+                            vec![path.clone()]
+                        };
+                        let is_dir = row.is_dir;
+                        let open = row.open;
+                        let selected = row.selected;
+                        let renaming = row.renaming.clone();
+                        let name = row.name.clone();
+                        let id = path.to_string_lossy().into_owned();
+                        let click_view = view.clone();
+                        let drop_view = view.clone();
+                        let aux_view = view.clone();
+                        items.push(
+                            div()
+                                .id(id)
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .pl(px(8. + row.depth as f32 * 12.))
+                                .pr(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgba(if selected { text } else { muted }))
+                                .when(selected, |el| el.bg(rgba(hover)))
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_drag(FileDrag { paths: drag_paths }, |drag, _, _, cx| {
+                                    cx.new(|_| drag.clone())
+                                })
+                                .on_drop(move |drag: &FileDrag, _window, cx| {
+                                    let _ = drop_view.update(cx, |this, cx| {
+                                        if is_dir {
+                                            this.move_paths(
+                                                drag.paths.clone(),
+                                                path_for_drop.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                })
+                                .on_click(move |event: &ClickEvent, window, cx| {
+                                    let modifiers = event.modifiers();
+                                    let double = matches!(
+                                        event,
+                                        ClickEvent::Mouse(click) if click.down.click_count >= 2
+                                    );
+                                    if modifiers.control || modifiers.platform {
+                                        let _ = click_view.update(cx, |this, cx| {
+                                            this.toggle_tree_selection(&path, cx);
+                                        });
+                                        return;
+                                    }
+                                    if modifiers.shift {
+                                        let _ = click_view.update(cx, |this, cx| {
+                                            this.select_tree_range(&path, cx);
+                                        });
+                                        return;
+                                    }
+                                    let _ = click_view.update(cx, |this, cx| {
+                                        this.tree_selection.clear();
+                                        this.tree_selection.insert(path.clone());
+                                        this.tree_anchor = Some(path.clone());
+                                        if is_dir {
+                                            // The first click of a double-click already
+                                            // toggled it; don't toggle straight back.
+                                            if !double {
+                                                if !this.open_folders.remove(&path) {
+                                                    this.open_folders.insert(path.clone());
+                                                }
+                                                cx.notify();
+                                            }
+                                        } else if double {
+                                            this.open_path(path.clone(), window, cx);
+                                        } else {
+                                            this.open_preview_path(path.clone(), window, cx);
+                                        }
+                                    });
+                                })
+                                .on_aux_click(move |event: &gpui::ClickEvent, _window, cx| {
+                                    let position = event.position();
+                                    let path = path_for_menu.clone();
+                                    let _ = aux_view.update(cx, |this, cx| {
+                                        this.select_tree_path_for_menu(&path, cx);
+                                        this.context_menu = Some(ContextMenu {
+                                            path: path.clone(),
+                                            is_dir,
+                                            x: f32::from(position.x),
+                                            y: f32::from(position.y),
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                                .child(if is_dir {
+                                    if open { "▾" } else { "▸" }
+                                } else {
+                                    " "
+                                })
+                                .child(if is_dir { "▣" } else { "▤" })
+                                .child(if let Some(value) = renaming {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .px(px(3.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(hover))
+                                        .whitespace_nowrap()
+                                        .child(value)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(name)
+                                        .into_any_element()
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    items
+                },
+            )
+            .flex_1()
+            .min_h(px(0.));
+            items.push(list.into_any_element());
             items
         }
         SidebarTab::FunctionList => {
-            let Some((tab_index, symbols)) = function_list else {
+            let Some((tab_index, flat)) = function_list else {
                 return vec![
                     div()
                         .p(px(10.))
@@ -23206,7 +24080,6 @@ fn sidebar_content(
                         .into_any_element(),
                 ];
             };
-            let flat = gpui_monaco::outline::flatten_symbols(symbols);
             if flat.is_empty() {
                 return vec![
                     div()
@@ -23217,56 +24090,49 @@ fn sidebar_content(
                         .into_any_element(),
                 ];
             }
-            let mut list = div()
-                .id("function-list")
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .overflow_y_scroll()
-                .p(px(2.));
-            for (index, (depth, _container, symbol)) in flat.into_iter().enumerate() {
-                let point = symbol.selection_range.start;
-                let glyph = match symbol.kind {
-                    gpui_monaco::providers::SymbolKind::Class => "C",
-                    gpui_monaco::providers::SymbolKind::Struct => "S",
-                    gpui_monaco::providers::SymbolKind::Enum => "E",
-                    gpui_monaco::providers::SymbolKind::Interface => "I",
-                    gpui_monaco::providers::SymbolKind::Method => "m",
-                    gpui_monaco::providers::SymbolKind::Function => "ƒ",
-                    gpui_monaco::providers::SymbolKind::Module => "M",
-                    gpui_monaco::providers::SymbolKind::Constant => "k",
-                    gpui_monaco::providers::SymbolKind::Field
-                    | gpui_monaco::providers::SymbolKind::Property => "p",
-                    _ => "·",
-                };
-                list = list.child(
-                    div()
-                        .id(("function-row", index))
-                        .min_h(px(22.))
-                        .px(px(5.))
-                        .pl(px(5. + depth as f32 * 10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(rgba(text))
-                        .hover(move |style| style.bg(rgba(hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.reveal_code_symbol(tab_index, point, window, cx);
-                        }))
-                        .child(div().w(px(10.)).text_color(rgba(muted)).child(glyph))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(symbol.name.clone()),
-                        ),
-                );
-            }
+            let view = cx.entity().downgrade();
+            let list = uniform_list("function-list", flat.len(), move |range, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(item) = flat.get(index).cloned() else {
+                        continue;
+                    };
+                    let point = item.point;
+                    let click_view = view.clone();
+                    items.push(
+                        div()
+                            .id(("function-row", index))
+                            .h(px(22.))
+                            .px(px(5.))
+                            .pl(px(5. + item.depth as f32 * 10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(rgba(text))
+                            .hover(move |style| style.bg(rgba(hover)))
+                            .on_click(move |_, window, cx| {
+                                let _ = click_view.update(cx, |this, cx| {
+                                    this.reveal_code_symbol(tab_index, point, window, cx);
+                                });
+                            })
+                            .child(div().w(px(10.)).text_color(rgba(muted)).child(item.glyph))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(item.name),
+                            ),
+                    );
+                }
+                items
+            })
+            .flex_1()
+            .min_h(px(0.));
             vec![list.into_any_element()]
         }
         SidebarTab::History => {
@@ -23321,58 +24187,50 @@ fn sidebar_content(
                         div()
                             .text_size(px(10.))
                             .text_color(rgba(muted))
-                            .child(format!("{}", history_entries.len())),
+                            .child(format!(
+                                "{}{}",
+                                history_rows.len(),
+                                if history_loading { "…" } else { "" }
+                            )),
                     )
                     .into_any_element(),
             );
-            if history_entries.is_empty() {
+            if history_rows.is_empty() {
                 items.push(
                     div()
                         .p(px(10.))
                         .text_size(px(11.))
                         .text_color(rgba(muted))
-                        .child(if history_scope_all {
+                        .child(if history_loading {
+                            "Loading history…"
+                        } else if history_scope_all {
                             "No saved history yet. Saving with Local history enabled captures the previous version."
                         } else {
                             "No saved history for this file. Saving with Local history enabled captures the previous version."
                         })
                         .into_any_element(),
                 );
+                return items;
             }
             let active_key = history_active_key.map(str::to_string);
-            let now = history::now_unix();
-            items.extend(
-                history_entries
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, entry)| {
-                        let time = relative_time_label(entry.created_at, now);
-                        let file_name = Path::new(&entry.path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| entry.path.clone());
-                        let detail = if history_scope_all {
-                            format!(
-                                "{} · {} · {} · {}",
-                                file_name,
-                                history_source_label(&entry.source),
-                                history::format_bytes(entry.size),
-                                time
-                            )
-                        } else {
-                            format!(
-                                "{} · {} · {}",
-                                history_source_label(&entry.source),
-                                history::format_bytes(entry.size),
-                                time
-                            )
-                        };
-                        let can_diff = active_key.as_deref() == Some(entry.path.as_str());
-                        let entry_for_diff = entry.clone();
+            let rows = history_rows.clone();
+            let view = cx.entity().downgrade();
+            let list = uniform_list("history-list", rows.len(), move |range, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(row) = rows.get(index).cloned() else {
+                        continue;
+                    };
+                    let can_diff = active_key.as_deref() == Some(row.entry.path.as_str());
+                    let entry = row.entry;
+                    let entry_for_click = entry.clone();
+                    let entry_for_diff = entry;
+                    let click_view = view.clone();
+                    let diff_view = view.clone();
+                    items.push(
                         div()
                             .id(("history-row", index))
-                            .min_h(px(34.))
+                            .h(px(34.))
                             .px(px(8.))
                             .py(px(3.))
                             .flex()
@@ -23381,9 +24239,12 @@ fn sidebar_content(
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgba(hover)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_history_tab(entry.clone(), window, cx);
-                            }))
+                            .on_click(move |_, window, cx| {
+                                let entry = entry_for_click.clone();
+                                let _ = click_view.update(cx, |this, cx| {
+                                    this.open_history_tab(entry, window, cx);
+                                });
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -23392,7 +24253,10 @@ fn sidebar_content(
                                     .flex_col()
                                     .justify_center()
                                     .child(
-                                        div().text_size(px(11.)).text_color(rgba(text)).child(time),
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(text))
+                                            .child(row.time),
                                     )
                                     .child(
                                         div()
@@ -23400,7 +24264,7 @@ fn sidebar_content(
                                             .text_color(rgba(muted))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .child(detail),
+                                            .child(row.detail),
                                     ),
                             )
                             .when(can_diff, |row| {
@@ -23414,15 +24278,24 @@ fn sidebar_content(
                                         .text_size(px(9.))
                                         .text_color(rgba(muted))
                                         .hover(move |style| style.bg(rgba(hover)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_history_entry(entry_for_diff.clone(), cx);
-                                        }))
+                                        .on_click(move |_, _window, cx| {
+                                            let entry = entry_for_diff.clone();
+                                            let _ = diff_view.update(cx, |this, cx| {
+                                                cx.stop_propagation();
+                                                this.open_history_entry(entry, cx);
+                                            });
+                                        })
                                         .child("Diff"),
                                 )
                             })
-                            .into_any_element()
-                    }),
-            );
+                            .into_any_element(),
+                    );
+                }
+                items
+            })
+            .flex_1()
+            .min_h(px(0.));
+            items.push(list.into_any_element());
             items
         }
         SidebarTab::Home => vec![
@@ -24973,6 +25846,19 @@ fn collect_search_files(
     cancel: &AtomicBool,
     out: &mut Vec<PathBuf>,
 ) {
+    let _ = collect_search_files_limited(root, show_hidden, cancel, usize::MAX, out);
+}
+
+/// Collects at most `limit` searchable files. Returns true when another
+/// searchable file exists beyond the limit, so callers can report truncation
+/// without materializing an unbounded path list first.
+fn collect_search_files_limited(
+    root: &Path,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    limit: usize,
+    out: &mut Vec<PathBuf>,
+) -> bool {
     // `ignore` supplies the same hidden/symlink safety as the old manual
     // walk, plus `.gitignore` and `.ignore` support. Requiring a `.git`
     // directory would silently disable ignore files in plain workspaces, so
@@ -24993,7 +25879,7 @@ fn collect_search_files(
         });
     for entry in builder.build() {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let Ok(entry) = entry else {
             continue;
@@ -25005,9 +25891,13 @@ fn collect_search_files(
             continue;
         }
         if is_searchable_file(entry.path()) {
+            if out.len() >= limit {
+                return true;
+            }
             out.push(entry.into_path());
         }
     }
+    false
 }
 
 fn should_skip_search_entry(name: &str, skip_hidden: bool) -> bool {
@@ -25119,9 +26009,7 @@ fn search_large_path(
     Some((out, outcome.truncated))
 }
 
-fn fuzzy_name_score(query: &str, name: &str) -> Option<i32> {
-    let haystack = name.to_lowercase();
-    let needle = query.to_lowercase();
+fn fuzzy_name_score_lower(needle: &str, haystack: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -25129,7 +26017,7 @@ fn fuzzy_name_score(query: &str, name: &str) -> Option<i32> {
     let mut cursor = 0usize;
     let mut previous: Option<usize> = None;
     for ch in needle.chars() {
-        let found = haystack[cursor..].find(ch)? + cursor;
+        let found = haystack.get(cursor..)?.find(ch)? + cursor;
         if let Some(previous) = previous {
             if found == previous + 1 {
                 score += 10;
@@ -25150,18 +26038,21 @@ fn fuzzy_name_score(query: &str, name: &str) -> Option<i32> {
     }
     if haystack == needle {
         score += 100;
-    } else if haystack.starts_with(&needle) {
+    } else if haystack.starts_with(needle) {
         score += 50;
-    } else if haystack.contains(&needle) {
+    } else if haystack.contains(needle) {
         score += 20;
     }
     score -= (haystack.len() / 4) as i32;
     Some(score)
 }
 
-fn fuzzy_path_score(query: &str, path: &Path) -> Option<i32> {
-    let haystack = path.to_string_lossy().to_lowercase();
-    let needle = query.to_lowercase();
+#[cfg(test)]
+fn fuzzy_name_score(query: &str, name: &str) -> Option<i32> {
+    fuzzy_name_score_lower(&query.to_lowercase(), &name.to_lowercase())
+}
+
+fn fuzzy_path_score_lower(needle: &str, haystack: &str, name: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -25169,7 +26060,7 @@ fn fuzzy_path_score(query: &str, path: &Path) -> Option<i32> {
     let mut cursor = 0usize;
     let mut previous: Option<usize> = None;
     for ch in needle.chars() {
-        let found = haystack[cursor..].find(ch)? + cursor;
+        let found = haystack.get(cursor..)?.find(ch)? + cursor;
         if let Some(previous) = previous {
             if found == previous + 1 {
                 score += 8;
@@ -25188,17 +26079,163 @@ fn fuzzy_path_score(query: &str, path: &Path) -> Option<i32> {
         previous = Some(found);
         cursor = found + ch.len_utf8();
     }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if name.starts_with(&needle) {
+    if name.starts_with(needle) {
         score += 40;
-    } else if name.contains(&needle) {
+    } else if name.contains(needle) {
         score += 20;
     }
     score -= (haystack.len() / 8) as i32;
     Some(score)
+}
+
+#[cfg(test)]
+fn fuzzy_path_score(query: &str, path: &Path) -> Option<i32> {
+    let haystack = path.to_string_lossy().to_lowercase();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    fuzzy_path_score_lower(&query.to_lowercase(), &haystack, &name)
+}
+
+fn filter_quick_candidates(
+    files: &[QuickFileEntry],
+    open_paths: &[PathBuf],
+    recent_paths: &[PathBuf],
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<PathBuf> {
+    if limit == 0 || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let needle = query.trim().to_lowercase();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut owned: Vec<QuickFileEntry> = Vec::new();
+    for path in open_paths {
+        if seen.insert(path.clone()) {
+            owned.push(QuickFileEntry::new(path.clone()));
+        }
+    }
+    for path in recent_paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            owned.push(QuickFileEntry::new(path.clone()));
+        }
+    }
+    if needle.is_empty() {
+        let mut out: Vec<PathBuf> = Vec::with_capacity(limit.min(owned.len() + files.len()));
+        for entry in &owned {
+            if out.len() >= limit {
+                return out;
+            }
+            out.push(entry.path.clone());
+        }
+        for entry in files {
+            if out.len() >= limit {
+                break;
+            }
+            if !seen.contains(&entry.path) {
+                out.push(entry.path.clone());
+            }
+        }
+        return out;
+    }
+    enum Candidate {
+        Owned(usize),
+        File(usize),
+    }
+    let mut scored: Vec<(i32, Candidate)> = Vec::new();
+    for (index, entry) in owned.iter().enumerate() {
+        if let Some(score) = fuzzy_path_score_lower(&needle, &entry.path_lower, &entry.name_lower) {
+            scored.push((score, Candidate::Owned(index)));
+        }
+    }
+    for (index, entry) in files.iter().enumerate() {
+        if index % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if seen.contains(&entry.path) {
+            continue;
+        }
+        if let Some(score) = fuzzy_path_score_lower(&needle, &entry.path_lower, &entry.name_lower) {
+            scored.push((score, Candidate::File(index)));
+        }
+    }
+    let path_of = |candidate: &Candidate| -> &Path {
+        match candidate {
+            Candidate::Owned(index) => &owned[*index].path,
+            Candidate::File(index) => &files[*index].path,
+        }
+    };
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| path_of(&a.1).cmp(path_of(&b.1))));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, candidate)| path_of(&candidate).to_path_buf())
+        .collect()
+}
+
+fn filter_workspace_symbols(
+    symbols: &[WorkspaceSymbolItem],
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<WorkspaceSymbolItem> {
+    if limit == 0 || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        let mut order: Vec<usize> = (0..symbols.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let a = &symbols[a];
+            let b = &symbols[b];
+            a.name_lower
+                .cmp(&b.name_lower)
+                .then_with(|| a.relative_lower.cmp(&b.relative_lower))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        return order
+            .into_iter()
+            .take(limit)
+            .map(|index| symbols[index].clone())
+            .collect();
+    }
+    let mut scored: Vec<(i32, usize)> = Vec::new();
+    for (index, item) in symbols.iter().enumerate() {
+        if index % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let name_score = fuzzy_name_score_lower(&needle, &item.name_lower);
+        let path_score =
+            fuzzy_path_score_lower(&needle, &item.path_lower, &item.name_lower).map(|s| s / 4);
+        let score = match (name_score, path_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(score) = score {
+            scored.push((score, index));
+        }
+    }
+    scored.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| symbols[a.1].name.cmp(&symbols[b.1].name))
+            .then_with(|| symbols[a.1].relative.cmp(&symbols[b.1].relative))
+            .then_with(|| symbols[a.1].line.cmp(&symbols[b.1].line))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, index)| symbols[index].clone())
+        .collect()
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -25425,8 +26462,8 @@ fn search_overlay(
                             .text_color(rgba(if active { text } else { muted }))
                             .when(active, |el| el.bg(rgba(accent)))
                             .hover(move |style| style.bg(rgba(hover)))
-                            .on_click(move |_, _window, cx| {
-                                let _ = reveal_view.update_in(cx, |this, window, cx| {
+                            .on_click(move |_, window, cx| {
+                                let _ = reveal_view.update(cx, |this, cx| {
                                     this.reveal_search(
                                         target.clone(),
                                         start,
@@ -27077,7 +28114,8 @@ fn diff_toggle_button(
 #[allow(clippy::too_many_arguments)]
 fn diff_picker_overlay(
     side: u8,
-    items: &[DiffPickerItem],
+    items: &[DiffPickerCacheItem],
+    loading: bool,
     surface: u32,
     hover: u32,
     border: u32,
@@ -27115,6 +28153,16 @@ fn diff_picker_overlay(
                     "Compare side B"
                 }),
         );
+    if loading {
+        panel = panel.child(
+            div()
+                .px(px(6.))
+                .py(px(8.))
+                .text_size(px(11.))
+                .text_color(rgba(muted))
+                .child("Loading sources…"),
+        );
+    }
     for (index, item) in items.iter().cloned().enumerate() {
         let id = ("diff-pick-row", index);
         panel = panel.child(
@@ -28154,6 +29202,8 @@ fn workspace_symbol_overlay(
     query: &str,
     selected: usize,
     scanning: bool,
+    filtering: bool,
+    truncated: bool,
     total_files: usize,
     cache_hits: usize,
     root: &str,
@@ -28182,6 +29232,8 @@ fn workspace_symbol_overlay(
                 .text_color(rgba(muted))
                 .child(if scanning {
                     "Scanning workspace symbols…".to_string()
+                } else if filtering {
+                    "Filtering symbols…".to_string()
                 } else if query.trim().is_empty() {
                     "No symbols found in supported files".to_string()
                 } else {
@@ -28304,11 +29356,18 @@ fn workspace_symbol_overlay(
                         .text_size(px(10.))
                         .text_color(rgba(muted))
                         .child(format!(
-                            "{} symbols · {} file{}{}{}",
+                            "{} symbols · {} file{}{}{}{}",
                             results.len(),
                             total_files,
                             if total_files == 1 { "" } else { "s" },
-                            if scanning { " · scanning…" } else { "" },
+                            if scanning {
+                                " · scanning…"
+                            } else if filtering {
+                                " · filtering…"
+                            } else {
+                                ""
+                            },
+                            if truncated { " · truncated" } else { "" },
                             if cache_hits > 0 {
                                 format!(" · {cache_hits} cached")
                             } else {
@@ -28330,6 +29389,8 @@ fn quick_open_overlay(
     query: &str,
     selected: usize,
     scanning: bool,
+    filtering: bool,
+    truncated: bool,
     surface: u32,
     border: u32,
     text: u32,
@@ -28355,6 +29416,8 @@ fn quick_open_overlay(
                 .text_color(rgba(muted))
                 .child(if scanning {
                     "Scanning workspace…"
+                } else if filtering {
+                    "Filtering files…"
                 } else {
                     "No matching files"
                 }),
@@ -28467,10 +29530,17 @@ fn quick_open_overlay(
                         .text_size(px(10.))
                         .text_color(rgba(muted))
                         .child(format!(
-                            "{} file{}{}",
+                            "{} file{}{}{}",
                             paths.len(),
                             if paths.len() == 1 { "" } else { "s" },
-                            if scanning { " · scanning…" } else { "" }
+                            if scanning {
+                                " · scanning…"
+                            } else if filtering {
+                                " · filtering…"
+                            } else {
+                                ""
+                            },
+                            if truncated { " · capped" } else { "" }
                         ))
                         .child("Enter open · ↑↓ select · Esc close"),
                 ),
@@ -31723,17 +32793,23 @@ fn settings_overlay(
     let large_file_visible = m("large file threshold size mb read-only mmap view");
     let huge_file_visible = m("qem huge file threshold engine editable");
     let encoding_visible = m("default encoding utf-8 utf8 gbk gb18030 big5 utf-16");
-    let shortcut_rows: Vec<bool> = CommandId::ALL
-        .iter()
-        .map(|command| {
-            m(&format!(
-                "{} {}",
-                command.label(),
-                shortcut_setting_label(settings, *command)
-            ))
-        })
-        .collect();
-    let shortcuts_visible = shortcut_rows.iter().any(|visible| *visible);
+    let shortcut_entries: Vec<(usize, CommandId)> = if query_lower.is_empty() {
+        CommandId::ALL.iter().copied().enumerate().collect()
+    } else {
+        CommandId::ALL
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, command)| {
+                m(&format!(
+                    "{} {}",
+                    command.label(),
+                    shortcut_setting_label(settings, *command)
+                ))
+            })
+            .collect()
+    };
+    let shortcuts_visible = !shortcut_entries.is_empty();
     let no_results = filtering
         && !(font_section
             || theme_visible
@@ -32210,22 +33286,20 @@ fn settings_overlay(
                             settings.history_max_file_mb
                         )),
                 )
-                .child(
-                    div()
-                        .when(!language_overrides_visible, |el| el.hidden())
-                        .child(settings_language_overrides_section(
-                            settings,
-                            settings_language,
-                            settings_lang_picker_open,
-                            effective,
-                            surface,
-                            border,
-                            muted,
-                            accent,
-                            text,
-                            cx,
-                        )),
-                )
+                .when(language_overrides_visible, |el| {
+                    el.child(settings_language_overrides_section(
+                        settings,
+                        settings_language,
+                        settings_lang_picker_open,
+                        effective,
+                        surface,
+                        border,
+                        muted,
+                        accent,
+                        text,
+                        cx,
+                    ))
+                })
                 .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
                 .child(
                     div()
@@ -32258,21 +33332,19 @@ fn settings_overlay(
                             },
                         )),
                 )
-                .child(
-                    div()
-                        .when(!format_visible, |el| el.hidden())
-                        .child(settings_formatter_section(
-                            settings,
-                            settings_language,
-                            formatter_test,
-                            surface,
-                            border,
-                            muted,
-                            accent,
-                            text,
-                            cx,
-                        )),
-                )
+                .when(format_visible, |el| {
+                    el.child(settings_formatter_section(
+                        settings,
+                        settings_language,
+                        formatter_test,
+                        surface,
+                        border,
+                        muted,
+                        accent,
+                        text,
+                        cx,
+                    ))
+                })
                 .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
                 .child(
                     div()
@@ -32924,15 +33996,14 @@ fn settings_overlay(
                         .flex()
                         .flex_col()
                         .gap(px(1.))
-                        .children(CommandId::ALL.iter().copied().enumerate().map(|(command_index, command)| {
+                        .children(shortcut_entries.into_iter().map(|(command_index, command)| {
                             let label = clip_text(command.label(), 32);
                             let shortcut = shortcut_setting_label(settings, command);
                             let recording_here = recording == Some(command);
                             div()
                                 .id(("shortcut-row", command_index))
-                                                                .min_h(px(26.))
+                                .min_h(px(26.))
                                 .flex()
-                                .when(!shortcut_rows[command_index], |el| el.hidden())
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
@@ -33626,11 +34697,7 @@ fn main() {
                         this.show_snippets = false;
                         this.context_menu = None;
                         this.tab_context = None;
-                        this.show_diff = false;
-                        this.diff = None;
-                        this.diff_a = None;
-                        this.diff_b = None;
-                        this.compare = None;
+                        this.close_diff(cx);
                         this.workspace_symbol_open = false;
                         cx.notify();
                     });
@@ -34012,6 +35079,109 @@ mod tests {
             fuzzy_path_score("", Path::new("/work/src/main.rs")),
             Some(0)
         );
+    }
+
+    #[test]
+    fn quick_filter_prefers_lowercase_cache_limits_and_cancels() {
+        let root = scratch_dir("quick-filter");
+        let main = root.join("main.rs");
+        let notes = root.join("notes.md");
+        let lib = root.join("src").join("lib.rs");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(&main, "fn main() {}\n").unwrap();
+        std::fs::write(&notes, "# notes\n").unwrap();
+        std::fs::write(&lib, "pub fn lib() {}\n").unwrap();
+        let files: Vec<QuickFileEntry> = [main.clone(), notes.clone(), lib.clone()]
+            .into_iter()
+            .map(QuickFileEntry::new)
+            .collect();
+        let open = vec![notes.clone()];
+        let recent = vec![root.join("gone.rs"), lib.clone()];
+        let live = AtomicBool::new(false);
+        let matched = filter_quick_candidates(&files, &open, &recent, "MAIN", 10, &live);
+        assert_eq!(matched.first(), Some(&main));
+        let empty = filter_quick_candidates(&files, &open, &recent, "  ", 10, &live);
+        assert_eq!(empty[0], notes);
+        assert_eq!(empty[1], lib);
+        assert_eq!(empty.len(), 3);
+        let limited = filter_quick_candidates(&files, &open, &recent, "", 1, &live);
+        assert_eq!(limited, vec![notes]);
+        let cancelled =
+            filter_quick_candidates(&files, &open, &recent, "main", 10, &AtomicBool::new(true));
+        assert!(cancelled.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_symbol_filter_uses_precomputed_keys_and_limit() {
+        fn item(name: &str, relative: &str, line: u32) -> WorkspaceSymbolItem {
+            let path = PathBuf::from("/workspace").join(relative);
+            WorkspaceSymbolItem {
+                name: name.to_string(),
+                name_lower: name.to_lowercase(),
+                kind: "function".into(),
+                glyph: "ƒ",
+                path_lower: path.to_string_lossy().to_lowercase(),
+                path,
+                relative: relative.to_string(),
+                relative_lower: relative.to_lowercase(),
+                line,
+                column: 0,
+            }
+        }
+        let symbols = vec![
+            item("render_diff", "src/diff.rs", 10),
+            item("render", "src/render.rs", 20),
+            item("layout", "src/layout.rs", 30),
+        ];
+        let live = AtomicBool::new(false);
+        let matched = filter_workspace_symbols(&symbols, "REN", 2, &live);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].name, "render");
+        let ordered = filter_workspace_symbols(&symbols, "", 2, &live);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].name, "layout");
+        assert_eq!(ordered[1].name, "render");
+        let cancelled = filter_workspace_symbols(&symbols, "render", 10, &AtomicBool::new(true));
+        assert!(cancelled.is_empty());
+    }
+
+    #[test]
+    fn effective_settings_key_tracks_inputs_without_io() {
+        let mut settings = Settings {
+            tab_size: 4,
+            use_tabs: false,
+            soft_wrap: false,
+            ..Settings::default()
+        };
+        let path = Path::new("/workspace/main.rs");
+        let base = effective_settings_key(&settings, Some(path), Some("rust"), None);
+        let other_language = effective_settings_key(&settings, Some(path), Some("python"), None);
+        assert_ne!(base, other_language);
+        let other_file = effective_settings_key(
+            &settings,
+            Some(Path::new("/workspace/lib.rs")),
+            Some("rust"),
+            None,
+        );
+        assert_ne!(base, other_file);
+        settings.tab_size = 2;
+        let changed_global = effective_settings_key(&settings, Some(path), Some("rust"), None);
+        assert_ne!(base, changed_global);
+        settings.language_overrides.insert(
+            "rust".into(),
+            settings::LanguageOverride {
+                tab_size: Some(8),
+                use_tabs: Some(true),
+                soft_wrap: None,
+            },
+        );
+        let with_override = effective_settings_key(&settings, Some(path), Some("rust"), None);
+        assert_eq!(with_override.override_tab_size, Some(8));
+        assert_eq!(with_override.override_use_tabs, Some(true));
+        assert_eq!(with_override.override_soft_wrap, None);
+        let manual = effective_settings_key(&settings, Some(path), Some("rust"), Some(6));
+        assert_ne!(with_override, manual);
     }
 
     #[test]

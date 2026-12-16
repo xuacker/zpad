@@ -917,6 +917,37 @@ static id key for every row, restoring all On/Off and cycle settings pills
   argv through `formatter::run` off-thread and keeps only a bounded preview of
   stdout/error in `FormatterTestState`.
 
+## UI responsiveness pass (2026-12-16)
+
+- **Off-thread Diff/History/Git.** Compare-side loading (saved bytes,
+  history decompression, Git HEAD, snapshot extraction) and hunk computation
+  run on background workers with generation tokens; hunk application still
+  validates the captured document version. Diff picker sources and history
+  sidebar rows are built/cached off-thread, with the history index cached by
+  file mtime/length. History snapshots build their rope off-thread before the
+  read-only tab is installed. Git caches repository info for five seconds and
+  HEAD text by commit OID; edit-driven gutter marker refreshes skip
+  `git status` and reuse the cached baseline.
+- **Async filtering and limits.** Quick Open pre-computes lowercase
+  path/name keys on scan, filters on a cancellable background worker and
+  returns at most 80 results from a 50,000-file scan cap. Workspace symbols
+  cap scan input (20,000 files / 20,000 symbols) and results (120), reusing
+  the existing mtime/size parse cache.
+- **Settings cache.** `.editorconfig` resolution runs in the background and
+  the effective view is keyed by path, language, manual tab override,
+  relevant global settings and language-override fields; render performs no
+  filesystem I/O and reopening/saving invalidates the cache.
+- **Virtualized sidebars.** Workspace tree, Function List and History rows
+  use `uniform_list`; Function List reuses a flattened outline cached per
+  tab, and History renders cached row strings. Virtualized row clicks pass
+  the event window to `update` (avoiding `WeakEntity::update_in` failures
+  inside an active window), and the History Diff button stops propagation so
+  it does not also open a read-only snapshot tab.
+- **Render fixed costs.** Window titles are only updated on change, command
+  palette filtering is lazy, Open Files reuses tab-row names/dirty state,
+  visible workspace paths are rebuilt only when the cached row `Rc` changes,
+  and hidden Settings rows/sections are skipped.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
