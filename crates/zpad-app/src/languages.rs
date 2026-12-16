@@ -1182,6 +1182,134 @@ const SHELL_TAGS_QUERY: &str = r#"
   name: (word) @name) @definition.function
 "#;
 
+/// A symbol discovered by a lightweight workspace scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSymbolRecord {
+    pub name: String,
+    /// tags.scm kind suffix, e.g. `function`, `class`, `method`.
+    pub kind: String,
+    /// Zero-based line.
+    pub line: u32,
+    /// Zero-based UTF-16 column.
+    pub column: u32,
+}
+
+/// Language id for files whose grammar has a document-symbols tags query.
+pub fn workspace_language_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let id = zpad_core::formatter::language_id_for_path(path)?;
+    matches!(id, "go" | "python" | "c" | "cpp" | "shell" | "java" | "php").then_some(id)
+}
+
+fn definition_grammar(id: &str) -> Option<(TsLanguage, &'static str)> {
+    match id {
+        "go" => Some((tree_sitter_go::LANGUAGE.into(), tree_sitter_go::TAGS_QUERY)),
+        "python" => Some((
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::TAGS_QUERY,
+        )),
+        "c" => Some((tree_sitter_c::LANGUAGE.into(), tree_sitter_c::TAGS_QUERY)),
+        "cpp" => Some((
+            tree_sitter_cpp::LANGUAGE.into(),
+            tree_sitter_cpp::TAGS_QUERY,
+        )),
+        "shell" => Some((tree_sitter_bash::LANGUAGE.into(), SHELL_TAGS_QUERY)),
+        "java" => Some((
+            tree_sitter_java::LANGUAGE.into(),
+            tree_sitter_java::TAGS_QUERY,
+        )),
+        "php" => Some((
+            tree_sitter_php::LANGUAGE_PHP.into(),
+            tree_sitter_php::TAGS_QUERY,
+        )),
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// Compiled tags queries reused across every file in one scan thread.
+    static SYMBOL_QUERIES: std::cell::RefCell<
+        std::collections::HashMap<&'static str, Option<gpui_monaco::syntax::tree_sitter::Query>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Parses one file with the same tree-sitter tags query the Function List
+/// uses and returns flat definition symbols. Files in other languages give an
+/// empty list; syntax errors still yield whatever definitions tree-sitter
+/// recovered.
+pub fn workspace_symbols_for_text(
+    path: &std::path::Path,
+    text: &str,
+) -> Vec<WorkspaceSymbolRecord> {
+    use gpui_monaco::syntax::tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+
+    let Some(id) = workspace_language_for_path(path) else {
+        return Vec::new();
+    };
+    let Some((language, tags)) = definition_grammar(id) else {
+        return Vec::new();
+    };
+    if text.len() > 1 << 20 {
+        return Vec::new();
+    }
+    let mut parser = Parser::new();
+    if parser.set_language(&language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    SYMBOL_QUERIES.with(|queries| {
+        let mut queries = queries.borrow_mut();
+        let query = queries
+            .entry(id)
+            .or_insert_with(|| Query::new(&language, tags).ok());
+        let Some(query) = query.as_ref() else {
+            return Vec::new();
+        };
+        let capture_names = query.capture_names();
+        let mut cursor = QueryCursor::new();
+        let mut out = Vec::new();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        while let Some(matched) = matches.next() {
+            let mut kind: Option<String> = None;
+            let mut name: Option<(String, usize)> = None;
+            for capture in matched.captures() {
+                let capture_name = capture_names[capture.index as usize];
+                if let Some(definition) = capture_name.strip_prefix("definition.") {
+                    kind = Some(definition.to_string());
+                } else if capture_name == "name"
+                    && let Ok(value) = capture.node.utf8_text(text.as_bytes())
+                {
+                    let value = value.lines().next().unwrap_or("").trim().to_string();
+                    if !value.is_empty() {
+                        name = Some((value, capture.node.start_byte()));
+                    }
+                }
+            }
+            let (Some(kind), Some((name, start_byte))) = (kind, name) else {
+                continue;
+            };
+            let start_byte = start_byte.min(text.len());
+            let line_start = text[..start_byte]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let line = text[..start_byte]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count() as u32;
+            let column = text[line_start..start_byte].encode_utf16().count() as u32;
+            out.push(WorkspaceSymbolRecord {
+                name,
+                kind,
+                line,
+                column,
+            });
+        }
+        out
+    })
+}
+
 /// The official tree-sitter grammar for a ZPad language id, with its
 /// highlights and document-symbol tags. The grammar crates export the queries
 /// as constants, so they are compiled here against the tree-sitter version
@@ -1403,6 +1531,32 @@ mod tests {
                 "{id} still has a Monarch highlighter"
             );
         }
+    }
+
+    #[test]
+    fn workspace_symbol_scan_uses_tags_queries() {
+        use std::path::Path;
+        let go = super::workspace_symbols_for_text(
+            Path::new("demo.go"),
+            "package demo\nfunc Greeter(name string) string {\n\treturn name\n}\ntype User struct {}\n",
+        );
+        assert!(
+            go.iter()
+                .any(|s| s.name == "Greeter" && s.line == 1 && s.kind == "function"),
+            "{go:?}"
+        );
+        assert!(
+            go.iter()
+                .any(|s| s.name == "User" && s.kind == "type" || s.kind == "struct"),
+            "{go:?}"
+        );
+        let py = super::workspace_symbols_for_text(
+            Path::new("demo.py"),
+            "class Box:\n    def put(self, value):\n        return value\n",
+        );
+        assert!(py.iter().any(|s| s.name == "Box"), "{py:?}");
+        assert!(py.iter().any(|s| s.name == "put" && s.line == 1), "{py:?}");
+        assert!(super::workspace_symbols_for_text(Path::new("notes.txt"), "hello").is_empty());
     }
 
     #[test]

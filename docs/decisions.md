@@ -884,6 +884,39 @@ static id key for every row, restoring all On/Off and cycle settings pills
   deferred; a future multi-window implementation can carry independent
   workspaces.
 
+## Compare sources, workspace symbols, read-only Git and language settings (2026-12-16)
+
+- **Generalized compare.** `DiffSource` (open document, saved disk bytes,
+  local history entry, Git HEAD) feeds `build_diff`; `CompareState` keeps the
+  normalized snapshots, editable target doc ids/versions and
+  `history::diff_hunks` hunks. `DiffHunk` now carries new-side byte ranges so
+  hunks can transform in both directions; stale targets are refused. The
+  history sidebar is cross-file (`All files`/`This file`) and opens read-only
+  `history://` virtual tabs with `path: None`, so they never save over or
+  restore as the live file; tab language comes from `language_path`.
+- **Workspace symbols and references.** `languages::workspace_symbols_for_text`
+  bypasses the editor by running the same tree-sitter `tags.scm` queries
+  (`go`, `python`, `c`, `cpp`, `shell`, `java`, `php`) with a thread-local
+  compiled-query cache. The UI scans supported workspace files off-thread
+  using the existing ignore-aware file walker, reuses unmodified files from an
+  in-memory mtime/size cache, filters with prefix/subsequence scoring, and
+  jumps via the existing pending goto path (also works for already-open
+  files). Find References reads the identifier under the cursor and opens
+  workspace search with whole-word/case options.
+- **Git read-only.** `zpad-core::git` never parses `.git` and never invokes a
+  shell: `repo_for_path`, `file_status`, `head_text` run `git -C ...` inside a
+  timeout with `GIT_TERMINAL_PROMPT=0` and `GIT_OPTIONAL_LOCKS=0`. Status
+  refreshes are debounced/generation-guarded; markers are decorations per
+  document, clicking resolves the covering hunk and applies the same undoable
+  replacement as history restore. HEAD freshness is approximate to the last
+  refresh; an external commit is picked up on the next tab switch/save.
+- **Settings UI.** `effective_settings_view` mirrors `document_prefs`
+  precedence (manual tab override > EditorConfig > language override >
+  global) for display. Override cells cycle optional fields and call the
+  normal `editor_preferences_changed` path. Formatter test runs the configured
+  argv through `formatter::run` off-thread and keeps only a bounded preview of
+  stdout/error in `FormatterTestState`.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

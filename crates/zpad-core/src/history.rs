@@ -565,6 +565,72 @@ pub fn normalize_lf(text: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkingChangeKind {
+    /// Line exists in the working buffer but not in the base (HEAD).
+    Added,
+    /// Line replaced a different base line.
+    Modified,
+    /// A base line is absent from the working buffer; `row` anchors the
+    /// deletion in the working buffer.
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingLineChange {
+    pub row: usize,
+    pub kind: WorkingChangeKind,
+}
+
+/// Computes precise per-line working-tree changes relative to a base text
+/// (used for Git gutter markers). `current` is the working buffer and `base`
+/// is HEAD; both should be normalized to LF. Unlike [`diff_hunks`], nearby
+/// changes do not merge across unchanged lines, so added and modified lines
+/// stay visually distinct.
+pub fn working_line_changes(current: &str, base: &str) -> Vec<WorkingLineChange> {
+    let diff = TextDiff::from_lines(current, base);
+    let mut by_row: BTreeMap<usize, WorkingChangeKind> = BTreeMap::new();
+    for op in diff.ops() {
+        match op.as_tag_tuple().0 {
+            similar::DiffTag::Equal => {}
+            similar::DiffTag::Delete => {
+                // Old (current) lines missing from base: added in working.
+                for row in op.old_range() {
+                    by_row.insert(row, WorkingChangeKind::Added);
+                }
+            }
+            similar::DiffTag::Insert => {
+                // New (base) lines missing from current: a deletion in
+                // working, anchored at the following current row.
+                let row = op.old_range().start;
+                by_row.entry(row).or_insert(WorkingChangeKind::Removed);
+            }
+            similar::DiffTag::Replace => {
+                let old = op.old_range();
+                let new = op.new_range();
+                let paired = old.len().min(new.len());
+                for row in old.start..old.start + paired {
+                    by_row.insert(row, WorkingChangeKind::Modified);
+                }
+                // Extra current lines beyond the paired replacement are
+                // additions relative to the base.
+                for row in old.start + paired..old.end {
+                    by_row.insert(row, WorkingChangeKind::Added);
+                }
+                // Extra base lines mean current deleted lines; anchor at the
+                // end of the replaced block.
+                if new.len() > old.len() {
+                    by_row.entry(old.end).or_insert(WorkingChangeKind::Removed);
+                }
+            }
+        }
+    }
+    by_row
+        .into_iter()
+        .map(|(row, kind)| WorkingLineChange { row, kind })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLine {
     /// ' ' context, '-' current/removed, '+' historical/added.
@@ -578,6 +644,9 @@ pub struct DiffHunk {
     pub old_end_line: usize,
     pub old_byte_start: usize,
     pub old_byte_end: usize,
+    /// Byte range covered by this hunk in the historical/new text.
+    pub new_byte_start: usize,
+    pub new_byte_end: usize,
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
     /// Exact historical text to insert for this hunk.
@@ -610,6 +679,13 @@ pub fn diff_hunks(current: &str, historical: &str) -> Vec<DiffHunk> {
         offset += line.len();
     }
     old_offsets.push(offset);
+    let mut new_offsets = Vec::with_capacity(new_slices.len() + 1);
+    let mut offset = 0usize;
+    for line in new_slices {
+        new_offsets.push(offset);
+        offset += line.len();
+    }
+    new_offsets.push(offset);
     let mut hunks = Vec::new();
     for group in diff.grouped_ops(2) {
         let mut old_start = usize::MAX;
@@ -644,6 +720,8 @@ pub fn diff_hunks(current: &str, historical: &str) -> Vec<DiffHunk> {
         let replacement = new_lines.concat();
         let old_byte_start = old_offsets[old_start];
         let old_byte_end = old_offsets[old_end];
+        let new_byte_start = new_offsets[new_start];
+        let new_byte_end = new_offsets[new_end];
         let context_before = old_slices[old_start.saturating_sub(2)..old_start]
             .iter()
             .map(|line| (*line).to_string())
@@ -703,6 +781,8 @@ pub fn diff_hunks(current: &str, historical: &str) -> Vec<DiffHunk> {
             old_end_line: old_end,
             old_byte_start,
             old_byte_end,
+            new_byte_start,
+            new_byte_end,
             old_lines,
             new_lines,
             replacement,
@@ -952,5 +1032,73 @@ mod tests {
         assert_eq!(result, historical);
         assert!(diff_hunks("same\n", "same\n").is_empty());
         assert_eq!(normalize_lf("a\r\nb\rc"), "a\nb\nc");
+
+        // Reverse application uses the new-side byte range and old lines.
+        let current = "a\nB\nc\nd\nE\nf\n";
+        let historical = "a\nb\nc\nd\ne\nf\n";
+        let hunks = diff_hunks(current, historical);
+        let mut forward = current.to_string();
+        for hunk in hunks.iter().rev() {
+            forward.replace_range(hunk.old_byte_start..hunk.old_byte_end, &hunk.replacement);
+        }
+        assert_eq!(forward, historical);
+        let mut backward = historical.to_string();
+        for hunk in hunks.iter().rev() {
+            backward.replace_range(
+                hunk.new_byte_start..hunk.new_byte_end,
+                &hunk.old_lines.concat(),
+            );
+        }
+        assert_eq!(backward, current);
+        // Insertion and deletion offsets also round-trip on the new side.
+        let current = "one\ntwo\n";
+        let historical = "zero\none\n";
+        let hunks = diff_hunks(current, historical);
+        let mut backward = historical.to_string();
+        for hunk in hunks.iter().rev() {
+            backward.replace_range(
+                hunk.new_byte_start..hunk.new_byte_end,
+                &hunk.old_lines.concat(),
+            );
+        }
+        assert_eq!(backward, current);
+    }
+
+    #[test]
+    fn working_line_changes_distinguish_added_modified_and_removed() {
+        let base = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let current = "one\nTWO\nthree\nnew-a\nnew-b\nfive\nsix\n";
+        let changes = working_line_changes(current, base);
+        let kind = |row: usize| {
+            changes
+                .iter()
+                .find(|change| change.row == row)
+                .map(|change| change.kind)
+        };
+        assert_eq!(kind(1), Some(WorkingChangeKind::Modified));
+        // The replaced block pairs the first current line with a base line
+        // and treats the extra current line as an addition.
+        assert_eq!(kind(3), Some(WorkingChangeKind::Modified));
+        assert_eq!(kind(4), Some(WorkingChangeKind::Added));
+        // "seven" is missing at the end; anchored at row 7 (clamped by the
+        // UI when drawing).
+        assert_eq!(kind(7), Some(WorkingChangeKind::Removed));
+        let added = working_line_changes("a\nx\ny\nb\n", "a\nb\n");
+        assert_eq!(
+            added
+                .iter()
+                .map(|change| (change.row, change.kind))
+                .collect::<Vec<_>>(),
+            vec![(1, WorkingChangeKind::Added), (2, WorkingChangeKind::Added)]
+        );
+        let removed = working_line_changes("a\nc\n", "a\nb\nc\n");
+        assert_eq!(
+            removed,
+            vec![WorkingLineChange {
+                row: 1,
+                kind: WorkingChangeKind::Removed,
+            }]
+        );
+        assert!(working_line_changes("same\n", "same\n").is_empty());
     }
 }

@@ -11,6 +11,7 @@ pub mod encoding;
 pub mod file;
 pub mod files;
 pub mod formatter;
+pub mod git;
 pub mod history;
 pub mod search;
 pub mod session;

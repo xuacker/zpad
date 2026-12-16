@@ -147,6 +147,39 @@ The current shell has:
   The ASCII column can display ASCII, Latin-1, UTF-8, GBK, GB18030, BIG5,
   Shift-JIS, EUC-JP, UTF-16LE/BE and UTF-32LE/BE (`Ctrl+Shift+E`).
 - The toolbar `◫` button toggles a split view with independent tab sets.
+- **Multi-source compare, history tabs and workspace symbols.** The Compare
+  modal sides can be any open document, the saved bytes on disk, a local
+  history snapshot or Git HEAD; `Compare: Compare with Saved` /
+  `Compare with HEAD` / `Compare with History…` open preselected pairs and
+  each side's picker lists every open document plus Saved, HEAD and the active
+  file's history versions for arbitrary two-history compares. Each hunk can
+  be applied into an editable side (`Apply hunk` B→A, `Revert hunk` A→B) as an
+  undoable edit, refusing stale versions. History sidebar defaults to all
+  files and can switch to the active file; clicking an entry opens a
+  read-only virtual tab (`history://`) instead of only a modal preview, while
+  the Diff button keeps the old preview. `Go to Symbol in Workspace…`
+  (`Ctrl+Alt+T`) scans workspace files asynchronously with the same
+  tree-sitter tags queries used by the Function List, caches results by
+  mtime/size in memory, filters fuzzily and jumps to the symbol's file/line;
+  `Find References in Workspace` (`Shift+F12`) reuses workspace search from
+  the identifier under the cursor.
+- **Read-only Git integration.** Controlled `git` CLI calls (`zpad-core::git`,
+  explicit argv, no shell, 8 s timeout) provide branch, HEAD and per-file
+  status. The status bar shows `Git: <branch>` and `Modified`/`Untracked`/
+  `Unsaved`, clicking it opens Compare with HEAD (`Ctrl+Alt+G`). Gutter
+  markers show added (+ green), modified (~ blue) and removed (- red) lines
+  relative to HEAD for the active buffer; clicking one opens a hunk diff
+  overlay with one-click `Revert hunk` (undoable). Stage/commit are left for
+  a later command on the same runner; no plugins or C ABI are involved.
+- **Graphical language overrides and formatter test.** Settings adds a
+  language selector/list with Tab size, Tabs and Soft wrap columns for every
+  built-in language; clicking a cell cycles Inherit/2/4/8, Tabs/Spaces or
+  On/Off and persists to `languageOverrides`, applied live. An effective
+  settings box for the active file shows the winning source per property
+  (Manual, EditorConfig, Language override or Global). The formatter section
+  shows the selected language's command, Configure… and `Test command`, which
+  runs the formatter asynchronously on the active document (or a language
+  sample) and previews stdout or the error text.
 - **Local file history and replace transactions.** Manual saves, auto-saves
   and workspace replaces store the file bytes being replaced as
   content-addressed, zstd-compressed blobs under `<data>/history/`. The

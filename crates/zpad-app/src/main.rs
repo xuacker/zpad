@@ -38,8 +38,8 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use zpad_core::encoding::{self, Encoding};
 use zpad_core::settings::{self, Settings};
 use zpad_core::{
-    atomic, case, data_dir, draft, editorconfig, file, files, formatter, history, search, session,
-    snippets, texttools,
+    atomic, case, data_dir, draft, editorconfig, file, files, formatter, git, history, search,
+    session, snippets, texttools,
 };
 use zpad_text::{DocumentSnapshot, LineIndex, MmapDocument};
 
@@ -920,6 +920,255 @@ struct FileClipboard {
     cut: bool,
 }
 
+#[derive(Clone)]
+enum DiffSource {
+    Doc(usize),
+    Saved {
+        path: PathBuf,
+        encoding: Encoding,
+        label: String,
+    },
+    History {
+        entry: history::Entry,
+        label: String,
+    },
+    GitHead {
+        path: PathBuf,
+        label: String,
+    },
+}
+
+impl DiffSource {
+    fn same_kind(&self, other: &DiffSource) -> bool {
+        match (self, other) {
+            (DiffSource::Doc(a), DiffSource::Doc(b)) => a == b,
+            (DiffSource::Saved { path: a, .. }, DiffSource::Saved { path: b, .. }) => a == b,
+            (DiffSource::History { entry: a, .. }, DiffSource::History { entry: b, .. }) => {
+                a.id == b.id
+            }
+            (DiffSource::GitHead { path: a, .. }, DiffSource::GitHead { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CompareTarget {
+    doc_id: u64,
+    version: usize,
+}
+
+#[derive(Clone)]
+struct FormatterTestState {
+    language: String,
+    command: String,
+    running: bool,
+    result: Option<Result<String, String>>,
+}
+
+#[derive(Clone)]
+struct EffectiveSettingsView {
+    tab_size: u32,
+    tab_size_source: &'static str,
+    use_tabs: bool,
+    use_tabs_source: &'static str,
+    soft_wrap: bool,
+    soft_wrap_source: &'static str,
+    label: String,
+}
+
+const OVERRIDE_LANGUAGES: &[(&str, &str)] = &[
+    ("rust", "Rust"),
+    ("go", "Go"),
+    ("python", "Python"),
+    ("c", "C"),
+    ("cpp", "C++"),
+    ("java", "Java"),
+    ("javascript", "JavaScript"),
+    ("typescript", "TypeScript"),
+    ("shell", "Shell"),
+    ("sql", "SQL"),
+    ("json", "JSON"),
+    ("yaml", "YAML"),
+    ("toml", "TOML"),
+    ("markdown", "Markdown"),
+    ("html", "HTML"),
+    ("css", "CSS"),
+    ("xml", "XML"),
+    ("ini", "INI"),
+    ("php", "PHP"),
+    ("makefile", "Makefile"),
+    ("dockerfile", "Dockerfile"),
+];
+
+fn effective_settings_view(
+    settings: &Settings,
+    path: Option<&Path>,
+    language: Option<&str>,
+    manual_tab: Option<u32>,
+) -> EffectiveSettingsView {
+    let mut tab_size = settings.tab_size;
+    let mut tab_size_source = "Global";
+    let mut use_tabs = settings.use_tabs;
+    let mut use_tabs_source = "Global";
+    let mut soft_wrap = settings.soft_wrap;
+    let mut soft_wrap_source = "Global";
+    if let Some(over) = settings.language_override(language) {
+        if let Some(size) = over.tab_size {
+            tab_size = size;
+            tab_size_source = "Language override";
+        }
+        if let Some(tabs) = over.use_tabs {
+            use_tabs = tabs;
+            use_tabs_source = "Language override";
+        }
+        if let Some(wrap) = over.soft_wrap {
+            soft_wrap = wrap;
+            soft_wrap_source = "Language override";
+        }
+    }
+    if let Some(path) = path {
+        let resolved = editorconfig::resolve_for_file(path);
+        if let Some(style) = resolved.indent_style {
+            use_tabs = matches!(style, editorconfig::IndentStyle::Tabs);
+            use_tabs_source = "EditorConfig";
+        }
+        if let Some(size) = resolved.indent_size.or(resolved.tab_width) {
+            tab_size = size;
+            tab_size_source = "EditorConfig";
+        }
+    }
+    if let Some(size) = manual_tab {
+        tab_size = size;
+        tab_size_source = "Manual";
+    }
+    let label = path
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Global defaults (no active file)".into());
+    EffectiveSettingsView {
+        tab_size,
+        tab_size_source,
+        use_tabs,
+        use_tabs_source,
+        soft_wrap,
+        soft_wrap_source,
+        label,
+    }
+}
+
+fn formatter_sample_for(language: &str) -> (String, Option<PathBuf>) {
+    let (text, name) = match language {
+        "rust" => ("fn main(){println!(\"hello\");}\n", "sample.rs"),
+        "go" => (
+            "package main\nfunc main(){println(\"hello\")}\n",
+            "sample.go",
+        ),
+        "python" => ("def add(a,b):\n  return a+b\n", "sample.py"),
+        "c" => ("int main(){return 0;}\n", "sample.c"),
+        "cpp" => ("int main(){return 0;}\n", "sample.cpp"),
+        "java" => (
+            "class Main{public static void main(String[] a){}}\n",
+            "Main.java",
+        ),
+        "javascript" | "typescript" => ("function add(a,b){return a+b;}\n", "sample.js"),
+        "json" => ("{\"b\":2,\"a\":1}\n", "sample.json"),
+        "yaml" => ("b:  2\na: 1\n", "sample.yaml"),
+        "toml" => ("title=\"demo\"\n", "sample.toml"),
+        "shell" => ("if true;then echo hello;fi\n", "sample.sh"),
+        "sql" => ("select a,b from t where a=1;\n", "sample.sql"),
+        "xml" | "html" => ("<root><item>one</item></root>\n", "sample.xml"),
+        "css" => ("a{color:red;margin:0px;}\n", "sample.css"),
+        _ => ("hello world\n", "sample.txt"),
+    };
+    (text.to_string(), Some(PathBuf::from(name)))
+}
+
+#[derive(Clone)]
+struct GitStatusState {
+    branch: String,
+    file_status: git::FileStatus,
+}
+
+struct GitDocMarkers {
+    decorations: Vec<DecorationId>,
+    hunks: Vec<history::DiffHunk>,
+    version: usize,
+}
+
+#[derive(Clone)]
+struct GitHunkPreview {
+    doc_id: u64,
+    path: PathBuf,
+    hunks: Vec<history::DiffHunk>,
+    hunk_index: usize,
+    version: usize,
+}
+
+struct GitRefreshResult {
+    status: Option<GitStatusState>,
+    path: PathBuf,
+    hunks: Option<Vec<history::DiffHunk>>,
+    line_changes: Option<Vec<history::WorkingLineChange>>,
+    model_version: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSymbolItem {
+    name: String,
+    kind: String,
+    glyph: &'static str,
+    path: PathBuf,
+    relative: String,
+    /// Zero-based line and UTF-16 column.
+    line: u32,
+    column: u32,
+}
+
+#[derive(Clone)]
+struct CachedWorkspaceSymbols {
+    modified: Option<SystemTime>,
+    len: u64,
+    symbols: Vec<WorkspaceSymbolItem>,
+}
+
+fn workspace_symbol_glyph(kind: &str) -> &'static str {
+    match kind {
+        "class" => "C",
+        "struct" => "S",
+        "enum" => "E",
+        "interface" | "trait" => "I",
+        "method" => "m",
+        "function" => "ƒ",
+        "module" | "namespace" => "M",
+        "constant" => "k",
+        "field" | "property" => "p",
+        "type" => "T",
+        _ => "·",
+    }
+}
+
+#[derive(Clone)]
+struct CompareState {
+    a_label: String,
+    b_label: String,
+    /// Normalized-to-LF snapshots shown in the diff.
+    a_text: String,
+    b_text: String,
+    /// Editable open document backing each side, with the version the
+    /// snapshot was taken from. Hunk application refuses stale targets.
+    a_target: Option<CompareTarget>,
+    b_target: Option<CompareTarget>,
+    hunks: Vec<history::DiffHunk>,
+}
+
+#[derive(Clone)]
+struct DiffPickerItem {
+    label: String,
+    detail: String,
+    selected: bool,
+    source: DiffSource,
+}
+
 struct HistoryPreviewState {
     entry: history::Entry,
     /// Historical text normalized to LF.
@@ -1590,6 +1839,11 @@ enum CommandId {
     CompareOpenTabs,
     CompareWithFile,
     CompareWithRecent,
+    CompareWithSaved,
+    CompareWithHead,
+    CompareHistory,
+    WorkspaceSymbols,
+    FindReferences,
     InsertSequence,
     ToggleBookmark,
     NextBookmark,
@@ -1618,7 +1872,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 105] = [
+    const ALL: [CommandId; 110] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -1699,6 +1953,11 @@ impl CommandId {
         CommandId::CompareOpenTabs,
         CommandId::CompareWithFile,
         CommandId::CompareWithRecent,
+        CommandId::CompareWithSaved,
+        CommandId::CompareWithHead,
+        CommandId::CompareHistory,
+        CommandId::WorkspaceSymbols,
+        CommandId::FindReferences,
         CommandId::InsertSequence,
         CommandId::ToggleBookmark,
         CommandId::NextBookmark,
@@ -1808,6 +2067,11 @@ impl CommandId {
             CommandId::CompareOpenTabs => "Compare: Compare Open Tabs",
             CommandId::CompareWithFile => "Compare: Compare with File…",
             CommandId::CompareWithRecent => "Compare: Compare with Recent…",
+            CommandId::CompareWithSaved => "Compare: Compare with Saved",
+            CommandId::CompareWithHead => "Compare: Compare with HEAD",
+            CommandId::CompareHistory => "Compare: Compare with History…",
+            CommandId::WorkspaceSymbols => "Go to Symbol in Workspace…",
+            CommandId::FindReferences => "Search: Find References in Workspace",
             CommandId::InsertSequence => "Edit: Insert Column Sequence…",
             CommandId::ToggleBookmark => "Bookmarks: Toggle",
             CommandId::NextBookmark => "Bookmarks: Next",
@@ -1918,6 +2182,11 @@ impl CommandId {
             CommandId::CompareOpenTabs => "compare-open-tabs",
             CommandId::CompareWithFile => "compare-with-file",
             CommandId::CompareWithRecent => "compare-with-recent",
+            CommandId::CompareWithSaved => "compare-with-saved",
+            CommandId::CompareWithHead => "compare-with-head",
+            CommandId::CompareHistory => "compare-with-history",
+            CommandId::WorkspaceSymbols => "workspace-symbols",
+            CommandId::FindReferences => "find-references",
             CommandId::InsertSequence => "insert-column-sequence",
             CommandId::ToggleBookmark => "toggle-bookmark",
             CommandId::NextBookmark => "next-bookmark",
@@ -2006,6 +2275,10 @@ impl CommandId {
             CommandId::ClearBookmarks => "ctrl-shift-f2",
             CommandId::InsertSequence => "ctrl-alt-n",
             CommandId::CompareOpenTabs => "ctrl-alt-d",
+            CommandId::CompareWithSaved => "ctrl-alt-v",
+            CommandId::CompareWithHead => "ctrl-alt-g",
+            CommandId::WorkspaceSymbols => "ctrl-alt-t",
+            CommandId::FindReferences => "shift-f12",
             CommandId::NavigateBack => "alt-left",
             CommandId::NavigateForward => "alt-right",
             CommandId::ToggleBlockSelection => "ctrl-shift-b",
@@ -2079,6 +2352,11 @@ impl CommandId {
             CommandId::ClearBookmarks => "Ctrl+Shift+F2",
             CommandId::InsertSequence => "Ctrl+Alt+N",
             CommandId::CompareOpenTabs => "Ctrl+Alt+D",
+            CommandId::CompareWithSaved => "Ctrl+Alt+V",
+            CommandId::CompareWithHead => "Ctrl+Alt+G",
+            CommandId::CompareHistory => "",
+            CommandId::WorkspaceSymbols => "Ctrl+Alt+T",
+            CommandId::FindReferences => "Shift+F12",
             CommandId::NavigateBack => "Alt+←",
             CommandId::NavigateForward => "Alt+→",
             CommandId::ToggleBlockSelection => "Ctrl+Shift+B",
@@ -2338,6 +2616,13 @@ struct DocumentState {
     /// Kept here, not on the app: dropping the document releases its model.
     _subscription: Option<Subscription>,
     path: Option<PathBuf>,
+    /// Custom tab/window title for virtual documents (history snapshots).
+    display_name: Option<String>,
+    /// Original path used for language detection when `path` is virtual.
+    language_path: Option<PathBuf>,
+    /// History entry id when this virtual read-only document came from
+    /// local history, so clicking the same entry focuses its tab.
+    history_entry_id: Option<String>,
     /// `None` for a large-file virtual document.
     model: Option<Entity<TextModel>>,
     /// Large files keep their mapped snapshot and line index here instead of
@@ -2755,6 +3040,18 @@ struct ZPad {
     quick_scan_root: Option<PathBuf>,
     quick_generation: u64,
     quick_cancel: Option<Arc<AtomicBool>>,
+    workspace_symbol_open: bool,
+    workspace_symbol_query: String,
+    workspace_symbol_sel: usize,
+    workspace_symbols: Vec<WorkspaceSymbolItem>,
+    workspace_symbol_results: Vec<WorkspaceSymbolItem>,
+    workspace_symbol_scanning: bool,
+    workspace_symbol_generation: u64,
+    workspace_symbol_cancel: Option<Arc<AtomicBool>>,
+    workspace_symbol_cache: HashMap<PathBuf, CachedWorkspaceSymbols>,
+    workspace_symbol_root: Option<PathBuf>,
+    workspace_symbol_files: usize,
+    workspace_symbol_cache_hits: usize,
     closed_tabs: Vec<PathBuf>,
     snippet_store: snippets::Store,
     show_snippets: bool,
@@ -2811,10 +3108,17 @@ struct ZPad {
     replace_transaction: Option<history::Transaction>,
     history_entries: Vec<history::Entry>,
     history_path: Option<String>,
+    /// History sidebar browses every file in the index instead of only the
+    /// active document.
+    history_scope_all: bool,
     history_preview: Option<HistoryPreviewState>,
     file_clipboard: Option<FileClipboard>,
     format_busy: bool,
     format_warning: HashMap<u64, String>,
+    settings_language: String,
+    settings_lang_picker_open: bool,
+    formatter_test: Option<FormatterTestState>,
+    formatter_test_generation: u64,
     large_find_open: bool,
     large_find_query: String,
     large_find_case: bool,
@@ -2841,8 +3145,9 @@ struct ZPad {
     external_drop_hover: bool,
     show_diff: bool,
     diff: Option<Entity<DiffEditor>>,
-    diff_a: Option<usize>,
-    diff_b: Option<usize>,
+    diff_a: Option<DiffSource>,
+    diff_b: Option<DiffSource>,
+    compare: Option<CompareState>,
     diff_picker: Option<u8>,
     diff_identical: bool,
     diff_ignore_whitespace: bool,
@@ -2864,6 +3169,11 @@ struct ZPad {
     bookmarks: HashMap<u64, Vec<Bookmark>>,
     /// Next color for a newly toggled bookmark.
     bookmark_color: u8,
+    git_status: Option<GitStatusState>,
+    git_status_path: Option<PathBuf>,
+    git_generation: u64,
+    git_docs: HashMap<u64, GitDocMarkers>,
+    git_hunk_preview: Option<GitHunkPreview>,
     nav_back: Vec<NavEntry>,
     nav_forward: Vec<NavEntry>,
     /// Set while applying a history entry so it is not recorded again.
@@ -3055,6 +3365,18 @@ impl ZPad {
             quick_scan_root: None,
             quick_generation: 0,
             quick_cancel: None,
+            workspace_symbol_open: false,
+            workspace_symbol_query: String::new(),
+            workspace_symbol_sel: 0,
+            workspace_symbols: Vec::new(),
+            workspace_symbol_results: Vec::new(),
+            workspace_symbol_scanning: false,
+            workspace_symbol_generation: 0,
+            workspace_symbol_cancel: None,
+            workspace_symbol_cache: HashMap::new(),
+            workspace_symbol_root: None,
+            workspace_symbol_files: 0,
+            workspace_symbol_cache_hits: 0,
             closed_tabs: Vec::new(),
             snippet_store,
             show_snippets: false,
@@ -3109,10 +3431,15 @@ impl ZPad {
             replace_transaction: None,
             history_entries: Vec::new(),
             history_path: None,
+            history_scope_all: true,
             history_preview: None,
             file_clipboard: None,
             format_busy: false,
             format_warning: HashMap::new(),
+            settings_language: String::new(),
+            settings_lang_picker_open: false,
+            formatter_test: None,
+            formatter_test_generation: 0,
             large_find_open: false,
             large_find_query: String::new(),
             large_find_case: false,
@@ -3141,6 +3468,7 @@ impl ZPad {
             diff: None,
             diff_a: None,
             diff_b: None,
+            compare: None,
             diff_picker: None,
             diff_identical: false,
             diff_ignore_whitespace: true,
@@ -3153,6 +3481,11 @@ impl ZPad {
             saves_in_flight: 0,
             bookmarks: HashMap::new(),
             bookmark_color: 0,
+            git_status: None,
+            git_status_path: None,
+            git_generation: 0,
+            git_docs: HashMap::new(),
+            git_hunk_preview: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_suppress: false,
@@ -3512,6 +3845,9 @@ impl ZPad {
     }
 
     fn doc_name(&self, doc: &DocumentState) -> String {
+        if let Some(name) = &doc.display_name {
+            return name.clone();
+        }
         doc.path
             .as_ref()
             .and_then(|path| path.file_name())
@@ -3591,6 +3927,9 @@ impl ZPad {
             slot: doc_slot.clone(),
             _subscription: None,
             path,
+            display_name: None,
+            language_path: None,
+            history_entry_id: None,
             model: None,
             large: None,
             qem: None,
@@ -3687,21 +4026,34 @@ impl ZPad {
         let doc_id = self.docs[doc_index].id;
         self.bookmarks.remove(&doc_id);
         let size = buffer.len() as u64;
+        let language_path = path.clone().or_else(|| {
+            self.docs
+                .get(doc_index)
+                .and_then(|doc| doc.language_path.clone())
+        });
         let uri = path
             .as_ref()
             .map(|path| format!("file://{}", path.display()))
             .unwrap_or_else(|| {
-                format!(
-                    "file:///untitled-{}.txt",
-                    self.docs.get(doc_index).map(|doc| doc.id).unwrap_or(0)
-                )
+                if let Some(original) = &language_path {
+                    format!("history://{}", history::path_key(original))
+                } else {
+                    format!(
+                        "file:///untitled-{}.txt",
+                        self.docs.get(doc_index).map(|doc| doc.id).unwrap_or(0)
+                    )
+                }
             });
         let settings = self.settings.clone();
         let degrade = size > DEGRADE_BYTES || line_count > DEGRADE_LINES;
-        let language_hint = path
+        let language_hint = language_path
             .as_deref()
             .and_then(|path| language_hint_for_path(cx, path));
-        let prefs = document_prefs(&settings, path.as_deref(), language_hint.as_deref());
+        let prefs = document_prefs(
+            &settings,
+            language_path.as_deref(),
+            language_hint.as_deref(),
+        );
         let mut buffer = buffer;
         if let Some(eol) = prefs.eol {
             buffer.set_line_ending(eol);
@@ -3725,12 +4077,20 @@ impl ZPad {
         });
         if degrade {
             model.update(cx, |model, cx| model.set_language(None, cx));
+        } else if path.is_none()
+            && let Some(hint) = language_hint.clone()
+        {
+            // Virtual history tabs use a history:// URI; apply the original
+            // file's resolved language explicitly instead of guessing.
+            model.update(cx, |model, cx| {
+                model.set_language(Some(SharedString::from(hint.clone())), cx)
+            });
         }
         let editor = cx.new(|cx| CodeEditor::new(model.clone(), window, cx));
         let options = editor_options_for_language(
             &settings,
             language_hint.as_deref(),
-            path.as_deref(),
+            language_path.as_deref(),
             read_only,
             degrade,
         );
@@ -3789,6 +4149,9 @@ impl ZPad {
                         .docs
                         .get(index)
                         .is_some_and(|doc| doc.suppress_edit_events);
+                    if suppressed || this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
+                        this.schedule_git_refresh(cx);
+                    }
                     this.status.clear();
                     this.session_notice = None;
                     if !suppressed {
@@ -4057,6 +4420,7 @@ impl ZPad {
                     self.flash_saved(cx);
                 }
                 self.refresh_history_if_visible(cx);
+                self.schedule_git_refresh(cx);
             }
             persist::AutosaveOutcome::Conflict => {
                 self.docs[index].autosave_conflict = true;
@@ -4080,14 +4444,30 @@ impl ZPad {
             .active_doc()
             .and_then(|doc| doc.path.as_deref())
             .map(history::path_key);
-        let entries = match &key {
-            Some(key) => history::read_index(&history::dir(&self.data_dir))
-                .into_iter()
-                .filter(|entry| &entry.path == key)
-                .collect(),
-            None => Vec::new(),
+        let mut all = history::read_index(&history::dir(&self.data_dir));
+        let entries = if self.history_scope_all {
+            if all.len() > 1000 {
+                all.truncate(1000);
+            }
+            all
+        } else {
+            match &key {
+                Some(key) => {
+                    all.retain(|entry| &entry.path == key);
+                    all
+                }
+                None => Vec::new(),
+            }
         };
-        self.history_path = key;
+        self.history_path = Some(format!(
+            "{}:{}",
+            if self.history_scope_all {
+                "all"
+            } else {
+                "file"
+            },
+            key.as_deref().unwrap_or("")
+        ));
         self.history_entries = entries;
     }
 
@@ -4109,10 +4489,72 @@ impl ZPad {
                 .active_doc()
                 .and_then(|doc| doc.path.as_deref())
                 .map(history::path_key);
-            if key != self.history_path {
+            let wanted = format!(
+                "{}:{}",
+                if self.history_scope_all {
+                    "all"
+                } else {
+                    "file"
+                },
+                key.as_deref().unwrap_or("")
+            );
+            if self.history_path.as_deref() != Some(wanted.as_str()) {
                 self.load_history_entries();
             }
         }
+    }
+
+    fn toggle_history_scope(&mut self, cx: &mut Context<Self>) {
+        self.history_scope_all = !self.history_scope_all;
+        self.refresh_history_entries(cx);
+    }
+
+    /// Opens a local-history snapshot as a read-only virtual tab. Its name
+    /// and language come from the recorded original path, while `path` stays
+    /// `None`, so it is never saved over the live file or restored as one.
+    fn open_history_tab(
+        &mut self,
+        entry: history::Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_index) = self.tabs.iter().position(|tab| {
+            self.docs
+                .get(tab.doc)
+                .and_then(|doc| doc.history_entry_id.as_deref())
+                == Some(entry.id.as_str())
+        }) {
+            let pane = self.tabs[tab_index].pane;
+            self.activate_tab(tab_index, pane, window, cx);
+            return;
+        }
+        let dir = history::dir(&self.data_dir);
+        let text = match history::entry_text(&dir, &entry) {
+            Ok(text) => history::normalize_lf(&text),
+            Err(err) => {
+                self.status = format!("Cannot open history snapshot: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        let original = PathBuf::from(&entry.path);
+        let name = original
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.path.clone());
+        let now = history::now_unix();
+        let when = relative_time_label(entry.created_at, now);
+        let display_name = format!("{name} · {when} (history)");
+        let encoding = Encoding::parse(&entry.encoding);
+        let line_count = file::line_count(&text);
+        let doc = self.push_document_shell(None, false, cx);
+        self.docs[doc].display_name = Some(display_name);
+        self.docs[doc].language_path = Some(original);
+        self.docs[doc].history_entry_id = Some(entry.id.clone());
+        let buffer = gpui_monaco::text::Buffer::new(&text);
+        self.install_text_document(doc, None, buffer, encoding, true, line_count, window, cx);
+        self.status = format!("Opened read-only history snapshot: {name}");
+        cx.notify();
     }
 
     fn open_history_entry(&mut self, entry: history::Entry, cx: &mut Context<Self>) {
@@ -4362,6 +4804,21 @@ impl ZPad {
             cx.notify();
             return;
         };
+        self.configure_formatter_for(language, cx);
+    }
+
+    fn prepare_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_query.clear();
+        self.settings_lang_picker_open = false;
+        self.formatter_test = None;
+        let language = self
+            .active_doc()
+            .and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()))
+            .unwrap_or_else(|| "rust".into());
+        self.settings_language = language;
+    }
+
+    fn configure_formatter_for(&mut self, language: String, cx: &mut Context<Self>) {
         let current = self
             .settings
             .formatters
@@ -4369,6 +4826,117 @@ impl ZPad {
             .map(|argv| formatter::format_command_line(argv))
             .unwrap_or_default();
         self.begin_prompt(PromptKind::FormatterCommand { language }, current, cx);
+    }
+
+    fn cycle_language_override(&mut self, language: &str, field: u8, cx: &mut Context<Self>) {
+        let language = language.trim().to_ascii_lowercase();
+        if language.is_empty() {
+            return;
+        }
+        let entry = self
+            .settings
+            .language_overrides
+            .entry(language.clone())
+            .or_default();
+        match field {
+            0 => {
+                entry.tab_size = match entry.tab_size {
+                    None => Some(2),
+                    Some(2) => Some(4),
+                    Some(4) => Some(8),
+                    Some(_) => None,
+                };
+            }
+            1 => {
+                entry.use_tabs = match entry.use_tabs {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+            }
+            _ => {
+                entry.soft_wrap = match entry.soft_wrap {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+            }
+        }
+        if entry.tab_size.is_none() && entry.use_tabs.is_none() && entry.soft_wrap.is_none() {
+            self.settings.language_overrides.remove(&language);
+        }
+        self.settings_language = language.clone();
+        self.status = format!("Updated language override for {language}");
+        self.editor_preferences_changed(cx);
+    }
+
+    fn test_formatter(&mut self, cx: &mut Context<Self>) {
+        let language = if self.settings_language.trim().is_empty() {
+            let active = self
+                .active_tab()
+                .and_then(|tab| self.docs.get(tab.doc))
+                .and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()));
+            active.unwrap_or_else(|| "rust".into())
+        } else {
+            self.settings_language.trim().to_ascii_lowercase()
+        };
+        let Some(argv) = formatter::command_for_language(&self.settings, Some(&language)) else {
+            self.formatter_test = Some(FormatterTestState {
+                language: language.clone(),
+                command: String::new(),
+                running: false,
+                result: Some(Err(format!(
+                    "No formatter configured for {language}. Set a command first."
+                ))),
+            });
+            cx.notify();
+            return;
+        };
+        let command = formatter::format_command_line(&argv);
+        let mut sample = formatter_sample_for(&language);
+        if let Some(tab) = self.active_tab()
+            && let Some(doc) = self.docs.get(tab.doc)
+            && !doc.is_large()
+            && !doc.is_qem()
+            && !doc.is_hex()
+            && let Some(model) = doc.model()
+        {
+            let doc_language = document_language_id(cx, Some(model), doc.path.as_deref());
+            if doc_language.as_deref() == Some(language.as_str()) {
+                let text = model.read(cx).text();
+                if text.len() <= 256 * 1024 {
+                    sample = (history::normalize_lf(&text), doc.path.clone());
+                }
+            }
+        }
+        self.formatter_test_generation = self.formatter_test_generation.wrapping_add(1);
+        let generation = self.formatter_test_generation;
+        self.formatter_test = Some(FormatterTestState {
+            language: language.clone(),
+            command: command.clone(),
+            running: true,
+            result: None,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { formatter::run(&argv, &sample.0, sample.1.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.formatter_test_generation != generation {
+                    return;
+                }
+                this.formatter_test = Some(FormatterTestState {
+                    language,
+                    command,
+                    running: false,
+                    result: Some(result),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn format_document(&mut self, selection_only: bool, cx: &mut Context<Self>) {
@@ -6445,6 +7013,7 @@ impl ZPad {
                 if batch {
                     self.complete_batch_save(true, cx);
                     self.refresh_history_if_visible(cx);
+                    self.schedule_git_refresh(cx);
                     return;
                 }
                 self.settings.record_recent(&path);
@@ -6460,6 +7029,7 @@ impl ZPad {
                     format!("{verb} {} · newer edits pending{suffix}", path.display())
                 };
                 self.refresh_history_if_visible(cx);
+                self.schedule_git_refresh(cx);
                 self.save_session(cx);
                 if clean {
                     self.flash_saved(cx);
@@ -7350,11 +7920,20 @@ impl ZPad {
         self.diff = None;
         self.diff_a = None;
         self.diff_b = None;
+        self.compare = None;
         self.diff_picker = None;
         unused.sort_unstable_by(|a, b| b.cmp(a));
         for index in &unused {
             if let Some(doc) = self.docs.get(*index) {
                 self.bookmarks.remove(&doc.id);
+                self.git_docs.remove(&doc.id);
+                if self
+                    .git_hunk_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.doc_id == doc.id)
+                {
+                    self.git_hunk_preview = None;
+                }
             }
         }
         for index in unused {
@@ -8532,10 +9111,13 @@ impl ZPad {
 
     fn modal_escape_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         if key.key == "escape"
-            && (self.history_preview.is_some() || self.replace_transaction.is_some())
+            && (self.history_preview.is_some()
+                || self.replace_transaction.is_some()
+                || self.git_hunk_preview.is_some())
         {
             self.history_preview = None;
             self.replace_transaction = None;
+            self.git_hunk_preview = None;
             cx.notify();
             return true;
         }
@@ -9411,6 +9993,357 @@ impl ZPad {
             cx.notify();
         }
         true
+    }
+
+    fn workspace_symbol_root(&self) -> Option<PathBuf> {
+        self.workspace.clone().or_else(|| {
+            self.focused_index()
+                .and_then(|index| self.tabs.get(index))
+                .and_then(|tab| self.docs.get(tab.doc))
+                .and_then(|doc| doc.path.as_ref())
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf)
+        })
+    }
+
+    fn open_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_symbol_root() else {
+            self.status = "Open a folder or file first".into();
+            cx.notify();
+            return;
+        };
+        self.workspace_symbol_open = true;
+        self.workspace_symbol_query.clear();
+        self.workspace_symbol_sel = 0;
+        self.show_command_palette = false;
+        self.quick_open = false;
+        self.show_settings = false;
+        self.show_recent = false;
+        self.search_open = false;
+        self.context_menu = None;
+        self.tab_context = None;
+        self.show_tools = false;
+        self.start_workspace_symbol_scan(root, cx);
+        cx.notify();
+    }
+
+    fn close_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.workspace_symbol_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.workspace_symbol_open = false;
+        self.workspace_symbol_scanning = false;
+        cx.notify();
+    }
+
+    fn start_workspace_symbol_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        let generation = self.workspace_symbol_generation;
+        if let Some(cancel) = self.workspace_symbol_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let show_hidden = self.settings.show_hidden;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.workspace_symbol_cancel = Some(cancel.clone());
+        self.workspace_symbol_scanning = true;
+        let old_cache = if self.workspace_symbol_root.as_ref() == Some(&root) {
+            std::mem::take(&mut self.workspace_symbol_cache)
+        } else {
+            HashMap::new()
+        };
+        self.workspace_symbol_root = Some(root.clone());
+        self.status = "Scanning workspace symbols…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let mut files = Vec::new();
+                collect_search_files(&root, show_hidden, &cancel, &mut files);
+                let supported: Vec<PathBuf> = files
+                    .into_iter()
+                    .filter(|path| languages::workspace_language_for_path(path).is_some())
+                    .collect();
+                let total_files = supported.len();
+                let mut cache = HashMap::new();
+                let mut symbols = Vec::new();
+                let mut cache_hits = 0usize;
+                for path in supported {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    let len = meta.len();
+                    let modified = meta.modified().ok();
+                    if let Some(old) = old_cache.get(&path)
+                        && old.len == len
+                        && old.modified == modified
+                    {
+                        cache_hits += 1;
+                        cache.insert(path.clone(), old.clone());
+                        symbols.extend(old.symbols.iter().cloned());
+                        continue;
+                    }
+                    if len > 1 << 20 {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    let records = languages::workspace_symbols_for_text(&path, text);
+                    let relative = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let items: Vec<WorkspaceSymbolItem> = records
+                        .into_iter()
+                        .map(|record| WorkspaceSymbolItem {
+                            name: record.name,
+                            glyph: workspace_symbol_glyph(&record.kind),
+                            kind: record.kind,
+                            path: path.clone(),
+                            relative: relative.clone(),
+                            line: record.line,
+                            column: record.column,
+                        })
+                        .collect();
+                    cache.insert(
+                        path.clone(),
+                        CachedWorkspaceSymbols {
+                            modified,
+                            len,
+                            symbols: items.clone(),
+                        },
+                    );
+                    symbols.extend(items);
+                    if symbols.len() >= 50_000 {
+                        break;
+                    }
+                }
+                let cancelled = cancel.load(Ordering::Relaxed);
+                (symbols, cache, total_files, cache_hits, cancelled)
+            });
+            let (symbols, cache, total_files, cache_hits, cancelled) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace_symbol_generation != generation {
+                    return;
+                }
+                this.workspace_symbol_scanning = false;
+                this.workspace_symbol_cancel = None;
+                if cancelled {
+                    cx.notify();
+                    return;
+                }
+                this.workspace_symbol_files = total_files;
+                this.workspace_symbol_cache_hits = cache_hits;
+                this.workspace_symbol_cache = cache;
+                this.workspace_symbols = symbols;
+                this.workspace_symbol_cache.retain(|path, _| {
+                    this.workspace_symbol_root
+                        .as_ref()
+                        .is_some_and(|root| path.starts_with(root))
+                });
+                this.refresh_workspace_symbol_results();
+                this.status = format!(
+                    "{} symbols in {} files{}",
+                    this.workspace_symbols.len(),
+                    this.workspace_symbol_files,
+                    if this.workspace_symbol_cache_hits > 0 {
+                        format!(" ({} cached)", this.workspace_symbol_cache_hits)
+                    } else {
+                        String::new()
+                    }
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_workspace_symbol_results(&mut self) {
+        const MAX_RESULTS: usize = 120;
+        let query = self.workspace_symbol_query.trim();
+        if query.is_empty() {
+            let mut sorted = self.workspace_symbols.clone();
+            sorted.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.relative.cmp(&b.relative))
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+            sorted.truncate(MAX_RESULTS);
+            self.workspace_symbol_results = sorted;
+        } else {
+            let mut scored: Vec<(i32, WorkspaceSymbolItem)> = self
+                .workspace_symbols
+                .iter()
+                .filter_map(|item| {
+                    let name_score = fuzzy_name_score(query, &item.name);
+                    let path_score = fuzzy_path_score(query, &item.path).map(|score| score / 4);
+                    let score = match (name_score, path_score) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }?;
+                    Some((score, item.clone()))
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.name.cmp(&b.1.name))
+                    .then_with(|| a.1.relative.cmp(&b.1.relative))
+            });
+            self.workspace_symbol_results = scored
+                .into_iter()
+                .take(MAX_RESULTS)
+                .map(|(_, item)| item)
+                .collect();
+        }
+        self.workspace_symbol_sel = self
+            .workspace_symbol_sel
+            .min(self.workspace_symbol_results.len().saturating_sub(1));
+    }
+
+    fn jump_to_file_location(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(doc_index) = self.find_open_doc(&path) {
+            self.cli_goto.push((path.clone(), line + 1, column + 1));
+            self.activate_doc(doc_index, window, cx);
+            self.apply_pending_goto(doc_index, &path, window, cx);
+        } else {
+            self.cli_goto.push((path.clone(), line + 1, column + 1));
+            self.open_path(path, window, cx);
+        }
+    }
+
+    fn workspace_symbol_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.workspace_symbol_open {
+            return false;
+        }
+        match key.key.as_str() {
+            "escape" => {
+                self.close_workspace_symbols(cx);
+                return true;
+            }
+            "enter" => {
+                if let Some(item) = self
+                    .workspace_symbol_results
+                    .get(self.workspace_symbol_sel)
+                    .cloned()
+                {
+                    self.close_workspace_symbols(cx);
+                    self.jump_to_file_location(item.path, item.line, item.column, window, cx);
+                }
+                return true;
+            }
+            "up" => {
+                self.workspace_symbol_sel = self.workspace_symbol_sel.saturating_sub(1);
+                cx.notify();
+                return true;
+            }
+            "down" => {
+                if self.workspace_symbol_sel + 1 < self.workspace_symbol_results.len() {
+                    self.workspace_symbol_sel += 1;
+                }
+                cx.notify();
+                return true;
+            }
+            "backspace" => {
+                self.workspace_symbol_query.pop();
+                self.workspace_symbol_sel = 0;
+                self.refresh_workspace_symbol_results();
+                cx.notify();
+                return true;
+            }
+            _ => {}
+        }
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            return true;
+        }
+        if let Some(text) = &key.key_char
+            && !text.chars().any(|ch| ch.is_control())
+        {
+            self.workspace_symbol_query.push_str(text);
+            self.workspace_symbol_sel = 0;
+            self.refresh_workspace_symbol_results();
+            cx.notify();
+        }
+        true
+    }
+
+    fn find_references(&mut self, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a text document first".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "References need an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let Some(editor) = self.active_tab().and_then(|tab| tab.editor.clone()) else {
+            return;
+        };
+        let cursor = editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|selection| selection.head)
+            .unwrap_or(PointUtf16::new(0, 0));
+        let word = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            let offset = rope.point_utf16_to_offset(cursor).min(rope.len());
+            let text = rope.text_for_range(0..rope.len());
+            let bytes = text.as_bytes();
+            let mut offset = offset.min(bytes.len());
+            while offset > 0 && !bytes[offset - 1].is_ascii() {
+                offset -= 1;
+            }
+            let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            let mut start = offset;
+            while start > 0 && is_word(bytes[start - 1]) {
+                start -= 1;
+            }
+            let mut end = offset;
+            while end < bytes.len() && is_word(bytes[end]) {
+                end += 1;
+            }
+            String::from_utf8_lossy(&bytes[start..end]).to_string()
+        };
+        if word.is_empty() {
+            self.status = "Place the cursor on an identifier to find references".into();
+            cx.notify();
+            return;
+        }
+        self.search_scope = SearchScope::Workspace;
+        self.search_query = word.clone();
+        self.search_case = true;
+        self.search_word = true;
+        self.search_regex = false;
+        self.search_hex = false;
+        self.open_search_panel(cx);
+        self.run_search(cx);
+        self.status = format!("Finding references to {word}…");
+        cx.notify();
     }
 
     fn open_snippets(&mut self, cx: &mut Context<Self>) {
@@ -10408,7 +11341,7 @@ impl ZPad {
             CommandId::Settings => {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
-                    self.settings_query.clear();
+                    self.prepare_settings(cx);
                 }
             }
             CommandId::CommandPalette => self.open_command_palette(cx),
@@ -10418,6 +11351,11 @@ impl ZPad {
                 self.open_recent(cx);
                 self.compare_recent = true;
             }
+            CommandId::CompareWithSaved => self.compare_with_saved(window, cx),
+            CommandId::CompareWithHead => self.compare_with_head(window, cx),
+            CommandId::CompareHistory => self.compare_with_history(window, cx),
+            CommandId::WorkspaceSymbols => self.open_workspace_symbols(cx),
+            CommandId::FindReferences => self.find_references(cx),
             CommandId::InsertSequence => self.begin_sequence(cx),
             CommandId::ToggleBookmark => self.toggle_bookmark(cx),
             CommandId::NextBookmark => self.goto_bookmark(true, window, cx),
@@ -11088,6 +12026,7 @@ impl ZPad {
                 _ => Err("Enter a whole number from 1 to 200 MB".into()),
             },
             PromptKind::FormatterCommand { language } => {
+                self.formatter_test = None;
                 if name.is_empty() {
                     self.settings.formatters.remove(language);
                     self.persist.settings(&self.settings);
@@ -11534,7 +12473,16 @@ impl ZPad {
                     }
                     cx.notify();
                 } else if matches!(event, CodeEditorEvent::ReadOnlyEditAttempt) {
-                    this.status = "This file is read-only; use Save As to save a copy".into();
+                    this.status = if this
+                        .docs
+                        .get(this.doc_index_by_id(doc_id).unwrap_or(usize::MAX))
+                        .and_then(|doc| doc.history_entry_id.as_ref())
+                        .is_some()
+                    {
+                        "History snapshots are read-only; Save As keeps a copy".into()
+                    } else {
+                        "This file is read-only; use Save As to save a copy".into()
+                    };
                     cx.notify();
                 } else if this.block_mode && matches!(event, CodeEditorEvent::SelectionsChanged(_))
                 {
@@ -11562,6 +12510,7 @@ impl ZPad {
             return;
         };
         if !self.bookmark_rows(doc_id, &model, cx).contains(&row) {
+            self.gutter_git_clicked(doc_id, row, cx);
             return;
         }
         let Some(tab_index) = self
@@ -11591,6 +12540,336 @@ impl ZPad {
             editor.reveal_position_in_center(PointUtf16::new(row as u32, 0), cx);
         });
         self.status = format!("Line {}", row + 1);
+        cx.notify();
+    }
+
+    fn schedule_git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_generation == generation {
+                    this.refresh_git_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_git_markers(&mut self, doc_id: u64, cx: &mut Context<Self>) {
+        let Some(markers) = self.git_docs.remove(&doc_id) else {
+            return;
+        };
+        if markers.decorations.is_empty() {
+            return;
+        }
+        let Some(doc_index) = self.doc_index_by_id(doc_id) else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        model.update(cx, |model, cx| {
+            model.delta_decorations(None, &markers.decorations, Vec::new(), cx);
+        });
+    }
+
+    fn apply_git_markers(
+        &mut self,
+        doc_id: u64,
+        hunks: Vec<history::DiffHunk>,
+        changes: Vec<history::WorkingLineChange>,
+        version: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.doc_index_by_id(doc_id) else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let old_ids = self
+            .git_docs
+            .remove(&doc_id)
+            .map(|markers| markers.decorations)
+            .unwrap_or_default();
+        let decorations: Vec<(std::ops::Range<usize>, DecorationOptions)> = {
+            let model_ref = model.read(cx);
+            let line_count = model_ref.line_count() as usize;
+            if line_count == 0 {
+                if !old_ids.is_empty() {
+                    model.update(cx, |model, cx| {
+                        model.delta_decorations(None, &old_ids, Vec::new(), cx);
+                    });
+                }
+                return;
+            }
+            let total = model_ref.buffer().rope().len();
+            let mut by_row: std::collections::BTreeMap<usize, (u32, &'static str, &'static str)> =
+                std::collections::BTreeMap::new();
+            for change in &changes {
+                let (color, glyph, tip) = match change.kind {
+                    history::WorkingChangeKind::Added => (
+                        0x3FB950u32,
+                        "+",
+                        "Added relative to HEAD · click to view hunk",
+                    ),
+                    history::WorkingChangeKind::Modified => (
+                        0x58A6FFu32,
+                        "~",
+                        "Modified relative to HEAD · click to view hunk",
+                    ),
+                    history::WorkingChangeKind::Removed => (
+                        0xF85149u32,
+                        "-",
+                        "Removed relative to HEAD · click to view hunk",
+                    ),
+                };
+                let row = change.row.min(line_count.saturating_sub(1));
+                if change.kind == history::WorkingChangeKind::Removed {
+                    by_row.entry(row).or_insert((color, glyph, tip));
+                } else {
+                    by_row.insert(row, (color, glyph, tip));
+                }
+            }
+            by_row
+                .into_iter()
+                .map(|(row, (color, glyph, tip))| {
+                    let row_u32 = row as u32;
+                    let start = model_ref.offset_at(PointUtf16::new(row_u32, 0));
+                    let line_end = model_ref
+                        .offset_at(PointUtf16::new(row_u32, model_ref.line_len_utf16(row_u32)));
+                    let end = if line_end > start {
+                        line_end
+                    } else {
+                        (start + 1).min(total)
+                    };
+                    let color: gpui::Hsla = gpui::rgb(color).into();
+                    (
+                        start..end,
+                        DecorationOptions {
+                            gutter_bar: Some(color),
+                            lines_decoration_text: Some((SharedString::from(glyph), color)),
+                            lines_decorations_tooltip: Some(SharedString::from(tip)),
+                            is_whole_line: true,
+                            show_if_collapsed: true,
+                            ..DecorationOptions::default()
+                        },
+                    )
+                })
+                .collect()
+        };
+        let new_ids = model.update(cx, |model, cx| {
+            model.delta_decorations(None, &old_ids, decorations, cx)
+        });
+        self.git_docs.insert(
+            doc_id,
+            GitDocMarkers {
+                decorations: new_ids,
+                hunks,
+                version,
+            },
+        );
+    }
+
+    fn refresh_git_state(&mut self, cx: &mut Context<Self>) {
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.git_status = None;
+            self.git_status_path = None;
+            self.git_hunk_preview = None;
+            cx.notify();
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        let Some(path) = self.docs[doc_index].path.clone() else {
+            self.git_status = None;
+            self.git_status_path = None;
+            self.git_hunk_preview = None;
+            cx.notify();
+            return;
+        };
+        self.git_status_path = Some(path.clone());
+        let (current_text, model_version) = match self.docs[doc_index].model().cloned() {
+            Some(model)
+                if !self.docs[doc_index].is_large()
+                    && !self.docs[doc_index].is_qem()
+                    && !self.docs[doc_index].is_hex() =>
+            {
+                let version = model.read(cx).version();
+                let text = history::normalize_lf(&model.read(cx).text());
+                (Some(text), Some(version))
+            }
+            _ => (None, None),
+        };
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let Some(repo) = git::repo_for_path(&path) else {
+                    return GitRefreshResult {
+                        status: None,
+                        path,
+                        hunks: None,
+                        line_changes: None,
+                        model_version,
+                    };
+                };
+                let file_status = git::file_status(&repo.root, &path).unwrap_or(git::FileStatus {
+                    index: ' ',
+                    worktree: ' ',
+                });
+                let (hunks, line_changes) = match &current_text {
+                    Some(text) => match git::head_text(&repo.root, &path) {
+                        Ok(head) => {
+                            let head = history::normalize_lf(head.as_deref().unwrap_or(""));
+                            (
+                                Some(history::diff_hunks(text, &head)),
+                                Some(history::working_line_changes(text, &head)),
+                            )
+                        }
+                        Err(_) => (None, None),
+                    },
+                    None => (None, None),
+                };
+                GitRefreshResult {
+                    status: Some(GitStatusState {
+                        branch: repo.branch,
+                        file_status,
+                    }),
+                    path,
+                    hunks,
+                    line_changes,
+                    model_version,
+                }
+            });
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                this.git_status = result.status;
+                let Some(index) = this.doc_index_by_id(doc_id) else {
+                    cx.notify();
+                    return;
+                };
+                if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
+                    cx.notify();
+                    return;
+                }
+                match (result.hunks, result.line_changes, result.model_version) {
+                    (Some(hunks), Some(changes), Some(version)) => {
+                        this.apply_git_markers(doc_id, hunks, changes, version, cx);
+                    }
+                    _ => this.clear_git_markers(doc_id, cx),
+                }
+                if let Some(preview) = &this.git_hunk_preview
+                    && preview.doc_id == doc_id
+                {
+                    let current_version = this.docs[index]
+                        .model()
+                        .map(|model| model.read(cx).version());
+                    if current_version != Some(preview.version) {
+                        this.git_hunk_preview = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn gutter_git_clicked(&mut self, doc_id: u64, row: usize, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.doc_index_by_id(doc_id) else {
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let version = model.read(cx).version();
+        let Some(markers) = self.git_docs.get(&doc_id) else {
+            return;
+        };
+        if markers.version != version {
+            self.status = "Git markers are refreshing; click again".into();
+            self.schedule_git_refresh(cx);
+            cx.notify();
+            return;
+        }
+        let line_count = model.read(cx).line_count() as usize;
+        let hunk_index = markers.hunks.iter().position(|hunk| {
+            if hunk.old_end_line > hunk.old_start_line {
+                row >= hunk.old_start_line && row < hunk.old_end_line
+            } else {
+                let target = hunk.old_start_line.min(line_count.saturating_sub(1));
+                row == target
+            }
+        });
+        let Some(hunk_index) = hunk_index else {
+            return;
+        };
+        let Some(path) = self.docs[doc_index].path.clone() else {
+            return;
+        };
+        let hunks = markers.hunks.clone();
+        self.git_hunk_preview = Some(GitHunkPreview {
+            doc_id,
+            path,
+            hunks,
+            hunk_index,
+            version,
+        });
+        cx.notify();
+    }
+
+    fn revert_git_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.git_hunk_preview.clone() else {
+            return;
+        };
+        let Some(hunk) = preview.hunks.get(preview.hunk_index).cloned() else {
+            return;
+        };
+        let Some(doc_index) = self.doc_index_by_id(preview.doc_id) else {
+            self.git_hunk_preview = None;
+            self.status = "The document is no longer open".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].read_only
+            || self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+        {
+            self.status = "The document is read-only".into();
+            cx.notify();
+            return;
+        }
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        if model.read(cx).version() != preview.version {
+            self.git_hunk_preview = None;
+            self.status = "The document changed; markers were refreshed".into();
+            self.schedule_git_refresh(cx);
+            cx.notify();
+            return;
+        }
+        let range = hunk.old_byte_start..hunk.old_byte_end;
+        let replacement = hunk.replacement.clone();
+        match model.update(cx, |model, cx| {
+            model.edit(vec![(range.clone(), replacement.clone())], cx)
+        }) {
+            Ok(_) => {
+                self.git_hunk_preview = None;
+                self.status = "Reverted hunk to HEAD (Undo to restore)".into();
+                self.schedule_git_refresh(cx);
+            }
+            Err(err) => {
+                self.status = format!("Revert hunk failed: {err}");
+            }
+        }
         cx.notify();
     }
 
@@ -16168,10 +17447,188 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_compare_sources(DiffSource::Doc(a), DiffSource::Doc(b), window, cx);
+    }
+
+    fn open_compare_sources(
+        &mut self,
+        a: DiffSource,
+        b: DiffSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.diff_a = Some(a);
         self.diff_b = Some(b);
+        self.diff_picker = None;
         self.show_diff = true;
         self.build_diff(window, cx);
+    }
+
+    fn diff_source_label(&self, source: &DiffSource) -> String {
+        match source {
+            DiffSource::Doc(index) => self
+                .docs
+                .get(*index)
+                .map(|doc| self.doc_name(doc))
+                .unwrap_or_else(|| "Document".into()),
+            DiffSource::Saved { label, .. }
+            | DiffSource::History { label, .. }
+            | DiffSource::GitHead { label, .. } => label.clone(),
+        }
+    }
+
+    fn diff_source_text(&self, source: &DiffSource, cx: &App) -> Result<String, String> {
+        match source {
+            DiffSource::Doc(index) => {
+                let doc = self
+                    .docs
+                    .get(*index)
+                    .ok_or_else(|| "The document is no longer open".to_string())?;
+                if doc.is_large() || doc.is_hex() || doc.is_qem() {
+                    return Err("Large, Qem and hex documents cannot be compared".into());
+                }
+                let model = doc
+                    .model()
+                    .ok_or_else(|| "The document is still loading".to_string())?;
+                Ok(history::normalize_lf(&model.read(cx).text()))
+            }
+            DiffSource::Saved { path, encoding, .. } => {
+                let bytes = std::fs::read(path)
+                    .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+                if bytes.len() > 1 << 20 {
+                    return Err("Each compare side is limited to 1 MB".into());
+                }
+                let text = encoding::decode(&bytes, *encoding)
+                    .map_err(|err| format!("Cannot decode {}: {err}", path.display()))?;
+                Ok(history::normalize_lf(&text))
+            }
+            DiffSource::History { entry, .. } => {
+                let text = history::entry_text(&history::dir(&self.data_dir), entry)
+                    .map_err(|err| format!("Cannot read history snapshot: {err}"))?;
+                Ok(history::normalize_lf(&text))
+            }
+            DiffSource::GitHead { path, .. } => {
+                let repo = git::repo_for_path(path)
+                    .ok_or_else(|| "File is not inside a Git repository".to_string())?;
+                let text = git::head_text(&repo.root, path)
+                    .map_err(|err| format!("git show HEAD failed: {err}"))?
+                    .unwrap_or_default();
+                Ok(history::normalize_lf(&text))
+            }
+        }
+    }
+
+    fn compare_target_for(&self, source: &DiffSource, cx: &App) -> Option<CompareTarget> {
+        let DiffSource::Doc(index) = source else {
+            return None;
+        };
+        let doc = self.docs.get(*index)?;
+        if doc.read_only || doc.is_large() || doc.is_qem() || doc.is_hex() {
+            return None;
+        }
+        let model = doc.model()?;
+        Some(CompareTarget {
+            doc_id: doc.id,
+            version: model.read(cx).version(),
+        })
+    }
+
+    fn compare_with_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a text document first".into();
+            cx.notify();
+            return;
+        };
+        let doc = &self.docs[index];
+        if doc.read_only || doc.is_large() || doc.is_qem() || doc.is_hex() {
+            self.status = "Compare with Saved needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(path) = doc.path.clone() else {
+            self.status = "Save the document once before comparing with disk".into();
+            cx.notify();
+            return;
+        };
+        if !path.is_file() {
+            self.status = "The saved file does not exist yet".into();
+            cx.notify();
+            return;
+        }
+        let encoding = doc.encoding;
+        let name = self.doc_name(doc);
+        let saved = DiffSource::Saved {
+            path,
+            encoding,
+            label: format!("Saved · {name}"),
+        };
+        self.open_compare_sources(saved, DiffSource::Doc(index), window, cx);
+    }
+
+    fn compare_with_head(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a text document first".into();
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.docs[index].path.clone() else {
+            self.status = "Compare with HEAD needs a saved file".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[index].is_large() || self.docs[index].is_hex() || self.docs[index].is_qem() {
+            self.status = "Compare with HEAD needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(repo) = git::repo_for_path(&path) else {
+            self.status = "File is not inside a Git repository".into();
+            cx.notify();
+            return;
+        };
+        let name = self.doc_name(&self.docs[index]);
+        let head = DiffSource::GitHead {
+            path,
+            label: format!("HEAD ({}) · {name}", repo.branch),
+        };
+        self.open_compare_sources(head, DiffSource::Doc(index), window, cx);
+    }
+
+    fn compare_with_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a text document first".into();
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.docs[index].path.clone() else {
+            self.status = "Local history is tracked for saved files".into();
+            cx.notify();
+            return;
+        };
+        let key = history::path_key(&path);
+        let latest = history::read_index(&history::dir(&self.data_dir))
+            .into_iter()
+            .find(|entry| entry.path == key);
+        let Some(entry) = latest else {
+            self.status = "No local history for this file yet".into();
+            cx.notify();
+            return;
+        };
+        let now = history::now_unix();
+        let when = relative_time_label(entry.created_at, now);
+        let name = self.doc_name(&self.docs[index]);
+        let source = DiffSource::History {
+            label: format!(
+                "History ({when}, {}) · {name}",
+                history::format_bytes(entry.size)
+            ),
+            entry,
+        };
+        self.open_compare_sources(source, DiffSource::Doc(index), window, cx);
+        // Side A's picker offers every open document, Saved, HEAD and each
+        // history version of this file for arbitrary comparisons.
+        self.diff_picker = Some(0);
+        cx.notify();
     }
 
     fn compare_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16248,54 +17705,70 @@ impl ZPad {
 
     fn build_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diff = None;
+        self.compare = None;
         self.diff_identical = false;
         self.status.clear();
-        let (Some(a), Some(b)) = (self.diff_a, self.diff_b) else {
-            self.status = "Choose two documents".into();
+        let (Some(a_source), Some(b_source)) = (self.diff_a.clone(), self.diff_b.clone()) else {
+            self.status = "Choose two comparison sides".into();
             cx.notify();
             return;
         };
-        if a == b {
+        if let (DiffSource::Doc(a), DiffSource::Doc(b)) = (&a_source, &b_source)
+            && a == b
+        {
             self.status = "Choose two different documents".into();
             cx.notify();
             return;
         }
-        if self.docs[a].is_large() || self.docs[b].is_large() {
-            self.status = "Large-file virtual views cannot be compared".into();
-            cx.notify();
-            return;
-        }
-        if self.docs[a].is_hex() || self.docs[b].is_hex() {
-            self.status = "Hex views cannot be compared".into();
-            cx.notify();
-            return;
-        }
-        let (Some(old_model), Some(new_model)) = (self.docs[a].model(), self.docs[b].model())
-        else {
-            return;
+        let a_label = self.diff_source_label(&a_source);
+        let b_label = self.diff_source_label(&b_source);
+        let a_text = match self.diff_source_text(&a_source, cx) {
+            Ok(text) => text,
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                return;
+            }
         };
-        let old_text = old_model.read(cx).text();
-        let new_text = new_model.read(cx).text();
-        for text in [&old_text, &new_text] {
+        let b_text = match self.diff_source_text(&b_source, cx) {
+            Ok(text) => text,
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                return;
+            }
+        };
+        for text in [&a_text, &b_text] {
             if text.len() > 1 << 20 || file::line_count(text) > 20_000 {
                 self.status = "Each side is limited to 1 MB and 20,000 lines".into();
                 cx.notify();
                 return;
             }
-            if text.is_empty() {
-                self.status = "Each side needs some text".into();
-                cx.notify();
-                return;
-            }
         }
-        if old_text == new_text {
+        let a_target = self.compare_target_for(&a_source, cx);
+        let b_target = self.compare_target_for(&b_source, cx);
+        let hunks = if a_text == b_text {
+            Vec::new()
+        } else {
+            history::diff_hunks(&a_text, &b_text)
+        };
+        if a_text == b_text {
             self.diff_identical = true;
-            self.status = "The two documents are identical".into();
+            self.compare = Some(CompareState {
+                a_label,
+                b_label,
+                a_text,
+                b_text,
+                a_target,
+                b_target,
+                hunks,
+            });
+            self.status = "The two sides are identical".into();
             cx.notify();
             return;
         }
-        let old = cx.new(|_| TextModel::new(&old_text));
-        let new = cx.new(|_| TextModel::new(&new_text));
+        let old = cx.new(|_| TextModel::new(&a_text));
+        let new = cx.new(|_| TextModel::new(&b_text));
         let diff = cx.new(|cx| DiffEditor::new(old, new, window, cx));
         let ignore_whitespace = self.diff_ignore_whitespace;
         let ignore_case = self.diff_ignore_case;
@@ -16308,6 +17781,15 @@ impl ZPad {
             diff.update_options(options, cx);
         });
         self.diff = Some(diff);
+        self.compare = Some(CompareState {
+            a_label,
+            b_label,
+            a_text,
+            b_text,
+            a_target,
+            b_target,
+            hunks,
+        });
         cx.notify();
     }
 
@@ -16339,15 +17821,12 @@ impl ZPad {
     fn diff_patch(&self, cx: &App) -> Option<String> {
         let diff = self.diff.as_ref()?;
         let changes = diff.read(cx).line_changes()?;
-        let a = self.diff_a?;
-        let b = self.diff_b?;
-        let old = self.docs.get(a)?.model()?.read(cx).text();
-        let new = self.docs.get(b)?.model()?.read(cx).text();
+        let compare = self.compare.as_ref()?;
         Some(unified_patch(
-            &old,
-            &new,
-            &self.doc_name(&self.docs[a]),
-            &self.doc_name(&self.docs[b]),
+            &compare.a_text,
+            &compare.b_text,
+            &compare.a_label,
+            &compare.b_label,
             &changes,
         ))
     }
@@ -16383,14 +17862,175 @@ impl ZPad {
         cx.notify();
     }
 
-    fn set_diff_side(&mut self, side: u8, doc: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if side == 0 {
-            self.diff_a = Some(doc);
+    fn diff_picker_items(&mut self, side: u8) -> Vec<DiffPickerItem> {
+        let current = if side == 0 {
+            self.diff_a.as_ref()
         } else {
-            self.diff_b = Some(doc);
+            self.diff_b.as_ref()
+        };
+        let mut out = Vec::new();
+        for doc in self.open_doc_indices() {
+            let name = self.doc_name(&self.docs[doc]);
+            let source = DiffSource::Doc(doc);
+            out.push(DiffPickerItem {
+                label: name,
+                detail: "Open document".into(),
+                selected: current.is_some_and(|s| s.same_kind(&source)),
+                source,
+            });
+        }
+        let active_doc = self.active_tab().map(|tab| tab.doc);
+        if let Some(doc_index) = active_doc
+            && let Some(doc) = self.docs.get(doc_index)
+            && let Some(path) = doc.path.clone()
+        {
+            let name = self.doc_name(doc);
+            let saved = DiffSource::Saved {
+                path: path.clone(),
+                encoding: doc.encoding,
+                label: format!("Saved · {name}"),
+            };
+            out.push(DiffPickerItem {
+                label: format!("Saved · {name}"),
+                detail: "Bytes on disk".into(),
+                selected: current.is_some_and(|s| s.same_kind(&saved)),
+                source: saved,
+            });
+            if let Some(repo) = git::repo_for_path(&path) {
+                let head = DiffSource::GitHead {
+                    path: path.clone(),
+                    label: format!("HEAD ({}) · {name}", repo.branch),
+                };
+                out.push(DiffPickerItem {
+                    label: format!("HEAD ({}) · {name}", repo.branch),
+                    detail: "Repository HEAD version".into(),
+                    selected: current.is_some_and(|s| s.same_kind(&head)),
+                    source: head,
+                });
+            }
+            let key = history::path_key(&path);
+            let now = history::now_unix();
+            for entry in history::read_index(&history::dir(&self.data_dir))
+                .into_iter()
+                .filter(|entry| entry.path == key)
+                .take(30)
+            {
+                let when = relative_time_label(entry.created_at, now);
+                let label = format!(
+                    "History ({when}, {}) · {name}",
+                    history::format_bytes(entry.size)
+                );
+                let detail = format!(
+                    "{} · {}",
+                    history_source_label(&entry.source),
+                    history::format_bytes(entry.size)
+                );
+                let source = DiffSource::History {
+                    label: label.clone(),
+                    entry,
+                };
+                out.push(DiffPickerItem {
+                    label,
+                    detail,
+                    selected: current.is_some_and(|s| s.same_kind(&source)),
+                    source,
+                });
+            }
+        }
+        out
+    }
+
+    fn set_diff_side_source(
+        &mut self,
+        side: u8,
+        source: DiffSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if side == 0 {
+            self.diff_a = Some(source);
+        } else {
+            self.diff_b = Some(source);
         }
         self.diff_picker = None;
         self.build_diff(window, cx);
+    }
+
+    fn apply_diff_hunk(
+        &mut self,
+        hunk_index: usize,
+        target_side: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(compare) = self.compare.clone() else {
+            return;
+        };
+        let Some(hunk) = compare.hunks.get(hunk_index).cloned() else {
+            return;
+        };
+        let target = if target_side == 0 {
+            compare.a_target.clone()
+        } else {
+            compare.b_target.clone()
+        };
+        let Some(target) = target else {
+            self.status = "That side is not an editable open document".into();
+            cx.notify();
+            return;
+        };
+        let Some(doc_index) = self.doc_index_by_id(target.doc_id) else {
+            self.status = "The target document is no longer open".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].read_only
+            || self.docs[doc_index].is_large()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_hex()
+        {
+            self.status = "The target document is read-only".into();
+            cx.notify();
+            return;
+        }
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        if model.read(cx).version() != target.version {
+            self.status = "The target document changed; compare again before applying hunks".into();
+            cx.notify();
+            return;
+        }
+        let (range, replacement) = if target_side == 0 {
+            (
+                hunk.old_byte_start..hunk.old_byte_end,
+                hunk.new_lines.concat(),
+            )
+        } else {
+            (
+                hunk.new_byte_start..hunk.new_byte_end,
+                hunk.old_lines.concat(),
+            )
+        };
+        let name = self.doc_name(&self.docs[doc_index]);
+        let result = model.update(cx, |model, cx| {
+            model.edit(vec![(range.clone(), replacement.clone())], cx)
+        });
+        match result {
+            Ok(_) => {
+                self.build_diff(window, cx);
+                self.status = if target_side == 0 {
+                    format!("Applied hunk B → A in {name} (Undo reverts)")
+                } else {
+                    format!("Reverted hunk A → B in {name} (Undo reverts)")
+                };
+                self.refresh_history_if_visible(cx);
+            }
+            Err(err) => {
+                self.status = format!("Hunk edit failed: {err}");
+            }
+        }
+        cx.notify();
     }
 
     fn diff_hunk(&mut self, next: bool, cx: &mut Context<Self>) {
@@ -18953,6 +20593,25 @@ impl Render for ZPad {
         }
         self.sync_window_state(window, false, cx);
         self.refresh_history_if_needed();
+        if self.show_settings && self.settings_language.is_empty() {
+            self.settings_language = self
+                .active_doc()
+                .and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()))
+                .unwrap_or_else(|| "rust".into());
+        }
+        let active_git_path = self.active_doc().and_then(|doc| doc.path.clone());
+        if active_git_path.is_some() && self.git_status_path != active_git_path {
+            self.git_status_path = active_git_path;
+            self.schedule_git_refresh(cx);
+        } else if active_git_path.is_none()
+            && (self.git_status.is_some()
+                || self.git_status_path.is_some()
+                || self.git_hunk_preview.is_some())
+        {
+            self.git_status = None;
+            self.git_status_path = None;
+            self.git_hunk_preview = None;
+        }
         if std::mem::take(&mut self.pending_hex_toggle) {
             self.toggle_hex_mode(window, cx);
         }
@@ -19056,6 +20715,31 @@ impl Render for ZPad {
             self.ensure_font_families(cx);
         }
         let t = self.palette();
+        let settings_language = self.settings_language.clone();
+        let settings_lang_picker_open = self.settings_lang_picker_open;
+        let formatter_test = self.formatter_test.clone();
+        let settings_effective = if self.show_settings {
+            let doc = self.active_doc();
+            let path = doc.and_then(|doc| doc.path.clone());
+            let language =
+                doc.and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()));
+            effective_settings_view(
+                &self.settings,
+                path.as_deref(),
+                language.as_deref(),
+                doc.and_then(|doc| doc.tab_size_override),
+            )
+        } else {
+            EffectiveSettingsView {
+                tab_size: self.settings.tab_size,
+                tab_size_source: "Global",
+                use_tabs: self.settings.use_tabs,
+                use_tabs_source: "Global",
+                soft_wrap: self.settings.soft_wrap,
+                soft_wrap_source: "Global",
+                label: String::new(),
+            }
+        };
         let title = self
             .active_doc()
             .map(|doc| self.doc_name(doc))
@@ -19065,6 +20749,10 @@ impl Render for ZPad {
         let distraction_free = self.distraction_free;
         let sidebar_open = self.sidebar_open && !distraction_free;
         let sidebar_tab = self.sidebar_tab;
+        let history_active_key = self
+            .active_doc()
+            .and_then(|doc| doc.path.as_deref())
+            .map(history::path_key);
         let workspace = self.workspace.clone();
         let show_settings = self.show_settings;
         let show_app_menu = self.show_app_menu;
@@ -19082,6 +20770,25 @@ impl Render for ZPad {
             Vec::new()
         };
         let quick_scanning = self.quick_scanning;
+        let workspace_symbol_results = if self.workspace_symbol_open {
+            self.workspace_symbol_results.clone()
+        } else {
+            Vec::new()
+        };
+        let workspace_symbol_query = if self.workspace_symbol_open {
+            self.workspace_symbol_query.clone()
+        } else {
+            String::new()
+        };
+        let workspace_symbol_sel = self.workspace_symbol_sel;
+        let workspace_symbol_scanning = self.workspace_symbol_scanning;
+        let workspace_symbol_files = self.workspace_symbol_files;
+        let workspace_symbol_cache_hits = self.workspace_symbol_cache_hits;
+        let workspace_root_label = self
+            .workspace_symbol_root
+            .as_deref()
+            .map(|root| root.display().to_string())
+            .unwrap_or_default();
         let snippet_results = if self.show_snippets {
             self.snippet_results()
         } else {
@@ -19501,6 +21208,7 @@ impl Render for ZPad {
                             if this.show_diff {
                                 this.show_diff = false;
                                 this.diff = None;
+                                this.compare = None;
                                 cx.notify();
                             } else {
                                 this.open_diff(window, cx);
@@ -19535,7 +21243,7 @@ impl Render for ZPad {
                         cx.listener(|this, _, _window, cx| {
                             this.show_settings = !this.show_settings;
                             if this.show_settings {
-                                this.settings_query.clear();
+                                this.prepare_settings(cx);
                             }
                             cx.notify();
                         }),
@@ -19568,6 +21276,8 @@ impl Render for ZPad {
                             self.focused_index()
                                 .map(|index| (index, self.tabs[index].code_outline.as_slice())),
                             &self.history_entries,
+                            self.history_scope_all,
+                            history_active_key.as_deref(),
                             self.settings.show_hidden,
                             self.sidebar_width,
                             cx,
@@ -19768,6 +21478,46 @@ impl Render for ZPad {
                         |this, cx| this.toggle_auto_save(cx),
                     ))
                     .child(div().w(px(1.)).h(px(14.)).bg(rgba(t.border)));
+                let active_git_dirty = self
+                    .active_doc()
+                    .is_some_and(|doc| self.doc_is_dirty(doc, cx));
+                if let Some(git_status) = self.git_status.clone() {
+                    let file_dirty = git_status.file_status.is_dirty();
+                    let status_text = if file_dirty {
+                        git_status.file_status.label()
+                    } else if active_git_dirty {
+                        "Unsaved"
+                    } else {
+                        ""
+                    };
+                    let branch = clip_text(&git_status.branch, 18);
+                    let label = if status_text.is_empty() {
+                        format!("Git: {branch}")
+                    } else {
+                        format!("Git: {branch} · {status_text}")
+                    };
+                    right = right.child(
+                        div()
+                            .id("status-git")
+                            .h(px(18.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(rgba(if file_dirty || active_git_dirty {
+                                t.text
+                            } else {
+                                t.muted
+                            }))
+                            .hover(move |style| style.bg(rgba(t.surface_hover)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.compare_with_head(window, cx);
+                            }))
+                            .child(label),
+                    );
+                }
                 if status_visibility.language
                     && let Some(language) = active_language.clone()
                 {
@@ -19915,6 +21665,10 @@ impl Render for ZPad {
                     &self.settings,
                     &self.settings_query,
                     self.recording_shortcut,
+                    &settings_language,
+                    settings_lang_picker_open,
+                    &settings_effective,
+                    formatter_test.as_ref(),
                     t.surface,
                     t.border,
                     t.muted,
@@ -19987,184 +21741,331 @@ impl Render for ZPad {
                 ))
             })
             .when(self.show_diff, |el| {
-                if let Some(diff) = self.diff.clone() {
+                if let Some(compare) = self.compare.clone() {
+                    let diff = self.diff.clone();
+                    let hunks = compare.hunks.clone();
+                    let picker = self.diff_picker;
+                    let picker_items = picker
+                        .map(|side| self.diff_picker_items(side))
+                        .unwrap_or_default();
+                    let panel = div()
+                        .id("diff-panel")
+                        .relative()
+                        .w(px(diff_width))
+                        .h(px(diff_height))
+                        .flex()
+                        .flex_col()
+                        .p(px(8.))
+                        .rounded(px(12.))
+                        .bg(rgba(t.surface))
+                        .border(px(1.))
+                        .border_color(rgba(t.border))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .child(div().text_size(px(14.)).child("Compare Text"))
+                                .child(diff_side_button(
+                                    "diff-a",
+                                    &format!("A: {} ▾", clip_text(&compare.a_label, 26)),
+                                    cx,
+                                    |this, _window, cx| {
+                                        this.diff_picker =
+                                            (this.diff_picker != Some(0)).then_some(0);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(diff_side_button(
+                                    "diff-b",
+                                    &format!("B: {} ▾", clip_text(&compare.b_label, 26)),
+                                    cx,
+                                    |this, _window, cx| {
+                                        this.diff_picker =
+                                            (this.diff_picker != Some(1)).then_some(1);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(diff_side_button(
+                                    "diff-run",
+                                    "Compare",
+                                    cx,
+                                    |this, window, cx| this.build_diff(window, cx),
+                                ))
+                                .child(div().flex_1())
+                                .child(div().text_size(px(11.)).text_color(rgba(t.muted)).child(
+                                    format!(
+                                        "{} hunk{}",
+                                        hunks.len(),
+                                        if hunks.len() == 1 { "" } else { "s" }
+                                    ),
+                                ))
+                                .child(diff_side_button(
+                                    "diff-prev",
+                                    "↑",
+                                    cx,
+                                    |this, _window, cx| this.diff_hunk(false, cx),
+                                ))
+                                .child(diff_side_button(
+                                    "diff-next",
+                                    "↓",
+                                    cx,
+                                    |this, _window, cx| this.diff_hunk(true, cx),
+                                ))
+                                .child(
+                                    div()
+                                        .id("diff-close")
+                                        .px(px(8.))
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_diff = false;
+                                            this.diff = None;
+                                            this.diff_a = None;
+                                            this.diff_b = None;
+                                            this.compare = None;
+                                            this.diff_picker = None;
+                                            this.diff_identical = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Close"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(26.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .child(diff_toggle_button(
+                                    "diff-ignore-ws",
+                                    "Ignore WS",
+                                    self.diff_ignore_whitespace,
+                                    t.muted,
+                                    t.accent,
+                                    t.border,
+                                    cx,
+                                    |this, cx| this.toggle_diff_option(0, cx),
+                                ))
+                                .child(diff_toggle_button(
+                                    "diff-ignore-case",
+                                    "Ignore case",
+                                    self.diff_ignore_case,
+                                    t.muted,
+                                    t.accent,
+                                    t.border,
+                                    cx,
+                                    |this, cx| this.toggle_diff_option(1, cx),
+                                ))
+                                .child(diff_toggle_button(
+                                    "diff-ignore-blank",
+                                    "Ignore blank",
+                                    self.diff_ignore_blank_lines,
+                                    t.muted,
+                                    t.accent,
+                                    t.border,
+                                    cx,
+                                    |this, cx| this.toggle_diff_option(2, cx),
+                                ))
+                                .child(div().flex_1())
+                                .child(diff_side_button(
+                                    "diff-copy-patch",
+                                    "Copy patch",
+                                    cx,
+                                    |this, _window, cx| this.copy_diff_patch(cx),
+                                ))
+                                .child(diff_side_button(
+                                    "diff-export-patch",
+                                    "Export…",
+                                    cx,
+                                    |this, _window, cx| this.export_diff_patch(cx),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .gap(px(8.))
+                                .when(!hunks.is_empty(), |body| {
+                                    let mut list = div()
+                                        .id("diff-hunks")
+                                        .w(px(258.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .overflow_y_scroll()
+                                        .pr(px(4.))
+                                        .child(
+                                            div()
+                                                .px(px(4.))
+                                                .text_size(px(10.))
+                                                .text_color(rgba(t.muted))
+                                                .child(
+                                                    "Hunks · apply or revert into an open document",
+                                                ),
+                                        );
+                                    for (index, hunk) in hunks.iter().enumerate() {
+                                        let mut block = div()
+                                            .id(("diff-hunk", index))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .p(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(t.border))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .text_size(px(10.))
+                                                            .text_color(rgba(t.muted))
+                                                            .child(format!(
+                                                                "L{} · -{} +{}",
+                                                                hunk.old_start_line + 1,
+                                                                hunk.removed_count(),
+                                                                hunk.added_count()
+                                                            )),
+                                                    )
+                                                    .when(compare.a_target.is_some(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id(("diff-hunk-apply", index))
+                                                                .px(px(5.))
+                                                                .py(px(2.))
+                                                                .rounded(px(3.))
+                                                                .cursor_pointer()
+                                                                .text_size(px(9.))
+                                                                .bg(rgba(t.accent))
+                                                                .text_color(gpui::white())
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.apply_diff_hunk(
+                                                                            index, 0, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Apply hunk"),
+                                                        )
+                                                    })
+                                                    .when(compare.b_target.is_some(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id(("diff-hunk-revert", index))
+                                                                .px(px(5.))
+                                                                .py(px(2.))
+                                                                .rounded(px(3.))
+                                                                .cursor_pointer()
+                                                                .text_size(px(9.))
+                                                                .bg(rgba(t.accent))
+                                                                .text_color(gpui::white())
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.apply_diff_hunk(
+                                                                            index, 1, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Revert hunk"),
+                                                        )
+                                                    }),
+                                            );
+                                        for line in hunk.preview.iter().take(8) {
+                                            let color = match line.tag {
+                                                '-' => 0xFFF08A8A,
+                                                '+' => 0xFF86D88F,
+                                                _ => t.muted,
+                                            };
+                                            block = block.child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgba(color))
+                                                    .font_family("monospace")
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .child(format!(
+                                                        "{} {}",
+                                                        line.tag,
+                                                        line.text.trim_end_matches(['\r', '\n'])
+                                                    )),
+                                            );
+                                        }
+                                        if hunk.preview.len() > 8 {
+                                            block = block.child(
+                                                div()
+                                                    .text_size(px(9.))
+                                                    .text_color(rgba(t.muted))
+                                                    .child(format!(
+                                                        "… +{} lines",
+                                                        hunk.preview.len() - 8
+                                                    )),
+                                            );
+                                        }
+                                        list = list.child(block);
+                                    }
+                                    body.child(list)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .min_h(px(0.))
+                                        .when_some(diff.clone(), |area, diff| area.child(diff))
+                                        .when(diff.is_none(), |area| {
+                                            area.flex().items_center().justify_center().child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgba(t.muted))
+                                                    .child("The two sides are identical."),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when_some(picker, |panel, side| {
+                            panel.child(diff_picker_overlay(
+                                side,
+                                &picker_items,
+                                t.surface,
+                                t.surface_hover,
+                                t.border,
+                                t.text,
+                                t.muted,
+                                t.accent,
+                                cx,
+                            ))
+                        });
                     el.child(
                         div()
+                            .id("diff-backdrop")
                             .absolute()
                             .inset(px(0.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .bg(gpui::rgba(0x00000055))
+                            .occlude()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_diff = false;
+                                this.diff = None;
+                                this.diff_a = None;
+                                this.diff_b = None;
+                                this.compare = None;
+                                this.diff_picker = None;
+                                this.diff_identical = false;
+                                cx.notify();
+                            }))
                             .child(
-                                div()
-                                    .relative()
-                                    .w(px(diff_width))
-                                    .h(px(diff_height))
-                                    .flex()
-                                    .flex_col()
-                                    .p(px(8.))
-                                    .rounded(px(12.))
-                                    .bg(rgba(t.surface))
-                                    .border(px(1.))
-                                    .border_color(rgba(t.border))
-                                    .shadow_lg()
-                                    .child({
-                                        let a_name = self
-                                            .diff_a
-                                            .map(|doc| self.doc_name(&self.docs[doc]))
-                                            .unwrap_or_else(|| "A".into());
-                                        let b_name = self
-                                            .diff_b
-                                            .map(|doc| self.doc_name(&self.docs[doc]))
-                                            .unwrap_or_else(|| "B".into());
-                                        let changes = diff
-                                            .read(cx)
-                                            .diff()
-                                            .map(|diff| diff.changes.len())
-                                            .unwrap_or(0);
-                                        div()
-                                            .h(px(32.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .px(px(8.))
-                                            .child(div().text_size(px(14.)).child("Compare Text"))
-                                            .child(diff_side_button(
-                                                "diff-a",
-                                                &format!("A: {a_name} ▾"),
-                                                cx,
-                                                |this, _window, cx| {
-                                                    this.diff_picker =
-                                                        (this.diff_picker != Some(0)).then_some(0);
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(diff_side_button(
-                                                "diff-b",
-                                                &format!("B: {b_name} ▾"),
-                                                cx,
-                                                |this, _window, cx| {
-                                                    this.diff_picker =
-                                                        (this.diff_picker != Some(1)).then_some(1);
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(diff_side_button(
-                                                "diff-run",
-                                                "Compare",
-                                                cx,
-                                                |this, window, cx| this.build_diff(window, cx),
-                                            ))
-                                            .child(div().flex_1())
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgba(t.muted))
-                                                    .child(format!("{changes} changes")),
-                                            )
-                                            .child(diff_side_button(
-                                                "diff-prev",
-                                                "↑",
-                                                cx,
-                                                |this, _window, cx| this.diff_hunk(false, cx),
-                                            ))
-                                            .child(diff_side_button(
-                                                "diff-next",
-                                                "↓",
-                                                cx,
-                                                |this, _window, cx| this.diff_hunk(true, cx),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .id("diff-close")
-                                                    .px(px(8.))
-                                                    .text_size(px(12.))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.show_diff = false;
-                                                        this.diff = None;
-                                                        this.diff_a = None;
-                                                        this.diff_b = None;
-                                                        this.diff_picker = None;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Close"),
-                                            )
-                                    })
-                                    .child(
-                                        div()
-                                            .h(px(26.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .px(px(8.))
-                                            .child(diff_toggle_button(
-                                                "diff-ignore-ws",
-                                                "Ignore WS",
-                                                self.diff_ignore_whitespace,
-                                                t.muted,
-                                                t.accent,
-                                                t.border,
-                                                cx,
-                                                |this, cx| this.toggle_diff_option(0, cx),
-                                            ))
-                                            .child(diff_toggle_button(
-                                                "diff-ignore-case",
-                                                "Ignore case",
-                                                self.diff_ignore_case,
-                                                t.muted,
-                                                t.accent,
-                                                t.border,
-                                                cx,
-                                                |this, cx| this.toggle_diff_option(1, cx),
-                                            ))
-                                            .child(diff_toggle_button(
-                                                "diff-ignore-blank",
-                                                "Ignore blank",
-                                                self.diff_ignore_blank_lines,
-                                                t.muted,
-                                                t.accent,
-                                                t.border,
-                                                cx,
-                                                |this, cx| this.toggle_diff_option(2, cx),
-                                            ))
-                                            .child(div().flex_1())
-                                            .child(diff_side_button(
-                                                "diff-copy-patch",
-                                                "Copy patch",
-                                                cx,
-                                                |this, _window, cx| this.copy_diff_patch(cx),
-                                            ))
-                                            .child(diff_side_button(
-                                                "diff-export-patch",
-                                                "Export…",
-                                                cx,
-                                                |this, _window, cx| this.export_diff_patch(cx),
-                                            )),
-                                    )
-                                    .child(div().flex_1().min_h(px(0.)).child(diff))
-                                    .when_some(self.diff_picker, |panel, side| {
-                                        let docs = self
-                                            .open_doc_indices()
-                                            .into_iter()
-                                            .map(|doc| (doc, self.doc_name(&self.docs[doc])))
-                                            .collect::<Vec<_>>();
-                                        let current =
-                                            if side == 0 { self.diff_a } else { self.diff_b };
-                                        panel.child(diff_picker_overlay(
-                                            side,
-                                            &docs,
-                                            current,
-                                            t.surface,
-                                            t.surface_hover,
-                                            t.border,
-                                            t.text,
-                                            t.muted,
-                                            t.accent,
-                                            cx,
-                                        ))
-                                    }),
+                                panel.on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
                             ),
                     )
                 } else {
@@ -20405,6 +22306,23 @@ impl Render for ZPad {
                     cx,
                 ))
             })
+            .when_some(self.git_hunk_preview.as_ref(), |el, preview| {
+                let path = preview.path.clone();
+                let hunks = preview.hunks.clone();
+                let hunk_index = preview.hunk_index;
+                el.child(git_hunk_overlay(
+                    &path,
+                    &hunks,
+                    hunk_index,
+                    t.surface,
+                    t.surface_hover,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    t.accent,
+                    cx,
+                ))
+            })
             .when_some(self.replace_transaction.as_ref(), |el, transaction| {
                 el.child(replace_transaction_overlay(
                     transaction,
@@ -20497,6 +22415,24 @@ impl Render for ZPad {
                     &self.quick_query,
                     self.quick_sel,
                     quick_scanning,
+                    t.surface,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    t.surface_hover,
+                    t.accent,
+                    cx,
+                ))
+            })
+            .when(self.workspace_symbol_open, |el| {
+                el.child(workspace_symbol_overlay(
+                    &workspace_symbol_results,
+                    &workspace_symbol_query,
+                    workspace_symbol_sel,
+                    workspace_symbol_scanning,
+                    workspace_symbol_files,
+                    workspace_symbol_cache_hits,
+                    &workspace_root_label,
                     t.surface,
                     t.border,
                     t.text,
@@ -20917,6 +22853,8 @@ fn sidebar(
     tree_selection: &HashSet<PathBuf>,
     function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
     history_entries: &[history::Entry],
+    history_scope_all: bool,
+    history_active_key: Option<&str>,
     show_hidden: bool,
     width: f32,
     cx: &mut Context<ZPad>,
@@ -20999,6 +22937,8 @@ fn sidebar(
                 tree_selection,
                 function_list,
                 history_entries,
+                history_scope_all,
+                history_active_key,
                 hover,
                 muted,
                 text,
@@ -21018,6 +22958,8 @@ fn sidebar_content(
     tree_selection: &HashSet<PathBuf>,
     function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
     history_entries: &[history::Entry],
+    history_scope_all: bool,
+    history_active_key: Option<&str>,
     hover: u32,
     muted: u32,
     text: u32,
@@ -21328,53 +23270,160 @@ fn sidebar_content(
             vec![list.into_any_element()]
         }
         SidebarTab::History => {
+            let mut items: Vec<gpui::AnyElement> = Vec::new();
+            items.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(4.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .id("history-scope-all")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .when(history_scope_all, |el| {
+                                el.bg(rgba(hover)).text_color(rgba(text))
+                            })
+                            .when(!history_scope_all, |el| el.text_color(rgba(muted)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.history_scope_all {
+                                    this.toggle_history_scope(cx);
+                                }
+                            }))
+                            .child("All files"),
+                    )
+                    .child(
+                        div()
+                            .id("history-scope-file")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .when(!history_scope_all, |el| {
+                                el.bg(rgba(hover)).text_color(rgba(text))
+                            })
+                            .when(history_scope_all, |el| el.text_color(rgba(muted)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.history_scope_all {
+                                    this.toggle_history_scope(cx);
+                                }
+                            }))
+                            .child("This file"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgba(muted))
+                            .child(format!("{}", history_entries.len())),
+                    )
+                    .into_any_element(),
+            );
             if history_entries.is_empty() {
-                return vec![
+                items.push(
                     div()
                         .p(px(10.))
                         .text_size(px(11.))
                         .text_color(rgba(muted))
-                        .child("No saved history for this file. Saving with Local history enabled captures the previous version.")
+                        .child(if history_scope_all {
+                            "No saved history yet. Saving with Local history enabled captures the previous version."
+                        } else {
+                            "No saved history for this file. Saving with Local history enabled captures the previous version."
+                        })
                         .into_any_element(),
-                ];
+                );
             }
+            let active_key = history_active_key.map(str::to_string);
             let now = history::now_unix();
-            history_entries
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(index, entry)| {
-                    let time = relative_time_label(entry.created_at, now);
-                    let detail = format!(
-                        "{} · {} · {}",
-                        history_source_label(&entry.source),
-                        history::format_bytes(entry.size),
-                        time
-                    );
-                    div()
-                        .id(("history-row", index))
-                        .min_h(px(34.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(rgba(hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_history_entry(entry.clone(), cx);
-                        }))
-                        .child(div().text_size(px(11.)).text_color(rgba(text)).child(time))
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgba(muted))
-                                .child(detail),
-                        )
-                        .into_any_element()
-                })
-                .collect()
+            items.extend(
+                history_entries
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let time = relative_time_label(entry.created_at, now);
+                        let file_name = Path::new(&entry.path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| entry.path.clone());
+                        let detail = if history_scope_all {
+                            format!(
+                                "{} · {} · {} · {}",
+                                file_name,
+                                history_source_label(&entry.source),
+                                history::format_bytes(entry.size),
+                                time
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · {}",
+                                history_source_label(&entry.source),
+                                history::format_bytes(entry.size),
+                                time
+                            )
+                        };
+                        let can_diff = active_key.as_deref() == Some(entry.path.as_str());
+                        let entry_for_diff = entry.clone();
+                        div()
+                            .id(("history-row", index))
+                            .min_h(px(34.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgba(hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_history_tab(entry.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .child(
+                                        div().text_size(px(11.)).text_color(rgba(text)).child(time),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgba(muted))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(detail),
+                                    ),
+                            )
+                            .when(can_diff, |row| {
+                                row.child(
+                                    div()
+                                        .id(("history-diff-button", index))
+                                        .px(px(4.))
+                                        .py(px(2.))
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .text_size(px(9.))
+                                        .text_color(rgba(muted))
+                                        .hover(move |style| style.bg(rgba(hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_history_entry(entry_for_diff.clone(), cx);
+                                        }))
+                                        .child("Diff"),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            );
+            items
         }
         SidebarTab::Home => vec![
             div()
@@ -23070,6 +25119,46 @@ fn search_large_path(
     Some((out, outcome.truncated))
 }
 
+fn fuzzy_name_score(query: &str, name: &str) -> Option<i32> {
+    let haystack = name.to_lowercase();
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut score = 0i32;
+    let mut cursor = 0usize;
+    let mut previous: Option<usize> = None;
+    for ch in needle.chars() {
+        let found = haystack[cursor..].find(ch)? + cursor;
+        if let Some(previous) = previous {
+            if found == previous + 1 {
+                score += 10;
+            } else {
+                score -= ((found - previous - 1) as i32).min(10);
+            }
+        }
+        let boundary = found == 0
+            || matches!(
+                haystack[..found].chars().next_back(),
+                Some('_' | '-' | ' ' | '.')
+            );
+        if boundary {
+            score += 14;
+        }
+        previous = Some(found);
+        cursor = found + ch.len_utf8();
+    }
+    if haystack == needle {
+        score += 100;
+    } else if haystack.starts_with(&needle) {
+        score += 50;
+    } else if haystack.contains(&needle) {
+        score += 20;
+    }
+    score -= (haystack.len() / 4) as i32;
+    Some(score)
+}
+
 fn fuzzy_path_score(query: &str, path: &Path) -> Option<i32> {
     let haystack = path.to_string_lossy().to_lowercase();
     let needle = query.to_lowercase();
@@ -23996,6 +26085,162 @@ fn history_source_label(source: &str) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn git_hunk_overlay(
+    path: &Path,
+    hunks: &[history::DiffHunk],
+    hunk_index: usize,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    _text: u32,
+    muted: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let empty = history::DiffHunk {
+        old_start_line: 0,
+        old_end_line: 0,
+        old_byte_start: 0,
+        old_byte_end: 0,
+        new_byte_start: 0,
+        new_byte_end: 0,
+        old_lines: Vec::new(),
+        new_lines: Vec::new(),
+        replacement: String::new(),
+        context_before: Vec::new(),
+        context_after: Vec::new(),
+        preview: Vec::new(),
+    };
+    let hunk = hunks.get(hunk_index).unwrap_or(&empty);
+    let mut body = div()
+        .id("git-hunk-body")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(rgba(border))
+        .overflow_y_scroll()
+        .max_h(px(380.));
+    for line in &hunk.preview {
+        let color = match line.tag {
+            '-' => 0xFFF08A8A,
+            '+' => 0xFF86D88F,
+            _ => muted,
+        };
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgba(color))
+                .font_family("monospace")
+                .child(format!(
+                    "{} {}",
+                    line.tag,
+                    line.text.trim_end_matches(['\r', '\n'])
+                )),
+        );
+    }
+    div()
+        .id("git-hunk-overlay")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .occlude()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.git_hunk_preview = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("git-hunk-panel")
+                .w(px(760.))
+                .max_h(px(560.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(16.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(15.)).child("Revert hunk to HEAD"))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .child(format!(
+                                    "{} · hunk {} of {}",
+                                    path.display(),
+                                    hunk_index + 1,
+                                    hunks.len()
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child("Current lines (-) will be replaced by the HEAD version (+)."),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Reverting edits the open buffer; Undo restores it."),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("git-hunk-close")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_hunk_preview = None;
+                                    cx.notify();
+                                }))
+                                .child("Close"),
+                        )
+                        .child(
+                            div()
+                                .id("git-revert-hunk")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .bg(rgba(accent))
+                                .text_size(px(11.))
+                                .text_color(gpui::white())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.revert_git_hunk(cx);
+                                }))
+                                .child("Revert hunk"),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn history_overlay(
     preview: &HistoryPreviewState,
     surface: u32,
@@ -24832,8 +27077,7 @@ fn diff_toggle_button(
 #[allow(clippy::too_many_arguments)]
 fn diff_picker_overlay(
     side: u8,
-    docs: &[(usize, String)],
-    current: Option<usize>,
+    items: &[DiffPickerItem],
     surface: u32,
     hover: u32,
     border: u32,
@@ -24847,8 +27091,8 @@ fn diff_picker_overlay(
         .absolute()
         .top(px(40.))
         .right(px(8.))
-        .w(px(280.))
-        .max_h(px(360.))
+        .w(px(340.))
+        .max_h(px(420.))
         .overflow_y_scroll()
         .p(px(5.))
         .rounded(px(8.))
@@ -24871,18 +27115,14 @@ fn diff_picker_overlay(
                     "Compare side B"
                 }),
         );
-    let prefix = if side == 0 {
-        "diff-pick-a"
-    } else {
-        "diff-pick-b"
-    };
-    for (index, (doc, name)) in docs.iter().cloned().enumerate() {
-        let id = (prefix, index);
+    for (index, item) in items.iter().cloned().enumerate() {
+        let id = ("diff-pick-row", index);
         panel = panel.child(
             div()
                 .id(id)
-                .h(px(24.))
+                .min_h(px(28.))
                 .px(px(6.))
+                .py(px(3.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -24891,14 +27131,30 @@ fn diff_picker_overlay(
                 .text_size(px(11.))
                 .text_color(rgba(text))
                 .hover(move |style| style.bg(rgba(hover)))
+                .child(div().w(px(12.)).child(if item.selected { "✓" } else { "" }))
                 .child(
                     div()
-                        .w(px(12.))
-                        .child(if current == Some(doc) { "✓" } else { "" }),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(item.label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgba(muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(item.detail),
+                        ),
                 )
-                .child(name)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_diff_side(side, doc, window, cx);
+                    this.set_diff_side_source(side, item.source.clone(), window, cx);
                 })),
         );
     }
@@ -25893,6 +28149,181 @@ fn snippet_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn workspace_symbol_overlay(
+    results: &[WorkspaceSymbolItem],
+    query: &str,
+    selected: usize,
+    scanning: bool,
+    total_files: usize,
+    cache_hits: usize,
+    root: &str,
+    surface: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    hover: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("workspace-symbol-list")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .flex_1()
+        .min_h(px(0.))
+        .max_h(px(430.))
+        .overflow_y_scroll();
+    if results.is_empty() {
+        list = list.child(
+            div()
+                .p(px(12.))
+                .text_size(px(11.))
+                .text_color(rgba(muted))
+                .child(if scanning {
+                    "Scanning workspace symbols…".to_string()
+                } else if query.trim().is_empty() {
+                    "No symbols found in supported files".to_string()
+                } else {
+                    format!("No workspace symbols match “{}”", query.trim())
+                }),
+        );
+    } else {
+        for (index, item) in results.iter().enumerate() {
+            let item_for_click = item.clone();
+            list = list.child(
+                div()
+                    .id(("workspace-symbol-row", index))
+                    .h(px(34.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(index == selected, |el| el.bg(rgba(accent)))
+                    .hover(move |style| style.bg(rgba(hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let item = item_for_click.clone();
+                        this.close_workspace_symbols(cx);
+                        this.jump_to_file_location(item.path, item.line, item.column, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .text_size(px(11.))
+                            .text_color(rgba(muted))
+                            .child(item.glyph),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(text))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgba(muted))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{} · {}:{}",
+                                        item.relative,
+                                        item.line + 1,
+                                        item.column + 1
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgba(muted))
+                            .child(item.kind.clone()),
+                    ),
+            );
+        }
+    }
+    div()
+        .id("workspace-symbol-backdrop")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .occlude()
+        .on_click(cx.listener(|this, _, _, cx| this.close_workspace_symbols(cx)))
+        .child(
+            div()
+                .id("workspace-symbol-panel")
+                .absolute()
+                .top(px(78.))
+                .w(px(680.))
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(8.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .h(px(34.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.))
+                        .bg(rgba(border))
+                        .text_size(px(13.))
+                        .text_color(rgba(if query.is_empty() { muted } else { text }))
+                        .child(if query.is_empty() {
+                            "Search symbols in workspace…".to_string()
+                        } else {
+                            query.to_string()
+                        }),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .px(px(6.))
+                        .flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "{} symbols · {} file{}{}{}",
+                            results.len(),
+                            total_files,
+                            if total_files == 1 { "" } else { "s" },
+                            if scanning { " · scanning…" } else { "" },
+                            if cache_hits > 0 {
+                                format!(" · {cache_hits} cached")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .child(format!(
+                            "{} · Enter go · ↑↓ select · Esc close",
+                            if root.is_empty() { "Workspace" } else { root }
+                        )),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn quick_open_overlay(
     paths: &[PathBuf],
     workspace: Option<&Path>,
@@ -26650,6 +29081,8 @@ fn app_menu_overlay(
                 CommandId::SearchWorkspace,
                 CommandId::SearchReplace,
                 CommandId::SearchHistory,
+                CommandId::WorkspaceSymbols,
+                CommandId::FindReferences,
                 CommandId::MarkSearchResults,
             ][..],
         ),
@@ -26712,6 +29145,9 @@ fn app_menu_overlay(
                 CommandId::CompareOpenTabs,
                 CommandId::CompareWithFile,
                 CommandId::CompareWithRecent,
+                CommandId::CompareWithSaved,
+                CommandId::CompareWithHead,
+                CommandId::CompareHistory,
                 CommandId::NavigateBack,
                 CommandId::NavigateForward,
                 CommandId::Fullscreen,
@@ -28765,10 +31201,441 @@ fn unified_patch(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn language_display_name(id: &str) -> String {
+    OVERRIDE_LANGUAGES
+        .iter()
+        .find(|(lang, _)| *lang == id)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_language_overrides_section(
+    settings: &Settings,
+    settings_language: &str,
+    picker_open: bool,
+    effective: &EffectiveSettingsView,
+    surface: u32,
+    border: u32,
+    muted: u32,
+    accent: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgba(muted))
+                .child("Language overrides"),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgba(muted))
+                .child("Click cells to cycle overrides. Precedence: manual status-bar tab size > EditorConfig > language override > global."),
+        )
+        .child(
+            div()
+                .id("settings-effective")
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(7.))
+                .rounded(px(6.))
+                .bg(rgba(border))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(format!("Effective settings for {}", effective.label)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child(format!(
+                            "Tab size: {} · {}",
+                            effective.tab_size, effective.tab_size_source
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child(format!(
+                            "Indent with: {} · {}",
+                            if effective.use_tabs { "Tabs" } else { "Spaces" },
+                            effective.use_tabs_source
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child(format!(
+                            "Soft wrap: {} · {}",
+                            if effective.soft_wrap { "On" } else { "Off" },
+                            effective.soft_wrap_source
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(muted))
+                        .child("Language"),
+                )
+                .child(
+                    div()
+                        .id("settings-language-select")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .bg(rgba(border))
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_lang_picker_open = !this.settings_lang_picker_open;
+                            cx.notify();
+                        }))
+                        .child(language_display_name(settings_language))
+                        .child("▾"),
+                ),
+        );
+    if picker_open {
+        let mut picker = div()
+            .id("settings-language-picker")
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .p(px(5.))
+            .rounded(px(6.))
+            .bg(rgba(border));
+        for (index, (id, name)) in OVERRIDE_LANGUAGES.iter().enumerate() {
+            let id = id.to_string();
+            let selected = id == settings_language;
+            picker = picker.child(
+                div()
+                    .id(("settings-language-option", index))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .when(selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                    .when(!selected, |el| el.bg(rgba(surface)).text_color(rgba(text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_language = id.clone();
+                        this.settings_lang_picker_open = false;
+                        this.formatter_test = None;
+                        cx.notify();
+                    }))
+                    .child(*name),
+            );
+        }
+        section = section.child(picker);
+    }
+    let header = |label: &'static str, width: f32| {
+        div()
+            .w(px(width))
+            .text_size(px(9.))
+            .text_color(rgba(muted))
+            .child(label)
+    };
+    let mut table = div()
+        .id("settings-language-table")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .max_h(px(210.))
+        .overflow_y_scroll()
+        .p(px(3.))
+        .rounded(px(6.))
+        .bg(rgba(border))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(9.))
+                        .text_color(rgba(muted))
+                        .child("Language"),
+                )
+                .child(header("Tab size", 58.))
+                .child(header("Tabs", 64.))
+                .child(header("Soft wrap", 58.)),
+        );
+    for (index, (id, name)) in OVERRIDE_LANGUAGES.iter().enumerate() {
+        let over = settings.language_overrides.get(*id);
+        let selected = *id == settings_language;
+        let tab_override = over.and_then(|value| value.tab_size);
+        let tabs_override = over.and_then(|value| value.use_tabs);
+        let wrap_override = over.and_then(|value| value.soft_wrap);
+        let tab_label = tab_override
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "Inherit".into());
+        let tabs_label = match tabs_override {
+            Some(true) => "Tabs",
+            Some(false) => "Spaces",
+            None => "Inherit",
+        };
+        let wrap_label = match wrap_override {
+            Some(true) => "On",
+            Some(false) => "Off",
+            None => "Inherit",
+        };
+        let id_select = id.to_string();
+        let id_tab = id.to_string();
+        let id_tabs = id.to_string();
+        let id_wrap = id.to_string();
+        table = table.child(
+            div()
+                .id(("settings-language-row", index))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(4.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .when(selected, |el| el.bg(rgba(surface)))
+                .child(
+                    div()
+                        .id(("settings-language-name", index))
+                        .flex_1()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(rgba(if selected { accent } else { text }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_language = id_select.clone();
+                            this.settings_lang_picker_open = false;
+                            this.formatter_test = None;
+                            cx.notify();
+                        }))
+                        .child(*name),
+                )
+                .child(
+                    div()
+                        .id(("settings-language-tab", index))
+                        .w(px(58.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .when(tab_override.is_some(), |el| {
+                            el.bg(rgba(surface)).text_color(rgba(accent))
+                        })
+                        .when(tab_override.is_none(), |el| el.text_color(rgba(muted)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cycle_language_override(&id_tab, 0, cx);
+                        }))
+                        .child(tab_label),
+                )
+                .child(
+                    div()
+                        .id(("settings-language-tabs", index))
+                        .w(px(64.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .when(tabs_override.is_some(), |el| {
+                            el.bg(rgba(surface)).text_color(rgba(accent))
+                        })
+                        .when(tabs_override.is_none(), |el| el.text_color(rgba(muted)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cycle_language_override(&id_tabs, 1, cx);
+                        }))
+                        .child(tabs_label),
+                )
+                .child(
+                    div()
+                        .id(("settings-language-wrap", index))
+                        .w(px(58.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .when(wrap_override.is_some(), |el| {
+                            el.bg(rgba(surface)).text_color(rgba(accent))
+                        })
+                        .when(wrap_override.is_none(), |el| el.text_color(rgba(muted)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cycle_language_override(&id_wrap, 2, cx);
+                        }))
+                        .child(wrap_label),
+                ),
+        );
+    }
+    section.child(table)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_formatter_section(
+    settings: &Settings,
+    settings_language: &str,
+    test: Option<&FormatterTestState>,
+    surface: u32,
+    border: u32,
+    muted: u32,
+    accent: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let display = language_display_name(settings_language);
+    let command = settings
+        .formatters
+        .get(settings_language)
+        .map(|argv| formatter::format_command_line(argv))
+        .unwrap_or_else(|| "Not configured".into());
+    let language_for_config = settings_language.to_string();
+    let mut section = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(text))
+                            .child(format!("Formatter for {display}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgba(muted))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(command),
+                    ),
+            )
+            .child(
+                div()
+                    .id("configure-formatter-button")
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgba(border))
+                    .text_size(px(10.))
+                    .text_color(rgba(text))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgba(surface)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.configure_formatter_for(language_for_config.clone(), cx);
+                    }))
+                    .child("Configure…"),
+            )
+            .child(
+                div()
+                    .id("settings-format-test")
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgba(accent))
+                    .text_size(px(10.))
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.test_formatter(cx)))
+                    .child("Test command"),
+            ),
+    );
+    if let Some(test) = test {
+        let (status, color, body) = if test.running {
+            ("Running formatter…".to_string(), muted, String::new())
+        } else {
+            match &test.result {
+                Some(Ok(output)) => ("Success · stdout".to_string(), accent, output.clone()),
+                Some(Err(err)) => ("Failed · error output".to_string(), 0xFFF08A8A, err.clone()),
+                None => ("Ready".to_string(), muted, String::new()),
+            }
+        };
+        let preview: Vec<String> = if body.is_empty() {
+            vec!["(no output)".into()]
+        } else {
+            body.lines()
+                .take(80)
+                .map(|line| line.chars().take(240).collect())
+                .collect()
+        };
+        let mut output_box = div()
+            .id("settings-format-output")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .bg(rgba(border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgba(color))
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(9.))
+                            .text_color(rgba(muted))
+                            .child(format!("{} · {}", test.language, test.command)),
+                    ),
+            );
+        for line in preview {
+            output_box = output_box.child(
+                div()
+                    .font_family("monospace")
+                    .text_size(px(10.))
+                    .text_color(rgba(text))
+                    .child(line),
+            );
+        }
+        section = section.child(output_box);
+    }
+    section
+}
+
+#[allow(clippy::too_many_arguments)]
 fn settings_overlay(
     settings: &Settings,
     query: &str,
     recording: Option<CommandId>,
+    settings_language: &str,
+    settings_lang_picker_open: bool,
+    effective: &EffectiveSettingsView,
+    formatter_test: Option<&FormatterTestState>,
     surface: u32,
     border: u32,
     muted: u32,
@@ -28807,8 +31674,12 @@ fn settings_overlay(
     let auto_save_visible = m("auto save autosave idle interval");
     let history_visible =
         m("local history versions retention days capacity file limit snapshot undo replace");
-    let format_visible =
-        m("format formatter format on save rustfmt gofmt prettier clang-format black shfmt");
+    let format_visible = m(
+        "format formatter format on save rustfmt gofmt prettier clang-format black shfmt test command output error preview",
+    );
+    let language_overrides_visible = m(
+        "language overrides override editorconfig effective source tab size tabs spaces soft wrap",
+    );
     let line_numbers_visible = m("line numbers relative absolute gutter");
     let tab_size_visible = m("tab size width");
     let indent_with_visible = m("indent tabs spaces");
@@ -28870,6 +31741,7 @@ fn settings_overlay(
             || auto_save_visible
             || history_visible
             || format_visible
+            || language_overrides_visible
             || behavior_section
             || large_file_visible
             || huge_file_visible
@@ -29340,6 +32212,23 @@ fn settings_overlay(
                 )
                 .child(
                     div()
+                        .when(!language_overrides_visible, |el| el.hidden())
+                        .child(settings_language_overrides_section(
+                            settings,
+                            settings_language,
+                            settings_lang_picker_open,
+                            effective,
+                            surface,
+                            border,
+                            muted,
+                            accent,
+                            text,
+                            cx,
+                        )),
+                )
+                .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
+                .child(
+                    div()
                         .flex()
                         .when(!format_visible, |el| el.hidden())
                         .items_center()
@@ -29371,32 +32260,18 @@ fn settings_overlay(
                 )
                 .child(
                     div()
-                        .flex()
                         .when(!format_visible, |el| el.hidden())
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgba(muted))
-                                .child("Commands are per language; run Format: Configure Formatter for the active file."),
-                        )
-                        .child(
-                            div()
-                                .id("configure-formatter-button")
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(5.))
-                                .bg(rgba(border))
-                                .text_size(px(10.))
-                                .text_color(rgba(text))
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(rgba(surface)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.configure_formatter(cx);
-                                }))
-                                .child("Configure…"),
-                        ),
+                        .child(settings_formatter_section(
+                            settings,
+                            settings_language,
+                            formatter_test,
+                            surface,
+                            border,
+                            muted,
+                            accent,
+                            text,
+                            cx,
+                        )),
                 )
                 .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
                 .child(
@@ -30477,6 +33352,12 @@ fn main() {
                     return;
                 }
                 if keys.update(cx, |this, cx| {
+                    this.workspace_symbol_key(&event.keystroke, window, cx)
+                }) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.update(cx, |this, cx| {
                     this.quick_open_key(&event.keystroke, window, cx)
                 }) {
                     cx.stop_propagation();
@@ -30749,6 +33630,8 @@ fn main() {
                         this.diff = None;
                         this.diff_a = None;
                         this.diff_b = None;
+                        this.compare = None;
+                        this.workspace_symbol_open = false;
                         cx.notify();
                     });
                     return;
@@ -31840,6 +34723,76 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "foo one\n");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep\n");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_settings_report_editorconfig_language_global_and_manual_sources() {
+        let root = scratch_dir("effective-prefs");
+        std::fs::write(
+            root.join(".editorconfig"),
+            "root = true\n\n[*.rs]\nindent_style = tab\nindent_size = 2\n",
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut settings = Settings {
+            tab_size: 8,
+            use_tabs: false,
+            soft_wrap: false,
+            ..Settings::default()
+        };
+        settings.language_overrides.insert(
+            "rust".into(),
+            settings::LanguageOverride {
+                tab_size: Some(4),
+                use_tabs: Some(false),
+                soft_wrap: Some(true),
+            },
+        );
+        let view = effective_settings_view(&settings, Some(&path), Some("rust"), None);
+        assert_eq!(view.tab_size, 2);
+        assert_eq!(view.tab_size_source, "EditorConfig");
+        assert!(view.use_tabs);
+        assert_eq!(view.use_tabs_source, "EditorConfig");
+        assert!(view.soft_wrap);
+        assert_eq!(view.soft_wrap_source, "Language override");
+        let manual = effective_settings_view(&settings, Some(&path), Some("rust"), Some(6));
+        assert_eq!(manual.tab_size, 6);
+        assert_eq!(manual.tab_size_source, "Manual");
+        let without_file = effective_settings_view(&settings, None, Some("rust"), None);
+        assert_eq!(without_file.tab_size, 4);
+        assert_eq!(without_file.tab_size_source, "Language override");
+        assert!(!without_file.use_tabs);
+        assert_eq!(without_file.use_tabs_source, "Language override");
+        let global = effective_settings_view(&settings, None, Some("plaintext"), None);
+        assert_eq!(global.tab_size, 8);
+        assert_eq!(global.tab_size_source, "Global");
+        assert!(!global.use_tabs);
+        assert_eq!(global.soft_wrap_source, "Global");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fuzzy_symbol_matching_prefers_prefix_then_subsequence() {
+        let exact = fuzzy_name_score("render", "render").unwrap();
+        let prefix = fuzzy_name_score("ren", "render_diff").unwrap();
+        let scattered = fuzzy_name_score("rdr", "render_diff").unwrap();
+        assert!(exact > prefix && prefix > scattered);
+        assert!(fuzzy_name_score("xyz", "render").is_none());
+    }
+
+    #[test]
+    fn formatter_sample_uses_matching_extensions() {
+        let (text, path) = formatter_sample_for("json");
+        assert!(
+            path.as_deref()
+                .unwrap()
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        );
+        assert!(text.contains("\"b\""));
+        let (text, _) = formatter_sample_for("unknown");
+        assert!(text.contains("hello"));
     }
 
     #[test]
