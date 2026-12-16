@@ -197,3 +197,176 @@ mod tests {
         assert!(!names.contains(&".git".to_string()));
     }
 }
+
+/// Copies a file, directory tree or symlink. Destination must not already
+/// exist. File permission bits and symlink targets are preserved; directory
+/// permissions are applied after their children have been created.
+pub fn copy_path(source: &Path, dest: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Err(format!("{} already exists", dest.display()));
+    }
+    copy_inner(source, dest)
+}
+
+fn copy_inner(source: &Path, dest: &Path) -> Result<(), String> {
+    let meta =
+        std::fs::symlink_metadata(source).map_err(|err| format!("{}: {err}", source.display()))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target =
+            std::fs::read_link(source).map_err(|err| format!("{}: {err}", source.display()))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dest)
+            .map_err(|err| format!("{}: {err}", dest.display()))?;
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            return Err("symlink copy is unsupported on this platform".into());
+        }
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        std::fs::create_dir(dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+        let entries =
+            std::fs::read_dir(source).map_err(|err| format!("{}: {err}", source.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| err.to_string())?;
+            copy_inner(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        let _ = std::fs::set_permissions(dest, meta.permissions());
+        return Ok(());
+    }
+    std::fs::copy(source, dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+    let _ = std::fs::set_permissions(dest, meta.permissions());
+    Ok(())
+}
+
+/// Removes a file, symlink or directory tree.
+pub fn remove_path(path: &Path) -> Result<(), String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path).map_err(|err| format!("{}: {err}", path.display()))
+    } else {
+        std::fs::remove_file(path).map_err(|err| format!("{}: {err}", path.display()))
+    }
+}
+
+fn copy_name(source: &Path, index: u32) -> std::ffi::OsString {
+    let suffix = if index <= 1 {
+        " copy".to_string()
+    } else {
+        format!(" copy {index}")
+    };
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let is_dir = std::fs::symlink_metadata(source)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    if is_dir {
+        return format!("{name}{suffix}").into();
+    }
+    let path = Path::new(&name);
+    match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) => format!(
+            "{}{suffix}.{}",
+            stem.to_string_lossy(),
+            ext.to_string_lossy()
+        )
+        .into(),
+        _ => format!("{name}{suffix}").into(),
+    }
+}
+
+/// Picks a non-existing sibling path for a duplicate, e.g. `note copy.txt`,
+/// `note copy 2.txt`, `folder copy`.
+pub fn duplicate_destination(source: &Path) -> PathBuf {
+    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    for index in 1..10_000u32 {
+        let candidate = parent.join(copy_name(source, index));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    parent.join(format!("copy-{}", std::process::id()))
+}
+
+/// Destination for pasting `source` into `dir`, reusing its name when free
+/// and falling back to a unique `copy` name on conflict.
+pub fn paste_destination(dir: &Path, source: &Path) -> PathBuf {
+    let Some(name) = source.file_name() else {
+        return dir.to_path_buf();
+    };
+    let direct = dir.join(name);
+    if std::fs::symlink_metadata(&direct).is_err() {
+        direct
+    } else {
+        duplicate_destination(&direct)
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn copies_tree_and_preserves_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        std::fs::write(src.join("sub/b.txt"), "b").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(src.join("a.txt"), std::fs::Permissions::from_mode(0o640))
+                .unwrap();
+        }
+        let dest = root.path().join("dest");
+        copy_path(&src, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "a");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("sub/b.txt")).unwrap(),
+            "b"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dest.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+        assert!(copy_path(&src, &dest).is_err());
+        remove_path(&dest).unwrap();
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn duplicate_and_paste_names_avoid_collisions() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        let dup = duplicate_destination(&file);
+        assert_eq!(dup.file_name().unwrap(), "note copy.txt");
+        copy_path(&file, &dup).unwrap();
+        let dup2 = duplicate_destination(&file);
+        assert_eq!(dup2.file_name().unwrap(), "note copy 2.txt");
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(paste_destination(&sub, &file), sub.join("note.txt"));
+        std::fs::write(sub.join("note.txt"), "existing").unwrap();
+        assert_eq!(
+            paste_destination(&sub, &file).file_name().unwrap(),
+            "note copy.txt"
+        );
+        let dir = root.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_dup = duplicate_destination(&dir);
+        assert_eq!(dir_dup.file_name().unwrap(), "folder copy");
+    }
+}

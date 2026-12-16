@@ -24,7 +24,7 @@ use gpui_monaco::markdown::{
 };
 use gpui_monaco::options::{
     EditorOptions, FontLigatures, GuideOptions, InlayHintsMode, LineNumbers, MinimapOptions,
-    MultiCursorModifier, OccurrencesHighlight, QuickSuggestions, RenderWhitespace,
+    MultiCursorModifier, OccurrencesHighlight, QuickSuggestions, RenderWhitespace, Ruler,
     SemanticHighlighting, TabCompletion, UnicodeHighlightOptions, WordBasedSuggestions, WordWrap,
 };
 use gpui_monaco::providers::MarkdownString;
@@ -37,7 +37,10 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use zpad_core::encoding::{self, Encoding};
 use zpad_core::settings::{self, Settings};
-use zpad_core::{atomic, data_dir, draft, file, files, search, session, snippets, texttools};
+use zpad_core::{
+    atomic, case, data_dir, draft, editorconfig, file, files, formatter, history, search, session,
+    snippets, texttools,
+};
 use zpad_text::{DocumentSnapshot, LineIndex, MmapDocument};
 
 mod hex_tools;
@@ -432,7 +435,96 @@ fn editor_font_weight(settings: &Settings) -> FontWeight {
 
 /// Editor options derived from the current settings. `degrade` disables
 /// expensive editor features for read-only or very large documents.
-fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> EditorOptions {
+#[derive(Clone)]
+struct DocumentPrefs {
+    tab_size: u32,
+    use_tabs: bool,
+    indent_detect: bool,
+    soft_wrap: bool,
+    eol: Option<gpui_monaco::text::LineEnding>,
+    encoding: Option<Encoding>,
+    editorconfig: editorconfig::Resolved,
+}
+
+fn document_prefs(
+    settings: &Settings,
+    path: Option<&Path>,
+    language: Option<&str>,
+) -> DocumentPrefs {
+    let mut prefs = DocumentPrefs {
+        tab_size: settings.tab_size,
+        use_tabs: settings.use_tabs,
+        indent_detect: settings.indent_detect,
+        soft_wrap: settings.soft_wrap,
+        eol: None,
+        encoding: None,
+        editorconfig: editorconfig::Resolved::default(),
+    };
+    if let Some(over) = settings.language_override(language) {
+        if let Some(size) = over.tab_size {
+            prefs.tab_size = size;
+        }
+        if let Some(tabs) = over.use_tabs {
+            prefs.use_tabs = tabs;
+        }
+        if let Some(wrap) = over.soft_wrap {
+            prefs.soft_wrap = wrap;
+        }
+    }
+    if let Some(path) = path {
+        let resolved = editorconfig::resolve_for_file(path);
+        if let Some(style) = resolved.indent_style {
+            prefs.use_tabs = matches!(style, editorconfig::IndentStyle::Tabs);
+        }
+        if let Some(size) = resolved.indent_size.or(resolved.tab_width) {
+            prefs.tab_size = size;
+        }
+        if resolved.indent_style.is_some()
+            || resolved.indent_size.is_some()
+            || resolved.tab_width.is_some()
+        {
+            prefs.indent_detect = false;
+        }
+        prefs.eol = resolved.end_of_line.map(|eol| match eol {
+            editorconfig::Eol::Lf => gpui_monaco::text::LineEnding::Lf,
+            editorconfig::Eol::Crlf => gpui_monaco::text::LineEnding::Crlf,
+            editorconfig::Eol::Cr => gpui_monaco::text::LineEnding::Cr,
+        });
+        prefs.encoding = resolved.charset;
+        prefs.editorconfig = resolved;
+    }
+    prefs
+}
+
+fn language_hint_for_path(cx: &App, path: &Path) -> Option<String> {
+    gpui_monaco::language_registry(cx)
+        .language_for_path(path)
+        .map(|language| language.id.to_string())
+        .or_else(|| formatter::language_id_for_path(path).map(str::to_string))
+}
+
+fn document_language_id(
+    cx: &App,
+    model: Option<&Entity<TextModel>>,
+    path: Option<&Path>,
+) -> Option<String> {
+    if let Some(id) = model.and_then(|model| model.read(cx).language_id().map(|id| id.to_string()))
+        && id != "plaintext"
+    {
+        return Some(id);
+    }
+    path.and_then(|path| language_hint_for_path(cx, path))
+        .or_else(|| model.and_then(|model| model.read(cx).language_id().map(|id| id.to_string())))
+}
+
+fn editor_options_for_language(
+    settings: &Settings,
+    language: Option<&str>,
+    path: Option<&Path>,
+    read_only: bool,
+    degrade: bool,
+) -> EditorOptions {
+    let prefs = document_prefs(settings, path, language);
     let mut options = EditorOptions {
         font_family: editor_font_family(settings).into(),
         font_size: px(settings.font_size),
@@ -449,7 +541,7 @@ fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> Ed
             _ => LineNumbers::On,
         },
         folding: !degrade,
-        word_wrap: if settings.soft_wrap && !degrade {
+        word_wrap: if prefs.soft_wrap && !degrade {
             WordWrap::On
         } else {
             WordWrap::Off
@@ -521,6 +613,12 @@ fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> Ed
         auto_closing_overtype: AutoClosingEditStrategy::Always,
         ..Default::default()
     };
+    if let Some(limit) = prefs.editorconfig.max_line_length {
+        options.rulers = vec![Ruler {
+            column: limit.min(10_000),
+            color: None,
+        }];
+    }
     if degrade {
         // Monaco's large-file optimizations plus the scans that would
         // otherwise walk the whole buffer on the first frame: link
@@ -550,14 +648,30 @@ fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> Ed
     options
 }
 
+#[cfg(test)]
+fn editor_options_for(settings: &Settings, read_only: bool, degrade: bool) -> EditorOptions {
+    editor_options_for_language(settings, None, None, read_only, degrade)
+}
+
 /// Applies settings that do not depend on the file's detected indentation.
 /// The model keeps its detected `indent_size`; resetting it to the settings
 /// tab size makes 2-space files render only every second indent guide.
-fn apply_model_settings(options: &mut ModelOptions, settings: &Settings) {
-    options.tab_size = settings.tab_size;
+fn apply_model_settings_for(
+    options: &mut ModelOptions,
+    settings: &Settings,
+    path: Option<&Path>,
+    language: Option<&str>,
+) {
+    let prefs = document_prefs(settings, path, language);
+    options.tab_size = prefs.tab_size;
     options.indent_size_is_tab_size = false;
-    options.insert_spaces = !settings.use_tabs;
-    options.detect_indentation = settings.indent_detect;
+    options.insert_spaces = !prefs.use_tabs;
+    options.detect_indentation = prefs.indent_detect;
+}
+
+#[cfg(test)]
+fn apply_model_settings(options: &mut ModelOptions, settings: &Settings) {
+    apply_model_settings_for(options, settings, None, None);
 }
 
 const FONT_WEIGHTS: [(&str, &str); 4] = [
@@ -580,6 +694,7 @@ enum SidebarTab {
     OpenFiles,
     Workspace,
     FunctionList,
+    History,
     Home,
 }
 
@@ -656,6 +771,11 @@ enum PromptKind {
     HexByte { doc_index: usize, offset: usize },
     HexGoto,
     Sequence { config: SequenceConfig, stage: u8 },
+    HistoryVersions,
+    HistoryRetentionDays,
+    HistoryTotalMb,
+    HistoryFileMb,
+    FormatterCommand { language: String },
 }
 
 struct Prompt {
@@ -783,6 +903,35 @@ struct ReplacePreview {
     files: Vec<ReplaceFilePlan>,
     total_matches: usize,
     skipped: usize,
+    preserve_case: bool,
+}
+
+#[derive(Clone)]
+struct ReplaceHistoryContext {
+    dir: PathBuf,
+    limits: history::Limits,
+    local_history: bool,
+    created_at: u64,
+}
+
+#[derive(Clone)]
+struct FileClipboard {
+    paths: Vec<PathBuf>,
+    cut: bool,
+}
+
+struct HistoryPreviewState {
+    entry: history::Entry,
+    /// Historical text normalized to LF.
+    text: String,
+    hunks: Vec<history::DiffHunk>,
+    /// Document version captured with `current`; restores refuse stale views.
+    version: usize,
+    /// 0 = diff, 1 = full text preview.
+    mode: u8,
+    /// IDs of other tabs with the same path are not relevant; the active doc
+    /// id keeps a stale preview from applying to a replaced document.
+    doc_id: u64,
 }
 
 struct ReplaceReport {
@@ -791,6 +940,7 @@ struct ReplaceReport {
     skipped: usize,
     conflicts: usize,
     replaced_paths: Vec<PathBuf>,
+    transaction: Option<history::Transaction>,
 }
 
 struct SearchRow {
@@ -1459,10 +1609,16 @@ enum CommandId {
     BlockDelete,
     BlockIndent,
     BlockOutdent,
+    FormatDocument,
+    FormatSelection,
+    ConfigureFormatter,
+    UndoWorkspaceReplace,
+    ShowReplaceTransaction,
+    ShowHistory,
 }
 
 impl CommandId {
-    const ALL: [CommandId; 99] = [
+    const ALL: [CommandId; 105] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -1562,6 +1718,12 @@ impl CommandId {
         CommandId::BlockDelete,
         CommandId::BlockIndent,
         CommandId::BlockOutdent,
+        CommandId::FormatDocument,
+        CommandId::FormatSelection,
+        CommandId::ConfigureFormatter,
+        CommandId::UndoWorkspaceReplace,
+        CommandId::ShowReplaceTransaction,
+        CommandId::ShowHistory,
     ];
 
     fn label(self) -> &'static str {
@@ -1665,6 +1827,12 @@ impl CommandId {
             CommandId::BlockDelete => "Block: Delete",
             CommandId::BlockIndent => "Block: Indent",
             CommandId::BlockOutdent => "Block: Outdent",
+            CommandId::FormatDocument => "Format: Format Document",
+            CommandId::FormatSelection => "Format: Format Selection",
+            CommandId::ConfigureFormatter => "Format: Configure Formatter…",
+            CommandId::UndoWorkspaceReplace => "Workspace: Undo Last Replace",
+            CommandId::ShowReplaceTransaction => "Workspace: Last Replace Transaction…",
+            CommandId::ShowHistory => "File: Local History",
         }
     }
 
@@ -1769,6 +1937,12 @@ impl CommandId {
             CommandId::BlockDelete => "block-delete",
             CommandId::BlockIndent => "block-indent",
             CommandId::BlockOutdent => "block-outdent",
+            CommandId::FormatDocument => "format-document",
+            CommandId::FormatSelection => "format-selection",
+            CommandId::ConfigureFormatter => "configure-formatter",
+            CommandId::UndoWorkspaceReplace => "undo-workspace-replace",
+            CommandId::ShowReplaceTransaction => "show-replace-transaction",
+            CommandId::ShowHistory => "show-history",
         }
     }
 
@@ -1835,6 +2009,9 @@ impl CommandId {
             CommandId::NavigateBack => "alt-left",
             CommandId::NavigateForward => "alt-right",
             CommandId::ToggleBlockSelection => "ctrl-shift-b",
+            CommandId::FormatDocument => "shift-alt-f",
+            CommandId::UndoWorkspaceReplace => "secondary-alt-z",
+            CommandId::ShowHistory => "secondary-alt-h",
             _ => "",
         }
     }
@@ -1905,6 +2082,9 @@ impl CommandId {
             CommandId::NavigateBack => "Alt+←",
             CommandId::NavigateForward => "Alt+→",
             CommandId::ToggleBlockSelection => "Ctrl+Shift+B",
+            CommandId::FormatDocument => "Shift+Alt+F",
+            CommandId::UndoWorkspaceReplace => "Ctrl+Alt+Z",
+            CommandId::ShowHistory => "Ctrl+Alt+H",
             _ => "",
         }
     }
@@ -2176,6 +2356,9 @@ struct DocumentState {
     /// starts the background open. Keeps startup independent of tab count.
     deferred: bool,
     encoding: Encoding,
+    /// Manual per-file tab size chosen from the status bar; outranks
+    /// EditorConfig and language defaults until the document reloads.
+    tab_size_override: Option<u32>,
     read_only: bool,
     size: u64,
     line_count: usize,
@@ -2607,6 +2790,7 @@ struct ZPad {
     search_word: bool,
     search_regex: bool,
     search_hex: bool,
+    search_preserve_case: bool,
     search_rows: Vec<SearchRow>,
     search_sel: usize,
     search_error: String,
@@ -2624,6 +2808,13 @@ struct ZPad {
     replace_busy: bool,
     replace_cancel: Option<Arc<AtomicBool>>,
     replace_generation: u64,
+    replace_transaction: Option<history::Transaction>,
+    history_entries: Vec<history::Entry>,
+    history_path: Option<String>,
+    history_preview: Option<HistoryPreviewState>,
+    file_clipboard: Option<FileClipboard>,
+    format_busy: bool,
+    format_warning: HashMap<u64, String>,
     large_find_open: bool,
     large_find_query: String,
     large_find_case: bool,
@@ -2897,6 +3088,7 @@ impl ZPad {
             search_word: false,
             search_regex: false,
             search_hex: false,
+            search_preserve_case: false,
             search_rows: Vec::new(),
             search_sel: 0,
             search_error: String::new(),
@@ -2914,6 +3106,13 @@ impl ZPad {
             replace_busy: false,
             replace_cancel: None,
             replace_generation: 0,
+            replace_transaction: None,
+            history_entries: Vec::new(),
+            history_path: None,
+            history_preview: None,
+            file_clipboard: None,
+            format_busy: false,
+            format_warning: HashMap::new(),
             large_find_open: false,
             large_find_query: String::new(),
             large_find_case: false,
@@ -3399,6 +3598,7 @@ impl ZPad {
             pending: None,
             deferred: false,
             encoding: Encoding::Utf8,
+            tab_size_override: None,
             read_only: false,
             size: 0,
             line_count: 0,
@@ -3498,11 +3698,19 @@ impl ZPad {
             });
         let settings = self.settings.clone();
         let degrade = size > DEGRADE_BYTES || line_count > DEGRADE_LINES;
+        let language_hint = path
+            .as_deref()
+            .and_then(|path| language_hint_for_path(cx, path));
+        let prefs = document_prefs(&settings, path.as_deref(), language_hint.as_deref());
+        let mut buffer = buffer;
+        if let Some(eol) = prefs.eol {
+            buffer.set_line_ending(eol);
+        }
         let model_options = ModelOptions {
-            tab_size: settings.tab_size,
-            indent_size: settings.tab_size,
-            insert_spaces: !settings.use_tabs,
-            detect_indentation: settings.indent_detect,
+            tab_size: prefs.tab_size,
+            indent_size: prefs.tab_size,
+            insert_spaces: !prefs.use_tabs,
+            detect_indentation: prefs.indent_detect,
             default_eol: match settings.default_line_ending.as_str() {
                 "\r\n" => gpui_monaco::text::LineEnding::Crlf,
                 "\r" => gpui_monaco::text::LineEnding::Cr,
@@ -3519,7 +3727,13 @@ impl ZPad {
             model.update(cx, |model, cx| model.set_language(None, cx));
         }
         let editor = cx.new(|cx| CodeEditor::new(model.clone(), window, cx));
-        let options = editor_options_for(&settings, read_only, degrade);
+        let options = editor_options_for_language(
+            &settings,
+            language_hint.as_deref(),
+            path.as_deref(),
+            read_only,
+            degrade,
+        );
         editor.update(cx, |editor, cx| {
             editor.update_options(options, cx);
             editor.set_block_selection_mode(self.block_mode, cx);
@@ -3620,7 +3834,8 @@ impl ZPad {
             doc.hex = None;
             doc.pending = None;
             doc.deferred = false;
-            doc.encoding = encoding;
+            doc.encoding = prefs.encoding.unwrap_or(encoding);
+            doc.tab_size_override = None;
             doc.read_only = read_only;
             doc.size = size;
             doc.line_count = line_count;
@@ -3763,9 +3978,11 @@ impl ZPad {
             cx.notify();
             return;
         }
+        self.apply_editorconfig_save_rules(index, &path, &model, cx);
         let snapshot = model.read(cx).buffer().snapshot();
         let version = model.read(cx).version();
         let (tx, rx) = async_channel::bounded(1);
+        let history = self.history_write("auto-save");
         self.persist.autosave(
             path.clone(),
             encoding,
@@ -3773,6 +3990,7 @@ impl ZPad {
             expected_size,
             expected_modified,
             tx,
+            history,
         );
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
@@ -3806,6 +4024,7 @@ impl ZPad {
                 written,
                 modified,
                 line_count,
+                history_note,
             } => {
                 {
                     let doc = &mut self.docs[index];
@@ -3826,14 +4045,18 @@ impl ZPad {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
+                let suffix = history_note
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
                 self.status = if clean {
-                    format!("Auto-saved {path}")
+                    format!("Auto-saved {path}{suffix}")
                 } else {
-                    format!("Auto-saved {path} (newer edits pending)")
+                    format!("Auto-saved {path} (newer edits pending){suffix}")
                 };
                 if clean {
                     self.flash_saved(cx);
                 }
+                self.refresh_history_if_visible(cx);
             }
             persist::AutosaveOutcome::Conflict => {
                 self.docs[index].autosave_conflict = true;
@@ -3850,6 +4073,438 @@ impl ZPad {
             }
         }
         cx.notify();
+    }
+
+    fn load_history_entries(&mut self) {
+        let key = self
+            .active_doc()
+            .and_then(|doc| doc.path.as_deref())
+            .map(history::path_key);
+        let entries = match &key {
+            Some(key) => history::read_index(&history::dir(&self.data_dir))
+                .into_iter()
+                .filter(|entry| &entry.path == key)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.history_path = key;
+        self.history_entries = entries;
+    }
+
+    fn refresh_history_entries(&mut self, cx: &mut Context<Self>) {
+        self.load_history_entries();
+        cx.notify();
+    }
+
+    fn refresh_history_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::History && !self.distraction_free {
+            self.load_history_entries();
+            cx.notify();
+        }
+    }
+
+    fn refresh_history_if_needed(&mut self) {
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::History && !self.distraction_free {
+            let key = self
+                .active_doc()
+                .and_then(|doc| doc.path.as_deref())
+                .map(history::path_key);
+            if key != self.history_path {
+                self.load_history_entries();
+            }
+        }
+    }
+
+    fn open_history_entry(&mut self, entry: history::Entry, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a file first".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "History preview needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let path = self.docs[doc_index].path.clone();
+        if path.as_deref().map(history::path_key).as_deref() != Some(entry.path.as_str()) {
+            self.status = "History entry belongs to another file".into();
+            cx.notify();
+            return;
+        }
+        let version = model.read(cx).version();
+        let doc_id = self.docs[doc_index].id;
+        let current = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            rope.text_for_range(0..rope.len())
+        };
+        let current_for_worker = current;
+        let history_dir = history::dir(&self.data_dir);
+        let entry_for_worker = entry.clone();
+        self.status = "Loading history preview…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = history::entry_text(&history_dir, &entry_for_worker)
+                        .map(|text| history::normalize_lf(&text))?;
+                    let hunks = history::diff_hunks(&current_for_worker, &text);
+                    Ok::<_, anyhow::Error>((text, hunks))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((text, hunks)) => {
+                        this.history_preview = Some(HistoryPreviewState {
+                            entry,
+                            text,
+                            hunks,
+                            version,
+                            mode: 0,
+                            doc_id,
+                        });
+                        this.status.clear();
+                    }
+                    Err(err) => {
+                        this.status = format!("History preview failed: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_history(&mut self, full: bool, hunk_index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(preview) = self.history_preview.as_ref() else {
+            return;
+        };
+        let doc_id = preview.doc_id;
+        let version = preview.version;
+        let Some(doc_index) = self.doc_index_by_id(doc_id) else {
+            self.history_preview = None;
+            self.status = "The document is no longer open".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.history_preview = None;
+            self.status = "The document cannot be edited".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].read_only {
+            self.status = "The document is read-only".into();
+            cx.notify();
+            return;
+        }
+        if model.read(cx).version() != version {
+            self.status = "The document changed since the preview opened; reopen history".into();
+            cx.notify();
+            return;
+        }
+        let edit = if full {
+            let text = preview.text.clone();
+            let old_len = {
+                let model = model.read(cx);
+                model.buffer().rope().len()
+            };
+            Some(((0..old_len), text))
+        } else {
+            hunk_index
+                .and_then(|index| preview.hunks.get(index).cloned())
+                .map(|hunk| {
+                    (
+                        hunk.old_byte_start..hunk.old_byte_end,
+                        hunk.replacement.clone(),
+                    )
+                })
+        };
+        let Some((range, replacement)) = edit else {
+            return;
+        };
+        match model.update(cx, |model, cx| {
+            model.edit(vec![(range.clone(), replacement.clone())], cx)
+        }) {
+            Ok(_) => {
+                self.history_preview = None;
+                self.status = if full {
+                    "Restored file from local history (Undo to revert)".into()
+                } else {
+                    "Restored history hunk (Undo to revert)".into()
+                };
+            }
+            Err(err) => {
+                self.status = format!("History restore failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_replace_transaction(&mut self, cx: &mut Context<Self>) {
+        match history::latest_transaction(&history::dir(&self.data_dir)) {
+            Some(transaction) => self.replace_transaction = Some(transaction),
+            None => self.status = "No workspace replace transaction recorded".into(),
+        }
+        cx.notify();
+    }
+
+    fn undo_workspace_replace(&mut self, cx: &mut Context<Self>) {
+        let dir = history::dir(&self.data_dir);
+        let Some(transaction) = history::latest_transaction(&dir) else {
+            self.status = "No workspace replace transaction to undo".into();
+            cx.notify();
+            return;
+        };
+        if transaction.undone {
+            self.status = "The last workspace replace is already undone".into();
+            cx.notify();
+            return;
+        }
+        let dirty: Vec<String> = transaction
+            .files
+            .iter()
+            .filter(|file| file.applied && !file.restored)
+            .filter_map(|file| {
+                let path = PathBuf::from(&file.path);
+                self.docs.iter().find_map(|doc| {
+                    if doc.path.as_deref().map(history::path_key).as_deref()
+                        == Some(file.path.as_str())
+                        && self.doc_is_dirty(doc, cx)
+                    {
+                        let _ = &path;
+                        Some(self.doc_name(doc))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        if !dirty.is_empty() {
+            self.status = format!(
+                "Save or discard unsaved changes before undo: {}",
+                dirty.join(", ")
+            );
+            self.replace_transaction = Some(transaction);
+            cx.notify();
+            return;
+        }
+        let limits = self.settings.history_limits();
+        let now = history::now_unix();
+        self.status = "Undoing workspace replace…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { history::undo_last_transaction(&dir, limits, now) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(report) => {
+                        let restored_paths: HashSet<String> = report
+                            .transaction
+                            .files
+                            .iter()
+                            .filter(|file| file.restored)
+                            .map(|file| file.path.clone())
+                            .collect();
+                        for index in 0..this.docs.len() {
+                            let Some(path) = this.docs[index].path.as_deref() else {
+                                continue;
+                            };
+                            if restored_paths.contains(&history::path_key(path))
+                                && !this.doc_is_dirty(&this.docs[index], cx)
+                            {
+                                this.reload_external(index, cx);
+                            }
+                        }
+                        let applied = report.transaction.applied_count();
+                        this.status = format!(
+                            "Undid workspace replace: restored {}/{} files{}{}",
+                            report.restored,
+                            applied,
+                            if report.conflicts > 0 {
+                                format!(" · {} changed since replace", report.conflicts)
+                            } else {
+                                String::new()
+                            },
+                            if report.failed > 0 {
+                                format!(" · {} failed", report.failed)
+                            } else {
+                                String::new()
+                            }
+                        );
+                        if this.replace_transaction.is_some() {
+                            this.replace_transaction = Some(report.transaction);
+                        }
+                        this.refresh_history_if_visible(cx);
+                    }
+                    Err(err) => this.status = format!("Undo failed: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn configure_formatter(&mut self, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a file first".into();
+            cx.notify();
+            return;
+        };
+        let path = self.docs[doc_index].path.clone();
+        let language = document_language_id(cx, self.docs[doc_index].model(), path.as_deref());
+        let Some(language) = language else {
+            self.status = "This file has no recognized language".into();
+            cx.notify();
+            return;
+        };
+        let current = self
+            .settings
+            .formatters
+            .get(&language)
+            .map(|argv| formatter::format_command_line(argv))
+            .unwrap_or_default();
+        self.begin_prompt(PromptKind::FormatterCommand { language }, current, cx);
+    }
+
+    fn format_document(&mut self, selection_only: bool, cx: &mut Context<Self>) {
+        if self.format_busy {
+            self.status = "Formatting is already in progress".into();
+            cx.notify();
+            return;
+        }
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a file first".into();
+            cx.notify();
+            return;
+        };
+        if self.docs[doc_index].read_only
+            || self.docs[doc_index].is_hex()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_large()
+        {
+            self.status = "Formatting needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            return;
+        };
+        let path = self.docs[doc_index].path.clone();
+        let language = document_language_id(cx, Some(&model), path.as_deref());
+        let Some((language, argv)) =
+            formatter::command_for_path(&self.settings, language.as_deref(), path.as_deref())
+        else {
+            self.status = format!(
+                "No formatter configured for {}",
+                language.unwrap_or_else(|| "this file".into())
+            );
+            cx.notify();
+            return;
+        };
+        let version = model.read(cx).version();
+        let doc_id = self.docs[doc_index].id;
+        let (range, input_text) = if selection_only {
+            let Some(editor) = self
+                .active_tab()
+                .or_else(|| self.tabs.iter().find(|tab| tab.doc == doc_index))
+                .and_then(|tab| tab.editor.as_ref())
+            else {
+                self.status = "This tab has no text editor".into();
+                cx.notify();
+                return;
+            };
+            let selections: Vec<Selection> = editor
+                .read(cx)
+                .selections()
+                .into_iter()
+                .filter(|selection| !selection.is_empty())
+                .collect();
+            if selections.len() != 1 {
+                self.status = "Select one piece of text to format".into();
+                cx.notify();
+                return;
+            }
+            let selection = selections[0];
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            let start = rope.point_utf16_to_offset(selection.start());
+            let end = rope.point_utf16_to_offset(selection.end());
+            let (start, end) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            (start..end, rope.text_for_range(start..end))
+        } else {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            (0..rope.len(), rope.text_for_range(0..rope.len()))
+        };
+        if input_text.trim().is_empty() {
+            self.status = "There is no text to format".into();
+            cx.notify();
+            return;
+        }
+        self.format_busy = true;
+        self.status = format!("Formatting with {language}…");
+        cx.notify();
+        let path_for_worker = path.clone();
+        let input_for_worker = input_text.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    formatter::run(&argv, &input_for_worker, path_for_worker.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.format_busy = false;
+                let Some(index) = this.doc_index_by_id(doc_id) else {
+                    cx.notify();
+                    return;
+                };
+                let Some(model) = this.docs[index].model().cloned() else {
+                    cx.notify();
+                    return;
+                };
+                if model.read(cx).version() != version {
+                    this.status = "The document changed while formatting".into();
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(formatted) => {
+                        let formatted = history::normalize_lf(&formatted);
+                        if formatted == input_text {
+                            this.status = "Already formatted".into();
+                        } else {
+                            match model.update(cx, |model, cx| {
+                                model.edit(vec![(range.clone(), formatted.clone())], cx)
+                            }) {
+                                Ok(_) => {
+                                    this.status = if selection_only {
+                                        format!("Formatted selection with {language}")
+                                    } else {
+                                        format!("Formatted document with {language}")
+                                    };
+                                }
+                                Err(err) => {
+                                    this.status = format!("Format apply failed: {err}");
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => this.status = format!("Format failed: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn write_draft(&mut self, index: usize, generation: u64, doc_id: u64, cx: &mut Context<Self>) {
@@ -5399,11 +6054,166 @@ impl ZPad {
         );
     }
 
+    fn apply_editorconfig_save_rules(
+        &mut self,
+        doc_index: usize,
+        path: &Path,
+        model: &Entity<TextModel>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = editorconfig::resolve_for_file(path);
+        if resolved.trim_trailing_whitespace != Some(true)
+            && resolved.insert_final_newline.is_none()
+        {
+            return;
+        }
+        let (current, old_len) = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            (rope.text_for_range(0..rope.len()), rope.len())
+        };
+        let Some(updated) = editorconfig::transform_text(&current, &resolved) else {
+            return;
+        };
+        self.docs[doc_index].suppress_edit_events = true;
+        let outcome = model.update(cx, |model, cx| model.edit(vec![(0..old_len, updated)], cx));
+        self.docs[doc_index].suppress_edit_events = false;
+        if let Err(err) = outcome {
+            tracing::warn!(%err, path = %path.display(), "editorconfig save transform");
+        }
+    }
+
+    fn history_write(&self, source: &'static str) -> Option<persist::HistoryWrite> {
+        self.settings.local_history.then(|| persist::HistoryWrite {
+            limits: self.settings.history_limits(),
+            source,
+        })
+    }
+
+    /// Applies EditorConfig save-time whitespace rules, optionally runs the
+    /// document formatter, then hands the document to the persistence worker.
+    #[allow(clippy::too_many_arguments)]
+    fn start_save(
+        &mut self,
+        doc_index: usize,
+        path: PathBuf,
+        encoding: Encoding,
+        substitute: bool,
+        verb: String,
+        batch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self
+            .docs
+            .get(doc_index)
+            .and_then(|doc| doc.model())
+            .cloned()
+        else {
+            return;
+        };
+        let doc_id = self.docs[doc_index].id;
+        self.format_warning.remove(&doc_id);
+        if self.docs[doc_index].read_only
+            || self.docs[doc_index].is_hex()
+            || self.docs[doc_index].is_qem()
+            || self.docs[doc_index].is_large()
+        {
+            self.start_save_raw(
+                doc_index, path, encoding, substitute, verb, batch, window, cx,
+            );
+            return;
+        }
+        self.apply_editorconfig_save_rules(doc_index, &path, &model, cx);
+        let language = document_language_id(cx, Some(&model), Some(&path));
+        let format_command = if self.settings.format_on_save {
+            formatter::command_for_path(&self.settings, language.as_deref(), Some(&path))
+        } else {
+            None
+        };
+        if let Some((_language, argv)) = format_command {
+            let text = {
+                let model = model.read(cx);
+                let rope = model.buffer().rope();
+                rope.text_for_range(0..rope.len())
+            };
+            let version = model.read(cx).version();
+            let doc_id = self.docs[doc_index].id;
+            let path_for_format = path.clone();
+            self.status = "Formatting before save…".into();
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { formatter::run(&argv, &text, Some(&path_for_format)) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(index) = this.doc_index_by_id(doc_id)
+                        && let Some(model_now) = this.docs[index].model().cloned()
+                    {
+                        let current_version = model_now.read(cx).version();
+                        match result {
+                            Ok(formatted) => {
+                                let formatted = history::normalize_lf(&formatted);
+                                if current_version == version {
+                                    let (current_text, old_len) = {
+                                        let model = model_now.read(cx);
+                                        let rope = model.buffer().rope();
+                                        (rope.text_for_range(0..rope.len()), rope.len())
+                                    };
+                                    if formatted != current_text {
+                                        let outcome = model_now.update(cx, |model, cx| {
+                                            model.edit(vec![(0..old_len, formatted)], cx)
+                                        });
+                                        if let Err(err) = outcome {
+                                            this.format_warning
+                                                .insert(doc_id, format!("format failed: {err}"));
+                                        }
+                                    }
+                                } else {
+                                    this.format_warning.insert(
+                                        doc_id,
+                                        "format skipped: document edited during formatting".into(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                this.format_warning
+                                    .insert(doc_id, format!("format failed: {err}"));
+                            }
+                        }
+                    }
+                });
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(index) = this.doc_index_by_id(doc_id) {
+                        this.start_save_raw(
+                            index,
+                            path.clone(),
+                            encoding,
+                            substitute,
+                            verb.clone(),
+                            batch,
+                            window,
+                            cx,
+                        );
+                    } else if batch {
+                        this.complete_batch_save(false, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.start_save_raw(
+            doc_index, path, encoding, substitute, verb, batch, window, cx,
+        );
+    }
+
     /// Encodes and writes the document on the persistence worker. The UI only
     /// hands over a cheap model snapshot, so a 20 MB save no longer blocks on
     /// encoding, the write or `fsync`.
     #[allow(clippy::too_many_arguments)]
-    fn start_save(
+    fn start_save_raw(
         &mut self,
         doc_index: usize,
         path: PathBuf,
@@ -5427,8 +6237,9 @@ impl ZPad {
         let version = model.read(cx).version();
         let (tx, rx) = async_channel::bounded(1);
         self.saves_in_flight += 1;
+        let history = self.history_write("save");
         self.persist
-            .save(path.clone(), encoding, snapshot, substitute, tx);
+            .save(path.clone(), encoding, snapshot, substitute, tx, history);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.recv().await else {
                 return;
@@ -5537,6 +6348,7 @@ impl ZPad {
                 written,
                 line_count,
                 substituted,
+                history_note,
             } => {
                 let Some(model) = self.docs[doc_index].model().cloned() else {
                     if batch {
@@ -5604,31 +6416,50 @@ impl ZPad {
                         || self.docs[doc_index].line_count > DEGRADE_LINES
                         || self.docs[doc_index].size > DEGRADE_BYTES;
                     self.docs[doc_index].read_only = false;
+                    let language = document_language_id(cx, Some(&model), Some(&path));
                     for tab in self.tabs.iter().filter(|tab| tab.doc == doc_index) {
                         if let Some(editor) = tab.editor.clone() {
-                            let options = editor_options_for(&settings, false, degrade);
+                            let options = editor_options_for_language(
+                                &settings,
+                                language.as_deref(),
+                                Some(&path),
+                                false,
+                                degrade,
+                            );
                             editor.update(cx, |editor, cx| {
                                 editor.update_options(options, cx);
                             });
                         }
                     }
                 }
+                let format_note = self.format_warning.remove(&doc_id);
+                let mut suffix = String::new();
+                if let Some(note) = history_note {
+                    suffix.push_str(" · ");
+                    suffix.push_str(&note);
+                }
+                if let Some(note) = format_note {
+                    suffix.push_str(" · ");
+                    suffix.push_str(&note);
+                }
                 if batch {
                     self.complete_batch_save(true, cx);
+                    self.refresh_history_if_visible(cx);
                     return;
                 }
                 self.settings.record_recent(&path);
                 self.persist.settings(&self.settings);
                 self.status = if substituted > 0 {
                     format!(
-                        "{verb} {} · replaced {substituted} unmappable characters",
+                        "{verb} {} · replaced {substituted} unmappable characters{suffix}",
                         path.display()
                     )
                 } else if clean {
-                    format!("{verb} {}", path.display())
+                    format!("{verb} {}{suffix}", path.display())
                 } else {
-                    format!("{verb} {} · newer edits pending", path.display())
+                    format!("{verb} {} · newer edits pending{suffix}", path.display())
                 };
+                self.refresh_history_if_visible(cx);
                 self.save_session(cx);
                 if clean {
                     self.flash_saved(cx);
@@ -6453,9 +7284,17 @@ impl ZPad {
         let degrade = self.docs[doc_index].is_large()
             || self.docs[doc_index].line_count > DEGRADE_LINES
             || self.docs[doc_index].size > DEGRADE_BYTES;
+        let path = self.docs[doc_index].path.clone();
+        let language = document_language_id(cx, self.docs[doc_index].model(), path.as_deref());
         let editor = self.docs[doc_index].model().cloned().map(|model| {
             let editor = cx.new(|cx| CodeEditor::new(model, window, cx));
-            let options = editor_options_for(&self.settings, read_only, degrade);
+            let options = editor_options_for_language(
+                &self.settings,
+                language.as_deref(),
+                path.as_deref(),
+                read_only,
+                degrade,
+            );
             editor.update(cx, |editor, cx| editor.update_options(options, cx));
             editor
         });
@@ -6681,9 +7520,17 @@ impl ZPad {
             || self.docs[doc_index].size > DEGRADE_BYTES;
         let doc_id = self.docs[doc_index].id;
         let block_mode = self.block_mode;
+        let path = self.docs[doc_index].path.clone();
+        let language = document_language_id(cx, self.docs[doc_index].model(), path.as_deref());
         let editor = self.docs[doc_index].model().cloned().map(|model| {
             let editor = cx.new(|cx| CodeEditor::new(model, window, cx));
-            let options = editor_options_for(&self.settings, read_only, degrade);
+            let options = editor_options_for_language(
+                &self.settings,
+                language.as_deref(),
+                path.as_deref(),
+                read_only,
+                degrade,
+            );
             editor.update(cx, |editor, cx| {
                 editor.update_options(options, cx);
                 editor.set_block_selection_mode(block_mode, cx);
@@ -7286,6 +8133,7 @@ impl ZPad {
         doc.model = Some(model);
         doc._subscription = Some(subscription);
         doc.encoding = detected;
+        doc.tab_size_override = None;
         doc.read_only = read_only;
         doc.size = bytes.len() as u64;
         doc.line_count = line_count;
@@ -7337,13 +8185,20 @@ impl ZPad {
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.settings.soft_wrap = !self.settings.soft_wrap;
         self.persist.settings(&self.settings);
-        let value = self.settings.soft_wrap;
+        let settings = self.settings.clone();
         for tab in &self.tabs {
+            let doc = &self.docs[tab.doc];
+            let language = document_language_id(cx, doc.model(), doc.path.as_deref());
+            let prefs = document_prefs(&settings, doc.path.as_deref(), language.as_deref());
             if let Some(editor) = &tab.editor {
                 editor.update(cx, |editor, cx| {
                     editor.update_options_with(
                         |options| {
-                            options.word_wrap = if value { WordWrap::On } else { WordWrap::Off };
+                            options.word_wrap = if prefs.soft_wrap {
+                                WordWrap::On
+                            } else {
+                                WordWrap::Off
+                            };
                         },
                         cx,
                     );
@@ -7378,9 +8233,22 @@ impl ZPad {
             let Some(model) = self.docs[index].model().cloned() else {
                 continue;
             };
+            let path = self.docs[index].path.clone();
+            let language = document_language_id(cx, Some(&model), path.as_deref());
+            let tab_override = self.docs[index].tab_size_override;
             model.update(cx, |model, cx| {
                 let mut options = model.options().clone();
-                apply_model_settings(&mut options, &settings);
+                apply_model_settings_for(
+                    &mut options,
+                    &settings,
+                    path.as_deref(),
+                    language.as_deref(),
+                );
+                if let Some(size) = tab_override {
+                    options.tab_size = size;
+                    options.indent_size_is_tab_size = false;
+                    options.detect_indentation = false;
+                }
                 model.update_options(options, cx);
             });
         }
@@ -7389,6 +8257,10 @@ impl ZPad {
                 continue;
             };
             let doc = &self.docs[tab.doc];
+            let language = document_language_id(cx, doc.model(), doc.path.as_deref());
+            let prefs = document_prefs(&settings, doc.path.as_deref(), language.as_deref());
+            let soft_wrap = prefs.soft_wrap;
+            let max_line_length = prefs.editorconfig.max_line_length;
             let degrade = doc.read_only
                 || doc.is_large()
                 || doc.line_count > DEGRADE_LINES
@@ -7402,7 +8274,7 @@ impl ZPad {
                             _ => LineNumbers::On,
                         };
                         options.folding = !degrade;
-                        options.word_wrap = if settings.soft_wrap && !degrade {
+                        options.word_wrap = if soft_wrap && !degrade {
                             WordWrap::On
                         } else {
                             WordWrap::Off
@@ -7414,6 +8286,14 @@ impl ZPad {
                             _ => RenderWhitespace::Selection,
                         };
                         options.guides.indentation = settings.show_guides;
+                        options.rulers = max_line_length
+                            .map(|column| {
+                                vec![Ruler {
+                                    column: column.min(10_000),
+                                    color: None,
+                                }]
+                            })
+                            .unwrap_or_default();
                         options.sticky_scroll.enabled = settings.sticky_scroll && !degrade;
                         options.minimap.enabled = settings.show_minimap && !degrade;
                         options.multi_cursor_modifier = if settings.ctrl_click_multi_cursor {
@@ -7500,6 +8380,29 @@ impl ZPad {
     }
 
     fn cycle_tab_size(&mut self, cx: &mut Context<Self>) {
+        if let Some(doc_index) = self.active_tab().map(|tab| tab.doc)
+            && !self.docs[doc_index].read_only
+            && let Some(model) = self.docs[doc_index].model().cloned()
+        {
+            let current = model.read(cx).options().tab_size;
+            let next = match current {
+                2 => 4,
+                4 => 8,
+                8 => 2,
+                _ => 4,
+            };
+            self.docs[doc_index].tab_size_override = Some(next);
+            model.update(cx, |model, cx| {
+                let mut options = model.options().clone();
+                options.tab_size = next;
+                options.indent_size_is_tab_size = false;
+                options.detect_indentation = false;
+                model.update_options(options, cx);
+            });
+            self.status = format!("Tab size for this file: {next}");
+            cx.notify();
+            return;
+        }
         self.settings.tab_size = match self.settings.tab_size {
             2 => 4,
             4 => 8,
@@ -7628,6 +8531,20 @@ impl ZPad {
     }
 
     fn modal_escape_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if key.key == "escape"
+            && (self.history_preview.is_some() || self.replace_transaction.is_some())
+        {
+            self.history_preview = None;
+            self.replace_transaction = None;
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && (self.context_menu.is_some() || self.tab_context.is_some()) {
+            self.context_menu = None;
+            self.tab_context = None;
+            cx.notify();
+            return true;
+        }
         if key.key == "escape" && (self.show_statistics || self.show_characters) {
             self.show_statistics = false;
             self.show_characters = false;
@@ -9538,6 +10455,19 @@ impl ZPad {
                     self.status = "Block editing needs an editable text document".into();
                 }
             }
+            CommandId::FormatDocument => self.format_document(false, cx),
+            CommandId::FormatSelection => self.format_document(true, cx),
+            CommandId::ConfigureFormatter => self.configure_formatter(cx),
+            CommandId::UndoWorkspaceReplace => self.undo_workspace_replace(cx),
+            CommandId::ShowReplaceTransaction => self.open_replace_transaction(cx),
+            CommandId::ShowHistory => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::History;
+                self.settings.sidebar_open = true;
+                self.persist.settings(&self.settings);
+                self.refresh_history_entries(cx);
+                self.save_session(cx);
+            }
             _ => {
                 if let Some(action) = command.action_name() {
                     self.trigger_editor_action(action, window, cx);
@@ -9967,11 +10897,21 @@ impl ZPad {
             PromptKind::HexByte { .. } | PromptKind::HexGoto
         );
         let is_sequence = matches!(prompt.kind, PromptKind::Sequence { .. });
+        let is_numeric_setting = matches!(
+            prompt.kind,
+            PromptKind::HistoryVersions
+                | PromptKind::HistoryRetentionDays
+                | PromptKind::HistoryTotalMb
+                | PromptKind::HistoryFileMb
+        );
+        let is_formatter = matches!(prompt.kind, PromptKind::FormatterCommand { .. });
         if !is_size
             && !is_line
             && !is_replace
             && !is_hex
             && !is_sequence
+            && !is_numeric_setting
+            && !is_formatter
             && (name.is_empty()
                 || name == "."
                 || name == ".."
@@ -10110,6 +11050,60 @@ impl ZPad {
             }
             PromptKind::Sequence { config, stage } => {
                 self.apply_sequence_stage(config, *stage, &name, cx)
+            }
+            PromptKind::HistoryVersions => match name.parse::<u32>() {
+                Ok(value) if (1..=200).contains(&value) => {
+                    self.settings.history_max_versions = value;
+                    self.persist.settings(&self.settings);
+                    self.status = format!("Local history keeps {value} versions per file");
+                    Ok(())
+                }
+                _ => Err("Enter a whole number from 1 to 200".into()),
+            },
+            PromptKind::HistoryRetentionDays => match name.parse::<u32>() {
+                Ok(value) if (1..=3650).contains(&value) => {
+                    self.settings.history_retention_days = value;
+                    self.persist.settings(&self.settings);
+                    self.status = format!("Local history retention: {value} days");
+                    Ok(())
+                }
+                _ => Err("Enter a whole number from 1 to 3650 days".into()),
+            },
+            PromptKind::HistoryTotalMb => match name.parse::<u32>() {
+                Ok(value) if (16..=65_536).contains(&value) => {
+                    self.settings.history_max_total_mb = value;
+                    self.persist.settings(&self.settings);
+                    self.status = format!("Local history capacity: {value} MB");
+                    Ok(())
+                }
+                _ => Err("Enter a whole number from 16 to 65536 MB".into()),
+            },
+            PromptKind::HistoryFileMb => match name.parse::<u32>() {
+                Ok(value) if (1..=200).contains(&value) => {
+                    self.settings.history_max_file_mb = value;
+                    self.persist.settings(&self.settings);
+                    self.status = format!("Local history file limit: {value} MB");
+                    Ok(())
+                }
+                _ => Err("Enter a whole number from 1 to 200 MB".into()),
+            },
+            PromptKind::FormatterCommand { language } => {
+                if name.is_empty() {
+                    self.settings.formatters.remove(language);
+                    self.persist.settings(&self.settings);
+                    self.status = format!("Formatter disabled for {language}");
+                    Ok(())
+                } else {
+                    match formatter::parse_command_line(&name) {
+                        Ok(argv) => {
+                            self.settings.formatters.insert(language.clone(), argv);
+                            self.persist.settings(&self.settings);
+                            self.status = format!("Formatter for {language} updated");
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
             }
             PromptKind::GotoLine => match name.parse::<usize>() {
                 Ok(number) if number > 0 => {
@@ -11318,6 +12312,165 @@ impl ZPad {
         } else {
             vec![target.to_path_buf()]
         }
+    }
+
+    fn top_level_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let selected: HashSet<PathBuf> = paths.iter().cloned().collect();
+        paths
+            .into_iter()
+            .filter(|path| {
+                !selected
+                    .iter()
+                    .any(|other| other != path && other.is_dir() && path.starts_with(other))
+            })
+            .collect()
+    }
+
+    fn copy_paths_to_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool, cx: &mut Context<Self>) {
+        let paths = Self::top_level_paths(paths);
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        self.file_clipboard = Some(FileClipboard { paths, cut });
+        self.status = format!(
+            "{} {count} item{} to file clipboard",
+            if cut { "Cut" } else { "Copied" },
+            if count == 1 { "" } else { "s" }
+        );
+        cx.notify();
+    }
+
+    fn duplicate_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let paths = Self::top_level_paths(paths);
+        let mut duplicated = 0usize;
+        let mut failed = 0usize;
+        for from in paths {
+            if std::fs::symlink_metadata(&from).is_err() {
+                failed += 1;
+                continue;
+            }
+            let dest = files::duplicate_destination(&from);
+            match files::copy_path(&from, &dest) {
+                Ok(()) => duplicated += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        if let Some(tree) = self.workspace_tree.as_mut() {
+            tree.refresh();
+        }
+        self.status = if failed == 0 {
+            format!(
+                "Duplicated {duplicated} item{}",
+                if duplicated == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Duplicated {duplicated}, {failed} failed")
+        };
+        cx.notify();
+    }
+
+    fn paste_file_clipboard(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(clip) = self.file_clipboard.clone() else {
+            self.status = "The file clipboard is empty".into();
+            cx.notify();
+            return;
+        };
+        if !dir.is_dir() {
+            self.status = format!("{} is not a folder", dir.display());
+            cx.notify();
+            return;
+        }
+        let paths = Self::top_level_paths(clip.paths.clone());
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut remaining = Vec::new();
+        for from in paths {
+            let Some(name) = from.file_name() else {
+                failed += 1;
+                continue;
+            };
+            if clip.cut {
+                if from == dir || from.parent() == Some(dir.as_path()) {
+                    remaining.push(from);
+                    continue;
+                }
+                if from.is_dir() && dir.starts_with(&from) {
+                    failed += 1;
+                    remaining.push(from);
+                    continue;
+                }
+                let target = dir.join(name);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    failed += 1;
+                    remaining.push(from);
+                    continue;
+                }
+                let moved = match std::fs::rename(&from, &target) {
+                    Ok(()) => Ok(()),
+                    Err(_) => match files::copy_path(&from, &target) {
+                        Ok(()) => match files::remove_path(&from) {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                let _ = files::remove_path(&target);
+                                Err(err)
+                            }
+                        },
+                        Err(err) => Err(err),
+                    },
+                };
+                match moved {
+                    Ok(()) => {
+                        self.rebase_open_documents(&from, &target, cx);
+                        completed += 1;
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        remaining.push(from);
+                    }
+                }
+            } else {
+                if from.is_dir() && dir.starts_with(&from) {
+                    failed += 1;
+                    continue;
+                }
+                let target = files::paste_destination(&dir, &from);
+                match files::copy_path(&from, &target) {
+                    Ok(()) => completed += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        if clip.cut {
+            if remaining.is_empty() {
+                self.file_clipboard = None;
+            } else {
+                self.file_clipboard = Some(FileClipboard {
+                    paths: remaining,
+                    cut: true,
+                });
+            }
+        }
+        if let Some(tree) = self.workspace_tree.as_mut() {
+            tree.refresh();
+        }
+        self.open_folders.insert(dir);
+        self.status = if failed == 0 {
+            format!(
+                "{} {completed} item{}",
+                if clip.cut { "Moved" } else { "Pasted" },
+                if completed == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{} {completed}, {failed} failed",
+                if clip.cut { "Moved" } else { "Pasted" }
+            )
+        };
+        self.tree_selection.clear();
+        self.tree_anchor = None;
+        self.save_session(cx);
+        cx.notify();
     }
 
     fn move_paths(&mut self, paths: Vec<PathBuf>, to_dir: PathBuf, cx: &mut Context<Self>) {
@@ -16004,6 +17157,7 @@ impl ZPad {
         let doc_id = self.docs[doc_index].id;
         let query_for_worker = query.clone();
         let replacement_for_worker = replacement.clone();
+        let preserve_case = self.search_preserve_case;
         self.status = "Preparing replace…".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -16015,6 +17169,7 @@ impl ZPad {
                         &query_for_worker,
                         &replacement_for_worker,
                         options,
+                        preserve_case,
                     )
                 })
                 .await;
@@ -16083,6 +17238,7 @@ impl ZPad {
         let show_hidden = self.settings.show_hidden;
         let filter =
             SearchPathFilter::new(&self.search_include_filter, &self.search_exclude_filter);
+        let preserve_case = self.search_preserve_case;
         self.replace_generation = self.replace_generation.wrapping_add(1);
         let generation = self.replace_generation;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -16103,6 +17259,7 @@ impl ZPad {
                     show_hidden,
                     filter,
                     &cancel,
+                    preserve_case,
                 )
             });
             let result = task.await;
@@ -16178,10 +17335,16 @@ impl ZPad {
         self.status = "Replacing…".into();
         cx.notify();
         let restore = preview.clone();
+        let history_ctx = ReplaceHistoryContext {
+            dir: history::dir(&self.data_dir),
+            limits: self.settings.history_limits(),
+            local_history: self.settings.local_history,
+            created_at: history::now_unix(),
+        };
         cx.spawn(async move |this, cx| {
             let task = cx
                 .background_executor()
-                .spawn(async move { apply_replace_preview(&restore, &cancel) });
+                .spawn(async move { apply_replace_preview(&restore, &cancel, Some(history_ctx)) });
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.replace_generation != generation {
@@ -16206,7 +17369,7 @@ impl ZPad {
                         this.search_open = false;
                         this.replace_checked.clear();
                         this.status = format!(
-                            "Replaced {} matches in {} files{}{}",
+                            "Replaced {} matches in {} files{}{} · Undo available",
                             report.matches,
                             report.files,
                             if report.skipped > 0 {
@@ -16220,6 +17383,7 @@ impl ZPad {
                                 String::new()
                             }
                         );
+                        this.refresh_history_if_visible(cx);
                     }
                     Err(err) => this.status = err,
                 }
@@ -17788,6 +18952,7 @@ impl Render for ZPad {
             });
         }
         self.sync_window_state(window, false, cx);
+        self.refresh_history_if_needed();
         if std::mem::take(&mut self.pending_hex_toggle) {
             self.toggle_hex_mode(window, cx);
         }
@@ -18402,6 +19567,7 @@ impl Render for ZPad {
                             &self.tree_selection,
                             self.focused_index()
                                 .map(|index| (index, self.tabs[index].code_outline.as_slice())),
+                            &self.history_entries,
                             self.settings.show_hidden,
                             self.sidebar_width,
                             cx,
@@ -18531,14 +19697,20 @@ impl Render for ZPad {
                         ))
                         .child(div().w(px(1.)).h(px(14.)).bg(rgba(t.border)));
                 }
+                let (indent_spaces, indent_size) = self
+                    .active_tab()
+                    .and_then(|tab| self.docs.get(tab.doc))
+                    .and_then(|doc| doc.model())
+                    .map(|model| {
+                        let model = model.read(cx);
+                        let options = model.options();
+                        (options.insert_spaces, options.tab_size)
+                    })
+                    .unwrap_or((!self.settings.use_tabs, self.settings.tab_size));
                 let indent_label = format!(
                     "{}: {}",
-                    if self.settings.use_tabs {
-                        "Tabs"
-                    } else {
-                        "Spaces"
-                    },
-                    self.settings.tab_size
+                    if indent_spaces { "Spaces" } else { "Tabs" },
+                    indent_size
                 );
                 right = right
                     .child(status_button(
@@ -19066,6 +20238,7 @@ impl Render for ZPad {
                     self.search_word,
                     self.search_regex,
                     self.search_hex,
+                    self.search_preserve_case,
                     self.search_busy,
                     &self.search_error,
                     self.search_truncated,
@@ -19123,6 +20296,8 @@ impl Render for ZPad {
                 |el, menu| {
                     el.child(context_menu_overlay(
                         menu,
+                        self.file_clipboard.is_some(),
+                        self.file_clipboard.as_ref().is_some_and(|clip| clip.cut),
                         t.surface,
                         t.surface_hover,
                         t.border,
@@ -19180,6 +20355,13 @@ impl Render for ZPad {
                             config: config.clone(),
                             stage: *stage,
                         },
+                        PromptKind::HistoryVersions => PromptKind::HistoryVersions,
+                        PromptKind::HistoryRetentionDays => PromptKind::HistoryRetentionDays,
+                        PromptKind::HistoryTotalMb => PromptKind::HistoryTotalMb,
+                        PromptKind::HistoryFileMb => PromptKind::HistoryFileMb,
+                        PromptKind::FormatterCommand { language } => PromptKind::FormatterCommand {
+                            language: language.clone(),
+                        },
                     },
                     value: prompt.value.clone(),
                     error: prompt.error.clone(),
@@ -19202,6 +20384,30 @@ impl Render for ZPad {
                     &preview,
                     &self.replace_checked,
                     self.replace_busy,
+                    t.surface,
+                    t.surface_hover,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    t.accent,
+                    cx,
+                ))
+            })
+            .when_some(self.history_preview.as_ref(), |el, preview| {
+                el.child(history_overlay(
+                    preview,
+                    t.surface,
+                    t.surface_hover,
+                    t.border,
+                    t.text,
+                    t.muted,
+                    t.accent,
+                    cx,
+                ))
+            })
+            .when_some(self.replace_transaction.as_ref(), |el, transaction| {
+                el.child(replace_transaction_overlay(
+                    transaction,
                     t.surface,
                     t.surface_hover,
                     t.border,
@@ -19710,6 +20916,7 @@ fn sidebar(
     workspace_rows: &[TreeRow],
     tree_selection: &HashSet<PathBuf>,
     function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
+    history_entries: &[history::Entry],
     show_hidden: bool,
     width: f32,
     cx: &mut Context<ZPad>,
@@ -19760,6 +20967,15 @@ fn sidebar(
                 cx,
             ))
             .child(sidebar_tab_button(
+                "History",
+                SidebarTab::History,
+                tab,
+                muted,
+                text,
+                accent,
+                cx,
+            ))
+            .child(sidebar_tab_button(
                 "Home",
                 SidebarTab::Home,
                 tab,
@@ -19782,6 +20998,7 @@ fn sidebar(
                 workspace_rows,
                 tree_selection,
                 function_list,
+                history_entries,
                 hover,
                 muted,
                 text,
@@ -19800,6 +21017,7 @@ fn sidebar_content(
     workspace_rows: &[TreeRow],
     tree_selection: &HashSet<PathBuf>,
     function_list: Option<(usize, &[gpui_monaco::providers::DocumentSymbol])>,
+    history_entries: &[history::Entry],
     hover: u32,
     muted: u32,
     text: u32,
@@ -20109,6 +21327,55 @@ fn sidebar_content(
             }
             vec![list.into_any_element()]
         }
+        SidebarTab::History => {
+            if history_entries.is_empty() {
+                return vec![
+                    div()
+                        .p(px(10.))
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child("No saved history for this file. Saving with Local history enabled captures the previous version.")
+                        .into_any_element(),
+                ];
+            }
+            let now = history::now_unix();
+            history_entries
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let time = relative_time_label(entry.created_at, now);
+                    let detail = format!(
+                        "{} · {} · {}",
+                        history_source_label(&entry.source),
+                        history::format_bytes(entry.size),
+                        time
+                    );
+                    div()
+                        .id(("history-row", index))
+                        .min_h(px(34.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_history_entry(entry.clone(), cx);
+                        }))
+                        .child(div().text_size(px(11.)).text_color(rgba(text)).child(time))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child(detail),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        }
         SidebarTab::Home => vec![
             div()
                 .p(px(10.))
@@ -20142,6 +21409,9 @@ fn sidebar_tab_button(
         .when(active, |el| el.border_b(px(2.)).border_color(rgba(accent)))
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.sidebar_tab = value;
+            if value == SidebarTab::History {
+                this.refresh_history_entries(cx);
+            }
             cx.notify();
         }))
         .child(label)
@@ -20913,8 +22183,28 @@ fn replace_regex(
     Ok((regex, literal))
 }
 
-fn replace_text(regex: &regex::Regex, text: &str, replacement: &str, literal: bool) -> String {
-    if literal {
+fn replace_text(
+    regex: &regex::Regex,
+    text: &str,
+    replacement: &str,
+    literal: bool,
+    preserve_case: bool,
+) -> String {
+    if preserve_case {
+        regex
+            .replace_all(text, |caps: &regex::Captures<'_>| {
+                let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let expanded = if literal {
+                    replacement.to_string()
+                } else {
+                    let mut out = String::new();
+                    caps.expand(replacement, &mut out);
+                    out
+                };
+                case::preserve_case(matched, &expanded)
+            })
+            .into_owned()
+    } else if literal {
         regex
             .replace_all(text, |_: &regex::Captures<'_>| replacement.to_string())
             .into_owned()
@@ -20936,6 +22226,7 @@ fn compute_text_replace(
     query: &str,
     replacement: &str,
     options: search::SearchOptions,
+    preserve_case: bool,
 ) -> Result<ReplaceComputation, String> {
     let text = snapshot.to_string();
     let (regex, literal) = replace_regex(query, options)?;
@@ -20947,7 +22238,7 @@ fn compute_text_replace(
         .find(&text)
         .map(|found| clip_preview(&text[found.start()..found.end()], 0))
         .unwrap_or_default();
-    let new_text = replace_text(&regex, &text, replacement, literal);
+    let new_text = replace_text(&regex, &text, replacement, literal, preserve_case);
     if new_text == text {
         return Err("Replacement made no changes".into());
     }
@@ -20968,6 +22259,7 @@ fn build_replace_preview(
     show_hidden: bool,
     filter: SearchPathFilter,
     cancel: &AtomicBool,
+    preserve_case: bool,
 ) -> Result<ReplacePreview, String> {
     let (regex, _) = replace_regex(query, options)?;
     let mut paths = Vec::new();
@@ -21015,6 +22307,7 @@ fn build_replace_preview(
         files,
         total_matches,
         skipped,
+        preserve_case,
     })
 }
 
@@ -21079,49 +22372,173 @@ fn replace_file_plan(
 fn apply_replace_preview(
     preview: &ReplacePreview,
     cancel: &AtomicBool,
+    history_ctx: Option<ReplaceHistoryContext>,
 ) -> Result<ReplaceReport, String> {
     let (regex, literal) = replace_regex(&preview.query, preview.options)?;
+    let created_at = history_ctx
+        .as_ref()
+        .map(|ctx| ctx.created_at)
+        .unwrap_or_else(history::now_unix);
+    let transaction_id = history::new_transaction_id(created_at);
+    let mut transaction_files = Vec::with_capacity(preview.files.len());
     let mut report = ReplaceReport {
         matches: 0,
         files: 0,
         skipped: 0,
         conflicts: 0,
         replaced_paths: Vec::new(),
+        transaction: None,
     };
     for plan in &preview.files {
         if cancel.load(Ordering::Relaxed) {
             return Err("Replace cancelled".into());
         }
+        let mut file = history::TransactionFile {
+            path: history::path_key(&plan.path),
+            encoding: plan.encoding.id().to_string(),
+            size: plan.size,
+            before_hash: None,
+            after_hash: None,
+            applied: false,
+            error: None,
+            restored: false,
+            undo_error: None,
+        };
         let Ok(meta) = std::fs::metadata(&plan.path) else {
+            file.error = Some("file no longer exists".into());
             report.skipped += 1;
+            transaction_files.push(file);
             continue;
         };
         if meta.len() != plan.size
             || meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) != plan.modified
         {
+            file.error = Some("file changed since preview".into());
             report.conflicts += 1;
+            transaction_files.push(file);
             continue;
         }
-        let Ok(opened) = file::open_with(&plan.path, plan.encoding, 20) else {
-            report.skipped += 1;
-            continue;
+        let opened = match file::open_with(&plan.path, plan.encoding, 20) {
+            Ok(opened) => opened,
+            Err(err) => {
+                file.error = Some(format!("cannot open: {err}"));
+                report.skipped += 1;
+                transaction_files.push(file);
+                continue;
+            }
         };
         let count = regex.find_iter(&opened.text).count();
         if count == 0 {
+            file.error = Some("matches changed since preview".into());
             report.conflicts += 1;
+            transaction_files.push(file);
             continue;
         }
-        let new_text = replace_text(&regex, &opened.text, &preview.replacement, literal);
+        let new_text = replace_text(
+            &regex,
+            &opened.text,
+            &preview.replacement,
+            literal,
+            preview.preserve_case,
+        );
         if new_text == opened.text {
+            file.error = Some("replacement made no changes".into());
+            transaction_files.push(file);
             continue;
         }
-        match file::save(&plan.path, &new_text, plan.encoding) {
-            Ok(_) => {
+        let after_bytes = match encoding::encode(&new_text, plan.encoding) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                file.error = Some("replacement cannot be encoded".into());
+                report.skipped += 1;
+                transaction_files.push(file);
+                continue;
+            }
+        };
+        let old_bytes = match std::fs::read(&plan.path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                file.error = Some(format!("cannot read: {err}"));
+                report.skipped += 1;
+                transaction_files.push(file);
+                continue;
+            }
+        };
+        if let Some(ctx) = &history_ctx {
+            match history::store_transaction_before(&ctx.dir, &old_bytes) {
+                Ok(hash) => file.before_hash = Some(hash),
+                Err(err) => {
+                    file.error = Some(format!("history unavailable: {err}"));
+                    report.skipped += 1;
+                    transaction_files.push(file);
+                    continue;
+                }
+            }
+            match history::store_transaction_after(&ctx.dir, &after_bytes) {
+                Ok(hash) => file.after_hash = Some(hash),
+                Err(err) => {
+                    file.error = Some(format!("history unavailable: {err}"));
+                    report.skipped += 1;
+                    transaction_files.push(file);
+                    continue;
+                }
+            }
+        }
+        match atomic::write_atomic(&plan.path, &after_bytes, 0o644) {
+            Ok(()) => {
                 report.matches = report.matches.saturating_add(count);
                 report.files += 1;
                 report.replaced_paths.push(plan.path.clone());
+                file.applied = true;
             }
-            Err(_) => report.skipped += 1,
+            Err(err) => {
+                file.error = Some(err.to_string());
+                report.skipped += 1;
+            }
+        }
+        transaction_files.push(file);
+    }
+    if let Some(ctx) = history_ctx {
+        let transaction = history::Transaction {
+            id: transaction_id,
+            created_at: ctx.created_at,
+            query: preview.query.clone(),
+            replacement: preview.replacement.clone(),
+            preserve_case: preview.preserve_case,
+            matches: report.matches,
+            files: transaction_files,
+            undone: report.files == 0,
+            undone_at: (report.files == 0).then_some(ctx.created_at),
+        };
+        match history::save_transaction(&ctx.dir, &transaction) {
+            Ok(()) => {
+                if ctx.local_history {
+                    for file in transaction.files.iter().filter(|file| file.applied) {
+                        let Some(hash) = file.before_hash.as_deref() else {
+                            continue;
+                        };
+                        let Ok(bytes) = history::read_blob(&ctx.dir, hash) else {
+                            continue;
+                        };
+                        if let Err(err) = history::record(
+                            &ctx.dir,
+                            Path::new(&file.path),
+                            &bytes,
+                            &file.encoding,
+                            "workspace replace",
+                            ctx.limits,
+                            ctx.created_at,
+                            Some(&transaction.id),
+                        ) {
+                            tracing::warn!(%err, "record workspace replace history");
+                        }
+                    }
+                }
+                report.transaction = Some(transaction);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "save workspace replace transaction");
+            }
         }
     }
     Ok(report)
@@ -21744,6 +23161,7 @@ fn search_overlay(
     word: bool,
     regex: bool,
     hex: bool,
+    preserve_case: bool,
     busy: bool,
     error: &str,
     truncated: bool,
@@ -21955,6 +23373,11 @@ fn search_overlay(
                 .when(on, |el| el.bg(rgba(accent)))
                 .when(!on, |el| el.bg(rgba(border)))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if which == 8 {
+                        this.search_preserve_case = !this.search_preserve_case;
+                        cx.notify();
+                        return;
+                    }
                     match which {
                         0 => this.search_case = !this.search_case,
                         1 => this.search_word = !this.search_word,
@@ -22115,6 +23538,13 @@ fn search_overlay(
                         .child(toggle("search-word", "ab", word, cx, 1))
                         .child(toggle("search-regex", ".*", regex, cx, 2))
                         .child(toggle("search-hex", "0x", hex, cx, 6))
+                        .child(toggle(
+                            "search-preserve-case",
+                            "Preserve",
+                            preserve_case,
+                            cx,
+                            8,
+                        ))
                         .when(scope == SearchScope::Workspace && !rows.is_empty(), |el| {
                             el.child(
                                 div()
@@ -22435,6 +23865,37 @@ fn replace_preview_overlay(
                         .gap(px(8.))
                         .text_size(px(10.))
                         .text_color(rgba(muted))
+                        .child("Preserve case:")
+                        .child(
+                            div()
+                                .id("replace-preserve-case")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_color(rgba(if preview.preserve_case {
+                                    accent
+                                } else {
+                                    muted
+                                }))
+                                .bg(rgba(border))
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(preview) = this.replace_preview.as_mut() {
+                                        preview.preserve_case = !preview.preserve_case;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if preview.preserve_case { "On" } else { "Off" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
                         .child(format!(
                             "{} of {} files selected",
                             preview
@@ -22520,6 +23981,436 @@ fn replace_preview_overlay(
                                     )
                                 }),
                         ),
+                ),
+        )
+}
+
+fn history_source_label(source: &str) -> &'static str {
+    match source {
+        "save" => "Manual save",
+        "auto-save" => "Auto-save",
+        "workspace replace" => "Workspace replace",
+        "undo workspace replace" => "Replace undo",
+        _ => "Snapshot",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_overlay(
+    preview: &HistoryPreviewState,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let mode = preview.mode;
+    let mode_button = |id: &'static str, label: &'static str, value: u8, active: bool| {
+        div()
+            .id(id)
+            .h(px(24.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(rgba(if active { 0xFFFFFFFF } else { text }))
+            .when(active, |el| el.bg(rgba(accent)))
+            .when(!active, |el| el.bg(rgba(border)))
+            .hover(move |style| style.bg(rgba(hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(preview) = this.history_preview.as_mut() {
+                    preview.mode = value;
+                }
+                cx.notify();
+            }))
+            .child(label)
+    };
+    let now = history::now_unix();
+    let time = relative_time_label(preview.entry.created_at, now);
+    let mut body = div()
+        .id("history-body")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .gap(px(2.))
+        .p(px(6.))
+        .rounded(px(6.))
+        .bg(rgba(border));
+    if mode == 0 {
+        if preview.hunks.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(12.))
+                    .text_size(px(11.))
+                    .text_color(rgba(muted))
+                    .child("This version is identical to the current document."),
+            );
+        } else {
+            for (index, hunk) in preview.hunks.iter().take(120).enumerate() {
+                let mut block = div()
+                    .id(("history-hunk", index))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .py(px(4.))
+                    .border_b(px(1.))
+                    .border_color(rgba(border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.))
+                            .text_color(rgba(muted))
+                            .child(format!(
+                                "@@ lines {}..{} · -{} +{} @@",
+                                hunk.old_start_line + 1,
+                                hunk.old_end_line,
+                                hunk.removed_count(),
+                                hunk.added_count()
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(("history-restore-hunk", index))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(rgba(accent))
+                                    .hover(move |style| style.bg(rgba(hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restore_history(false, Some(index), cx);
+                                    }))
+                                    .child("Restore hunk"),
+                            ),
+                    );
+                for line in &hunk.preview {
+                    let color = match line.tag {
+                        '-' => 0xFFF08A8A,
+                        '+' => 0xFF86D88F,
+                        _ => muted,
+                    };
+                    block = block.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(color))
+                            .font_family("monospace")
+                            .child(format!(
+                                "{} {}",
+                                line.tag,
+                                line.text.trim_end_matches(['\r', '\n'])
+                            )),
+                    );
+                }
+                body = body.child(block);
+            }
+            if preview.hunks.len() > 120 {
+                body = body.child(
+                    div()
+                        .p(px(8.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "… {} more hunks (Restore Entire File applies all changes)",
+                            preview.hunks.len() - 120
+                        )),
+                );
+            }
+        }
+    } else {
+        let lines: Vec<&str> = preview.text.lines().collect();
+        for line in lines.iter().take(3000) {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(text))
+                    .font_family("monospace")
+                    .child((*line).to_string()),
+            );
+        }
+        if lines.len() > 3000 {
+            body = body.child(
+                div()
+                    .p(px(8.))
+                    .text_size(px(10.))
+                    .text_color(rgba(muted))
+                    .child(format!("… {} more lines", lines.len() - 3000)),
+            );
+        }
+    }
+    div()
+        .id("history-overlay")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .child(
+            div()
+                .id("history-preview")
+                .w(px(820.))
+                .h(px(600.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(16.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(15.)).child("Local History"))
+                        .child(div().flex_1())
+                        .child(mode_button("history-mode-diff", "Diff", 0, mode == 0))
+                        .child(mode_button("history-mode-preview", "Preview", 1, mode == 1)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "{} · {} · {} · {}",
+                            preview.entry.path,
+                            history_source_label(&preview.entry.source),
+                            history::format_bytes(preview.entry.size),
+                            time
+                        )),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child(format!(
+                                    "{} hunk{} · restoring edits the open buffer (Undo reverts)",
+                                    preview.hunks.len(),
+                                    if preview.hunks.len() == 1 { "" } else { "s" }
+                                )),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("history-close")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history_preview = None;
+                                    cx.notify();
+                                }))
+                                .child("Close"),
+                        )
+                        .child(
+                            div()
+                                .id("history-restore-all")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .bg(rgba(accent))
+                                .text_size(px(11.))
+                                .text_color(rgba(0xFFFFFFFF))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.restore_history(true, None, cx);
+                                }))
+                                .child("Restore Entire File"),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_transaction_overlay(
+    transaction: &history::Transaction,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let applied = transaction.applied_count();
+    let restored = transaction.restored_count();
+    let now = history::now_unix();
+    let mut list = div()
+        .id("replace-transaction-files")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .gap(px(2.))
+        .p(px(6.))
+        .rounded(px(6.))
+        .bg(rgba(border));
+    for (index, file) in transaction.files.iter().enumerate() {
+        let status = if file.restored {
+            "restored".to_string()
+        } else if let Some(err) = &file.undo_error {
+            format!("undo failed: {err}")
+        } else if file.applied {
+            "replaced".to_string()
+        } else if let Some(err) = &file.error {
+            format!("not replaced: {err}")
+        } else {
+            "no change".to_string()
+        };
+        list = list.child(
+            div()
+                .id(("replace-txn-file", index))
+                .px(px(6.))
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .text_size(px(11.))
+                .text_color(rgba(text))
+                .child(file.path.clone())
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgba(if file.restored || file.applied {
+                            accent
+                        } else {
+                            muted
+                        }))
+                        .child(format!(
+                            "{status} · {} · {}",
+                            if file.encoding.is_empty() {
+                                "utf-8"
+                            } else {
+                                &file.encoding
+                            },
+                            history::format_bytes(file.size)
+                        )),
+                ),
+        );
+    }
+    div()
+        .id("replace-transaction-overlay")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .child(
+            div()
+                .id("replace-transaction")
+                .w(px(720.))
+                .h(px(520.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(16.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(15.)).child("Last Workspace Replace"))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child(relative_time_label(transaction.created_at, now)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child(format!(
+                            "{}  →  {}",
+                            clip_text(&transaction.query, 70),
+                            clip_text(&transaction.replacement, 70)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "{} matches · {} replaced · {} applied files restored{}{}",
+                            transaction.matches,
+                            applied,
+                            restored,
+                            if transaction.preserve_case {
+                                " · preserve case"
+                            } else {
+                                ""
+                            },
+                            if transaction.undone { " · undone" } else { "" },
+                        )),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("replace-transaction-close")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.replace_transaction = None;
+                                    cx.notify();
+                                }))
+                                .child("Close"),
+                        )
+                        .when(!transaction.undone && applied > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("replace-transaction-undo")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(accent))
+                                    .text_size(px(11.))
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.undo_workspace_replace(cx);
+                                    }))
+                                    .child("Undo Replace"),
+                            )
+                        }),
                 ),
         )
 }
@@ -23014,8 +24905,11 @@ fn diff_picker_overlay(
     panel
 }
 
+#[allow(clippy::too_many_arguments)]
 fn context_menu_overlay(
     menu: ContextMenu,
+    has_clipboard: bool,
+    clipboard_cut: bool,
     surface: u32,
     hover: u32,
     border: u32,
@@ -23037,18 +24931,22 @@ fn context_menu_overlay(
     let copy_target = target.clone();
     let reveal_target = target.clone();
     let target_dir = dir.clone();
+    let operation_target = target.clone();
+    let cut_target = target.clone();
+    let duplicate_target = target.clone();
+    let paste_target = target.clone();
     div()
+        .id("context-menu-backdrop")
         .absolute()
         .inset(px(0.))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }),
-        )
+        .occlude()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.context_menu = None;
+            cx.notify();
+        }))
         .child(
             div()
+                .id("context-menu-panel")
                 .absolute()
                 .left(px(menu.x))
                 .top(px(menu.y))
@@ -23062,10 +24960,7 @@ fn context_menu_overlay(
                 .border(px(1.))
                 .border_color(rgba(border))
                 .shadow_lg()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                )
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(menu_row(
                     "menu-new-file",
                     "New File",
@@ -23125,6 +25020,68 @@ fn context_menu_overlay(
                         this.context_menu = None;
                     },
                 ))
+                .child(menu_separator(border))
+                .child(menu_row(
+                    "menu-copy-files",
+                    "Copy",
+                    text,
+                    hover,
+                    cx,
+                    move |this, cx| {
+                        let paths = this.tree_operation_paths(&operation_target);
+                        this.copy_paths_to_clipboard(paths, false, cx);
+                        this.context_menu = None;
+                    },
+                ))
+                .child(menu_row(
+                    "menu-cut-files",
+                    "Cut",
+                    text,
+                    hover,
+                    cx,
+                    move |this, cx| {
+                        let paths = this.tree_operation_paths(&cut_target);
+                        this.copy_paths_to_clipboard(paths, true, cx);
+                        this.context_menu = None;
+                    },
+                ))
+                .child(menu_row(
+                    "menu-duplicate-files",
+                    "Duplicate",
+                    text,
+                    hover,
+                    cx,
+                    move |this, cx| {
+                        let paths = this.tree_operation_paths(&duplicate_target);
+                        this.duplicate_paths(paths, cx);
+                        this.context_menu = None;
+                    },
+                ))
+                .when(has_clipboard, |el| {
+                    el.child(menu_row(
+                        "menu-paste-files",
+                        if clipboard_cut {
+                            "Paste (Move)"
+                        } else {
+                            "Paste"
+                        },
+                        text,
+                        hover,
+                        cx,
+                        move |this, cx| {
+                            let dir = if paste_target.is_dir() {
+                                paste_target.clone()
+                            } else {
+                                paste_target
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| paste_target.clone())
+                            };
+                            this.paste_file_clipboard(dir, cx);
+                            this.context_menu = None;
+                        },
+                    ))
+                })
                 .child(menu_separator(border))
                 .child(menu_row(
                     "menu-rename",
@@ -24675,6 +26632,7 @@ fn app_menu_overlay(
                 CommandId::LoadSession,
                 CommandId::SaveAll,
                 CommandId::RecentFiles,
+                CommandId::ShowHistory,
                 CommandId::CloseTab,
                 CommandId::CloseAll,
                 CommandId::ReopenClosedTab,
@@ -24698,6 +26656,11 @@ fn app_menu_overlay(
         (
             "Edit",
             &[
+                CommandId::FormatDocument,
+                CommandId::FormatSelection,
+                CommandId::ConfigureFormatter,
+                CommandId::UndoWorkspaceReplace,
+                CommandId::ShowReplaceTransaction,
                 CommandId::InsertSnippet,
                 CommandId::GoToLine,
                 CommandId::InsertSequence,
@@ -25115,6 +27078,17 @@ fn prompt_overlay(
             2 => "Column sequence · base",
             _ => "Column sequence · format",
         },
+        PromptKind::HistoryVersions => "Local history · versions per file",
+        PromptKind::HistoryRetentionDays => "Local history · retention days",
+        PromptKind::HistoryTotalMb => "Local history · capacity (MB)",
+        PromptKind::HistoryFileMb => "Local history · max file size (MB)",
+        PromptKind::FormatterCommand { language } => {
+            if language == "rust" {
+                "Formatter · Rust"
+            } else {
+                "Formatter command"
+            }
+        }
     };
     let placeholder = match &prompt.kind {
         PromptKind::LargeFileViewMb => format!(
@@ -25144,6 +27118,13 @@ fn prompt_overlay(
             2 => "Base: 2, 8, 10 or 16 (empty = 10)".to_string(),
             _ => "pad|prefix|suffix|repeat (empty = 0|||1)".to_string(),
         },
+        PromptKind::HistoryVersions => "1–200 (empty keeps current)".to_string(),
+        PromptKind::HistoryRetentionDays => "1–3650 days".to_string(),
+        PromptKind::HistoryTotalMb => "16–65536 MB".to_string(),
+        PromptKind::HistoryFileMb => "1–200 MB".to_string(),
+        PromptKind::FormatterCommand { language } => {
+            format!("Command for {language}, e.g. rustfmt --emit stdout (empty disables)")
+        }
         _ => "Type a name".to_string(),
     };
     let mut panel = div()
@@ -26824,6 +28805,10 @@ fn settings_overlay(
     let theme_visible = m("theme color colours dark light appearance");
     let soft_wrap_visible = m("soft wrap wrapping");
     let auto_save_visible = m("auto save autosave idle interval");
+    let history_visible =
+        m("local history versions retention days capacity file limit snapshot undo replace");
+    let format_visible =
+        m("format formatter format on save rustfmt gofmt prettier clang-format black shfmt");
     let line_numbers_visible = m("line numbers relative absolute gutter");
     let tab_size_visible = m("tab size width");
     let indent_with_visible = m("indent tabs spaces");
@@ -26883,6 +28868,8 @@ fn settings_overlay(
             || theme_visible
             || soft_wrap_visible
             || auto_save_visible
+            || history_visible
+            || format_visible
             || behavior_section
             || large_file_visible
             || huge_file_visible
@@ -27169,6 +29156,247 @@ fn settings_overlay(
                         .text_size(px(10.))
                         .text_color(rgba(muted))
                         .child("Saves after 1.2 s idle. Read-only, large and untitled files are skipped."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!history_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Local file history"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-local-history",
+                            if settings.local_history { "On" } else { "Off" },
+                            settings.local_history,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.local_history = !this.settings.local_history;
+                                this.persist.settings(&this.settings);
+                                this.status = if this.settings.local_history {
+                                    "Local file history enabled".into()
+                                } else {
+                                    "Local file history disabled".into()
+                                };
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!history_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .child("History versions per file"),
+                        )
+                        .child(
+                            div()
+                                .id("history-versions-button")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(11.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_prompt(
+                                        PromptKind::HistoryVersions,
+                                        this.settings.history_max_versions.to_string(),
+                                        cx,
+                                    );
+                                }))
+                                .child(format!("{}", settings.history_max_versions)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!history_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .child("History retention (days)"),
+                        )
+                        .child(
+                            div()
+                                .id("history-retention-button")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(11.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_prompt(
+                                        PromptKind::HistoryRetentionDays,
+                                        this.settings.history_retention_days.to_string(),
+                                        cx,
+                                    );
+                                }))
+                                .child(format!("{}", settings.history_retention_days)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!history_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .child("History total capacity (MB)"),
+                        )
+                        .child(
+                            div()
+                                .id("history-total-button")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(11.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_prompt(
+                                        PromptKind::HistoryTotalMb,
+                                        this.settings.history_max_total_mb.to_string(),
+                                        cx,
+                                    );
+                                }))
+                                .child(format!("{}", settings.history_max_total_mb)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!history_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(muted))
+                                .child("History max file size (MB)"),
+                        )
+                        .child(
+                            div()
+                                .id("history-file-button")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(11.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_prompt(
+                                        PromptKind::HistoryFileMb,
+                                        this.settings.history_max_file_mb.to_string(),
+                                        cx,
+                                    );
+                                }))
+                                .child(format!("{}", settings.history_max_file_mb)),
+                        ),
+                )
+                .child(
+                    div()
+                        .when(!history_visible, |el| el.hidden())
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "History stores compressed previous versions in the ZPad data directory. Files over {} MB are skipped with a status note.",
+                            settings.history_max_file_mb
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!format_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Format on save"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-format-on-save",
+                            if settings.format_on_save { "On" } else { "Off" },
+                            settings.format_on_save,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.format_on_save = !this.settings.format_on_save;
+                                this.persist.settings(&this.settings);
+                                this.status = if this.settings.format_on_save {
+                                    "Format on save enabled".into()
+                                } else {
+                                    "Format on save disabled".into()
+                                };
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!format_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Commands are per language; run Format: Configure Formatter for the active file."),
+                        )
+                        .child(
+                            div()
+                                .id("configure-formatter-button")
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(10.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.configure_formatter(cx);
+                                }))
+                                .child("Configure…"),
+                        ),
                 )
                 .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
                 .child(
@@ -29234,12 +31462,30 @@ mod tests {
             meta.len(),
             meta.modified().unwrap(),
             tx,
+            Some(persist::HistoryWrite {
+                limits: history::Limits::default(),
+                source: "auto-save",
+            }),
         );
         match rx.recv_blocking().unwrap() {
-            persist::AutosaveOutcome::Written { written, .. } => assert_eq!(written, 9),
+            persist::AutosaveOutcome::Written {
+                written,
+                history_note,
+                ..
+            } => {
+                assert_eq!(written, 9);
+                assert!(history_note.is_none());
+            }
             _ => panic!("expected the auto-save to write"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text\n");
+        let entries = history::read_index(&history::dir(&dir));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "auto-save");
+        assert_eq!(
+            history::entry_text(&history::dir(&dir), &entries[0]).unwrap(),
+            "old\n"
+        );
 
         // A file changed after the UI's metadata check must not be
         // overwritten by the queued auto-save.
@@ -29254,6 +31500,7 @@ mod tests {
             meta.len(),
             meta.modified().unwrap(),
             tx,
+            None,
         );
         match rx.recv_blocking().unwrap() {
             persist::AutosaveOutcome::Conflict => {}
@@ -29273,25 +31520,71 @@ mod tests {
 
         let buffer = gpui_monaco::text::Buffer::new("hello\n");
         let (tx, rx) = async_channel::bounded(1);
-        persist.save(path.clone(), Encoding::Utf8, buffer.snapshot(), false, tx);
+        persist.save(
+            path.clone(),
+            Encoding::Utf8,
+            buffer.snapshot(),
+            false,
+            tx,
+            None,
+        );
         match rx.recv_blocking().unwrap() {
             persist::SaveOutcome::Saved { written, .. } => assert_eq!(written, 6),
             _ => panic!("expected a save"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+        let buffer = gpui_monaco::text::Buffer::new("hello again\n");
+        let (tx, rx) = async_channel::bounded(1);
+        persist.save(
+            path.clone(),
+            Encoding::Utf8,
+            buffer.snapshot(),
+            false,
+            tx,
+            Some(persist::HistoryWrite {
+                limits: history::Limits::default(),
+                source: "save",
+            }),
+        );
+        match rx.recv_blocking().unwrap() {
+            persist::SaveOutcome::Saved { written, .. } => assert_eq!(written, 12),
+            _ => panic!("expected a save"),
+        }
+        let entries = history::read_index(&history::dir(&dir));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "save");
+        assert_eq!(
+            history::entry_text(&history::dir(&dir), &entries[0]).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello again\n");
 
         let buffer = gpui_monaco::text::Buffer::new("a\u{1F642}\n");
         let (tx, rx) = async_channel::bounded(1);
-        persist.save(path.clone(), Encoding::Gbk, buffer.snapshot(), false, tx);
+        persist.save(
+            path.clone(),
+            Encoding::Gbk,
+            buffer.snapshot(),
+            false,
+            tx,
+            None,
+        );
         match rx.recv_blocking().unwrap() {
             persist::SaveOutcome::Unencodable { count, .. } => assert_eq!(count, 1),
             _ => panic!("expected the unencodable report"),
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello again\n");
 
         let buffer = gpui_monaco::text::Buffer::new("a\u{1F642}\n");
         let (tx, rx) = async_channel::bounded(1);
-        persist.save(path.clone(), Encoding::Gbk, buffer.snapshot(), true, tx);
+        persist.save(
+            path.clone(),
+            Encoding::Gbk,
+            buffer.snapshot(),
+            true,
+            tx,
+            None,
+        );
         match rx.recv_blocking().unwrap() {
             persist::SaveOutcome::Saved { substituted, .. } => assert_eq!(substituted, 1),
             _ => panic!("expected a substituted save"),
@@ -29300,6 +31593,31 @@ mod tests {
         let (text, _) = zpad_core::encoding::detect_and_decode(&bytes).unwrap();
         assert_eq!(text, "a?\n");
 
+        persist.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_worker_preserves_crlf_snapshots() {
+        let dir = scratch_dir("persist-crlf");
+        let path = dir.join("crlf.txt");
+        let persist = persist::Persist::spawn(dir.clone());
+        let buffer = gpui_monaco::text::Buffer::new("one\r\ntwo\r\n");
+        assert_eq!(buffer.line_ending(), gpui_monaco::text::LineEnding::Crlf);
+        let (tx, rx) = async_channel::bounded(1);
+        persist.save(
+            path.clone(),
+            Encoding::Utf8,
+            buffer.snapshot(),
+            false,
+            tx,
+            None,
+        );
+        match rx.recv_blocking().unwrap() {
+            persist::SaveOutcome::Saved { written, .. } => assert_eq!(written, 10),
+            _ => panic!("expected a save"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\r\ntwo\r\n");
         persist.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -29327,6 +31645,7 @@ mod tests {
             "foo",
             "x",
             search::SearchOptions::default(),
+            false,
         )
         .unwrap();
         assert_eq!(computed.count, 2);
@@ -29432,17 +31751,149 @@ mod tests {
             false,
             SearchPathFilter::default(),
             &cancel,
+            false,
         )
         .unwrap();
         assert_eq!(preview.total_matches, 2);
         assert_eq!(preview.files.len(), 1);
-        let report = apply_replace_preview(&preview, &cancel).unwrap();
+        let report = apply_replace_preview(&preview, &cancel, None).unwrap();
         assert_eq!(report.matches, 2);
         assert_eq!(report.files, 1);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "bar one\nbar two\n"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preserve_case_replace_handles_words_and_regex_groups() {
+        let buffer = gpui_monaco::text::Buffer::new("foo FOO Foo");
+        let computed = compute_text_replace(
+            buffer.snapshot(),
+            "foo",
+            "bar",
+            search::SearchOptions::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(computed.new_text, "bar BAR Bar");
+        let computed = compute_text_replace(
+            buffer.snapshot(),
+            r"(\w+)(o)",
+            "${2}${1}X",
+            search::SearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        // capture expansion still works: foo -> o + fo + X, case follows match.
+        assert_eq!(computed.new_text, "ofox OFOX Ofox");
+    }
+
+    #[test]
+    fn workspace_replace_records_transaction_and_undo_restores_files() {
+        let root = scratch_dir("replace-txn");
+        let path = root.join("a.txt");
+        let other = root.join("b.txt");
+        std::fs::write(&path, "foo one\n").unwrap();
+        std::fs::write(&other, "keep\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let preview = build_replace_preview(
+            root.clone(),
+            "foo",
+            "bar",
+            search::SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+            HashSet::new(),
+            false,
+            SearchPathFilter::default(),
+            &cancel,
+            false,
+        )
+        .unwrap();
+        let history_dir = root.join("history");
+        let ctx = ReplaceHistoryContext {
+            dir: history_dir.clone(),
+            limits: history::Limits::default(),
+            local_history: true,
+            created_at: 1000,
+        };
+        let report = apply_replace_preview(&preview, &cancel, Some(ctx)).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bar one\n");
+        let txn = report.transaction.expect("transaction recorded");
+        assert_eq!(txn.applied_count(), 1);
+        assert_eq!(txn.files.len(), 1);
+        assert!(history::latest_transaction(&history_dir).is_some());
+        let entries = history::read_index(&history_dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "workspace replace");
+        let undo =
+            history::undo_last_transaction(&history_dir, history::Limits::default(), 2000).unwrap();
+        assert!(undo.undone);
+        assert_eq!(undo.restored, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "foo one\n");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn document_prefs_follow_editorconfig_language_and_global_order() {
+        let root = scratch_dir("prefs");
+        std::fs::write(
+            root.join(".editorconfig"),
+            "root = true\n\n[*.rs]\nindent_style = space\nindent_size = 3\nend_of_line = crlf\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut settings = Settings {
+            tab_size: 8,
+            use_tabs: true,
+            soft_wrap: false,
+            ..Settings::default()
+        };
+        settings.language_overrides.insert(
+            "rust".into(),
+            settings::LanguageOverride {
+                tab_size: Some(4),
+                use_tabs: Some(false),
+                soft_wrap: Some(true),
+            },
+        );
+        settings.language_overrides.insert(
+            "markdown".into(),
+            settings::LanguageOverride {
+                soft_wrap: Some(true),
+                ..Default::default()
+            },
+        );
+        let prefs = document_prefs(&settings, Some(&path), Some("rust"));
+        // .editorconfig beats the language override for indent/EOL.
+        assert_eq!(prefs.tab_size, 3);
+        assert!(!prefs.use_tabs);
+        assert!(!prefs.indent_detect);
+        assert_eq!(prefs.eol, Some(gpui_monaco::text::LineEnding::Crlf));
+        assert!(prefs.soft_wrap);
+        assert_eq!(prefs.editorconfig.trim_trailing_whitespace, Some(true));
+        // Without a file, the language override beats global settings.
+        let plain = document_prefs(&settings, None, Some("rust"));
+        assert_eq!(plain.tab_size, 4);
+        assert!(plain.soft_wrap);
+        let markdown = document_prefs(&settings, None, Some("markdown"));
+        assert!(markdown.soft_wrap);
+        let other = document_prefs(&settings, None, Some("plaintext"));
+        assert_eq!(other.tab_size, 8);
+        assert!(other.use_tabs);
+        // Files outside the tree are unaffected by the editorconfig.
+        let outside = document_prefs(&Settings::default(), None, Some("makefile"));
+        assert!(outside.use_tabs);
+        assert_eq!(outside.tab_size, 4);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -29479,6 +31930,7 @@ mod tests {
             false,
             SearchPathFilter::default(),
             &cancel,
+            false,
         )
         .unwrap();
         assert_eq!(preview.files.len(), 26);

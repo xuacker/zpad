@@ -147,6 +147,53 @@ The current shell has:
   The ASCII column can display ASCII, Latin-1, UTF-8, GBK, GB18030, BIG5,
   Shift-JIS, EUC-JP, UTF-16LE/BE and UTF-32LE/BE (`Ctrl+Shift+E`).
 - The toolbar `◫` button toggles a split view with independent tab sets.
+- **Local file history and replace transactions.** Manual saves, auto-saves
+  and workspace replaces store the file bytes being replaced as
+  content-addressed, zstd-compressed blobs under `<data>/history/`. The
+  sidebar History tab lists snapshots for the active file with source, size
+  and relative time; opening one shows a line diff or full preview with
+  Restore hunk and Restore Entire File (applied to the open buffer as an undoable
+  edit). Settings configure local history on/off, versions per file (20),
+  retention days (30), total capacity (2 GiB) and max file size (16 MiB);
+  larger files are skipped with a status note. Workspace replace records a
+  transaction (query, replacement, preserve-case flag, stats and per-file
+  status). `Workspace: Last Replace Transaction…` shows the list and
+  `Undo Replace` / `Workspace: Undo Last Replace` restores every file whose
+  content still matches the post-replace hash, reporting conflicts for files
+  edited afterwards. Replace supports a `Preserve` case toggle for both
+  current-file and workspace replace, including regex capture expansion.
+- **EditorConfig and per-language defaults.** `.editorconfig` files are read
+  from the file's directory upwards to `root = true` with inheritance,
+  `unset`, globs (`*`, `**`, `?`, character classes, brace alternation and
+  numeric ranges) and the properties `indent_style`, `indent_size`/`tab_width`,
+  `end_of_line`, `charset`, `trim_trailing_whitespace`,
+  `insert_final_newline` and `max_line_length` (drawn as an editor ruler).
+  Precedence is manual per-file status-bar choices, then EditorConfig, then
+  per-language defaults, then global settings. Built-in language defaults
+  cover Rust/Go/Python/C-family 4 spaces, Makefile tabs, JSON/YAML/TOML 2
+  spaces and Markdown wrapping; `languageOverrides` in settings.json can
+  override `tabSize`, `useTabs` and `softWrap` per language. Save-time
+  whitespace/newline rules apply to manual and auto saves, and the status bar
+  shows the active model's effective Spaces/Tabs width.
+- **External formatting.** `Format: Format Document` and
+  `Format: Format Selection` send UTF-8 text to a per-language formatter via
+  stdin and replace the document/selection as one undoable edit, preserving
+  the document's encoding and line ending. Default formatter argv entries
+  cover rustfmt, gofmt, clang-format, black, prettier, shfmt, sqlfmt and
+  xmllint; `formatters` in settings.json overrides them by language id with
+  `{path}`/`{name}` placeholders, and `Format: Configure Formatter…` edits the
+  active language's command with quote-aware argv parsing. Runs have a 10 s
+  timeout, kill the formatter process group, and surface stderr. `Format on
+  save` (Settings) runs the formatter before manual saves (Save, Save As,
+  Save All, close/quit save paths) and applies EditorConfig rules; format
+  failures are reported in the status bar while the unformatted text is saved.
+- **Sidebar file operations.** The workspace context menu adds Copy, Cut,
+  Duplicate and Paste for single or multi-selected files/folders (Cut shows
+  Paste (Move)). Duplicates use unique `name copy`/`name copy 2` names with
+  permission and symlink preservation; cut/paste falls back to recursive copy
+  plus removal across filesystems, rebases open documents, and refreshes the
+  tree and session. Copy pastes use a unique copy name on collision and avoid
+  copying a folder into itself. Context menus close on outside click or Esc.
 - External-change reload/keep, window drag-and-drop, Linux single-instance
   forwarding, and workspace right-click New File/New Folder/Rename/Delete.
 - Text tools: JSON format/minify, INI formatting, XML pretty-printing, HTML

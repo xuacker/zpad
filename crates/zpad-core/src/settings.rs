@@ -83,6 +83,20 @@ impl WindowState {
     }
 }
 
+/// Per-language editing defaults. Every field is optional so a language can
+/// override only what it needs; `.editorconfig` still takes precedence for a
+/// matching file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LanguageOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_tabs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_wrap: Option<bool>,
+}
+
 /// Every preference the rewrite persists. Field semantics mirror ZPad; the
 /// schema is the rewrite's own, so it deliberately does not promise to read
 /// or write the Go version's settings file.
@@ -220,6 +234,28 @@ pub struct Settings {
     #[serde(default)]
     pub image_notice_shown: bool,
 
+    /// Keep compressed previous versions before manual saves and workspace
+    /// replacements.
+    #[serde(default = "default_true")]
+    pub local_history: bool,
+    #[serde(default = "default_history_max_versions")]
+    pub history_max_versions: u32,
+    #[serde(default = "default_history_retention_days")]
+    pub history_retention_days: u32,
+    #[serde(default = "default_history_max_total_mb")]
+    pub history_max_total_mb: u32,
+    #[serde(default = "default_history_max_file_mb")]
+    pub history_max_file_mb: u32,
+    /// Run the configured formatter before a manual save.
+    #[serde(default)]
+    pub format_on_save: bool,
+    /// Language id -> argv used to format stdin to stdout. `{path}` and
+    /// `{name}` are replaced in arguments.
+    #[serde(default = "default_formatters")]
+    pub formatters: BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_language_overrides")]
+    pub language_overrides: BTreeMap<String, LanguageOverride>,
+
     /// Action id -> accelerator. A missing action keeps its default; an
     /// empty string disables it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -281,9 +317,128 @@ impl Default for Settings {
             image_album_id: 0,
             image_compress: false,
             image_notice_shown: false,
+            local_history: true,
+            history_max_versions: default_history_max_versions(),
+            history_retention_days: default_history_retention_days(),
+            history_max_total_mb: default_history_max_total_mb(),
+            history_max_file_mb: default_history_max_file_mb(),
+            format_on_save: false,
+            formatters: default_formatters(),
+            language_overrides: default_language_overrides(),
             shortcuts: BTreeMap::new(),
         }
     }
+}
+
+pub const DEFAULT_HISTORY_MAX_VERSIONS: u32 = 20;
+pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 30;
+pub const DEFAULT_HISTORY_MAX_TOTAL_MB: u32 = 2048;
+pub const DEFAULT_HISTORY_MAX_FILE_MB: u32 = 16;
+
+fn default_history_max_versions() -> u32 {
+    DEFAULT_HISTORY_MAX_VERSIONS
+}
+fn default_history_retention_days() -> u32 {
+    DEFAULT_HISTORY_RETENTION_DAYS
+}
+fn default_history_max_total_mb() -> u32 {
+    DEFAULT_HISTORY_MAX_TOTAL_MB
+}
+fn default_history_max_file_mb() -> u32 {
+    DEFAULT_HISTORY_MAX_FILE_MB
+}
+
+/// Formatter argv defaults keyed by language id. Users can override or
+/// empty any entry in settings.json; missing binaries are reported when the
+/// Format command runs.
+pub fn default_formatters() -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    let mut put = |id: &str, argv: Vec<&str>| {
+        map.insert(
+            id.to_string(),
+            argv.into_iter().map(str::to_string).collect(),
+        );
+    };
+    put(
+        "rust",
+        vec!["rustfmt", "--emit", "stdout", "--edition", "2021"],
+    );
+    put("go", vec!["gofmt"]);
+    put("python", vec!["black", "-q", "-"]);
+    put("c", vec!["clang-format", "--assume-filename={name}"]);
+    put("cpp", vec!["clang-format", "--assume-filename={name}"]);
+    put("java", vec!["clang-format", "--assume-filename={name}"]);
+    put("javascript", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("typescript", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put(
+        "typescriptreact",
+        vec!["prettier", "--stdin-filepath", "{path}"],
+    );
+    put("json", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("yaml", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("toml", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("markdown", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("html", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("css", vec!["prettier", "--stdin-filepath", "{path}"]);
+    put("shell", vec!["shfmt"]);
+    put("sql", vec!["sqlfmt", "-"]);
+    put("xml", vec!["xmllint", "--format", "-"]);
+    map
+}
+
+pub fn default_language_overrides() -> BTreeMap<String, LanguageOverride> {
+    let mut map = BTreeMap::new();
+    let spaces = |size: u32| LanguageOverride {
+        tab_size: Some(size),
+        use_tabs: Some(false),
+        soft_wrap: None,
+    };
+    for id in [
+        "rust",
+        "go",
+        "python",
+        "c",
+        "cpp",
+        "java",
+        "kotlin",
+        "swift",
+        "dart",
+        "csharp",
+        "php",
+        "lua",
+        "ruby",
+        "sql",
+        "zig",
+        "protobuf",
+        "graphql",
+        "hcl",
+        "nix",
+        "dockerfile",
+        "shell",
+        "r",
+    ] {
+        map.insert(id.to_string(), spaces(4));
+    }
+    map.insert(
+        "makefile".into(),
+        LanguageOverride {
+            tab_size: Some(4),
+            use_tabs: Some(true),
+            soft_wrap: None,
+        },
+    );
+    for id in ["json", "yaml", "toml", "html", "css", "xml", "ini"] {
+        map.insert(id.to_string(), spaces(2));
+    }
+    map.insert(
+        "markdown".into(),
+        LanguageOverride {
+            tab_size: None,
+            use_tabs: None,
+            soft_wrap: Some(true),
+        },
+    );
+    map
 }
 
 fn default_schema_version() -> u32 {
@@ -464,6 +619,36 @@ impl Settings {
             self.image_album_id = 0;
         }
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
+        self.history_max_versions = self.history_max_versions.clamp(1, 200);
+        self.history_retention_days = self.history_retention_days.clamp(1, 3650);
+        self.history_max_total_mb = self.history_max_total_mb.clamp(16, 65_536);
+        self.history_max_file_mb = self.history_max_file_mb.clamp(1, 200);
+        let mut formatters = BTreeMap::new();
+        for (language, argv) in std::mem::take(&mut self.formatters) {
+            let language = language.trim().to_ascii_lowercase();
+            let mut argv: Vec<String> =
+                argv.into_iter().map(|arg| arg.trim().to_string()).collect();
+            if let Some(first) = argv.first_mut() {
+                *first = first.trim().to_string();
+            }
+            if !language.is_empty() && argv.first().is_some_and(|arg| !arg.is_empty()) {
+                formatters.insert(language, argv);
+            }
+        }
+        self.formatters = formatters;
+        let mut overrides = BTreeMap::new();
+        for (language, mut value) in std::mem::take(&mut self.language_overrides) {
+            let language = language.trim().to_ascii_lowercase();
+            if !language.is_empty() {
+                if let Some(size) = value.tab_size
+                    && !(1..=16).contains(&size)
+                {
+                    value.tab_size = None;
+                }
+                overrides.insert(language, value);
+            }
+        }
+        self.language_overrides = overrides;
         normalize_string_list(&mut self.recent_files, MAX_RECENT_FILES);
         normalize_string_list(&mut self.recent_dirs, MAX_RECENT_FILES.min(10));
         self.recent_times
@@ -536,6 +721,20 @@ impl Settings {
         self.replace_history.retain(|item| item != replacement);
         self.replace_history.insert(0, replacement.to_string());
         self.replace_history.truncate(MAX_REPLACE_HISTORY);
+    }
+
+    pub fn language_override(&self, id: Option<&str>) -> Option<&LanguageOverride> {
+        let id = id?.trim().to_ascii_lowercase();
+        self.language_overrides.get(&id)
+    }
+
+    pub fn history_limits(&self) -> crate::history::Limits {
+        crate::history::Limits {
+            max_file_bytes: u64::from(self.history_max_file_mb) << 20,
+            max_versions: self.history_max_versions as usize,
+            retention_secs: u64::from(self.history_retention_days) * 86_400,
+            max_total_bytes: u64::from(self.history_max_total_mb) << 20,
+        }
     }
 }
 

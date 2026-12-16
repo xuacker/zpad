@@ -833,6 +833,57 @@ static id key for every row, restoring all On/Off and cycle settings pills
   read-only on open and save (prompting Save As), and report read-only edit
   attempts in the status bar.
 
+## Local history, EditorConfig, formatting and file clipboard (2026-12-16)
+
+- **Local history.** `zpad-core::history` stores raw old file bytes as SHA-256
+  content-addressed zstd blobs under `<data>/history/objects`, with a
+  newest-first `index.json` pruned by per-file versions, age and total
+  compressed capacity. The persistence worker captures old bytes before
+  manual and auto saves; the workspace replace worker captures them before
+  writing. Blobs and the index are mode 0600 and written atomically; identical
+  old bytes are deduplicated, files over the configured size limit are skipped
+  with a status note, and blobs referenced by active transactions are
+  protected from pruning. The History sidebar tab lists entries for the active
+  file; a preview worker decodes the blob, normalizes LF and computes line
+  hunks with `similar`; Restore hunk/Entire File applies an undoable model edit
+  only if the model version still matches the preview.
+- **Workspace replace transactions.** `apply_replace_preview` stores before
+  and after blobs, writes each file atomically, and records a transaction with
+  per-file applied/error state even on partial failure. `transactions.json`
+  keeps the last 20; undo checks each current file hash against the recorded
+  after hash, restores exact before bytes through the atomic helper, records
+  the replaced content as normal history, and leaves conflicts untouched for
+  a later retry. The transaction modal shows the query, stats, file list and
+  per-file status and can trigger undo. Preserve case maps all-upper,
+  all-lower and Title match casing onto the replacement (including expanded
+  regex captures) in both current-file and workspace replace.
+- **EditorConfig and language defaults.** `zpad-core::editorconfig` parses
+  root/inheritance and globs into a regex matcher, resolves properties and
+  applies save-time trailing-whitespace/final-newline transforms. Model
+  options use manual choice > EditorConfig > language override > global;
+  EditorConfig EOL and charset are applied when a document is installed,
+  `max_line_length` becomes an editor ruler, and the status bar reads the
+  active model's effective tab width/insert-spaces. Built-in language
+  overrides are serialized in settings.json and can be edited there.
+- **Formatting.** `zpad-core::formatter` runs configured argv with stdin/stdout
+  in its own Unix process group with a 10-second timeout (killing the group on
+  timeout) and quote-aware command-line parsing. Format Document/Selection
+  apply one model edit and keep the document EOL/encoding. Format on save runs
+  in the pre-save path before `start_save_raw`; failures set a per-document
+  warning surfaced when the save completes, and saves proceed unformatted so
+  closing/quit is never blocked.
+- **Save line endings and file operations.** `BufferSnapshot::to_string()`
+  derefs to the LF rope, so the persist worker now serializes with
+  `snapshot.line_ending()`; this keeps CRLF/CR intact for EditorConfig and
+  normal saves. `zpad-core::files::copy_path` recursively preserves
+  permissions and symlinks; sidebar Copy/Cut/Duplicate/Paste use it with
+  collision-safe names, cross-filesystem cut fallback and open-document
+  rebasing. Context menus use an occluding backdrop with `on_click` close (and
+  Esc) so menu rows receive clicks reliably.
+- **Not included now.** Multi-root workspaces remain optional and are
+  deferred; a future multi-window implementation can carry independent
+  workspaces.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only

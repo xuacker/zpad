@@ -8,17 +8,17 @@
 //! Draft text is passed as a `BufferSnapshot`: cloning it is cheap (the rope
 //! shares its nodes) and the full `String` is built on the worker thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
-use gpui_monaco::text::BufferSnapshot;
+use gpui_monaco::text::{BufferSnapshot, LineEnding};
 
 use zpad_core::encoding::{self, Encoding};
-use zpad_core::{draft, file, session, settings::Settings};
+use zpad_core::{draft, encoding as text_encoding, file, history, session, settings::Settings};
 
 /// Result of one manual save.
 pub enum SaveOutcome {
@@ -26,6 +26,7 @@ pub enum SaveOutcome {
         written: u64,
         line_count: usize,
         substituted: usize,
+        history_note: Option<String>,
     },
     /// The text contains characters the target encoding cannot represent.
     Unencodable {
@@ -42,11 +43,20 @@ pub enum AutosaveOutcome {
         written: u64,
         modified: SystemTime,
         line_count: usize,
+        history_note: Option<String>,
     },
     /// The file changed between the UI's check and the worker's write; the
     /// worker refuses to overwrite it.
     Conflict,
     Failed(String),
+}
+
+/// Optional local-history capture for a save. The worker records the bytes
+/// currently on disk before writing their replacement.
+#[derive(Clone, Debug)]
+pub struct HistoryWrite {
+    pub limits: history::Limits,
+    pub source: &'static str,
 }
 
 enum Job {
@@ -77,6 +87,7 @@ enum Job {
         expected_size: u64,
         expected_modified: SystemTime,
         reply: async_channel::Sender<AutosaveOutcome>,
+        history: Option<HistoryWrite>,
     },
     Save {
         path: PathBuf,
@@ -84,6 +95,7 @@ enum Job {
         snapshot: BufferSnapshot,
         substitute: bool,
         reply: async_channel::Sender<SaveOutcome>,
+        history: Option<HistoryWrite>,
     },
     /// Barrier used by `flush`: the worker acknowledges after every earlier
     /// job has reached the disk.
@@ -152,6 +164,7 @@ impl Persist {
         self.send(Job::DraftPurge { ids, entries });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn autosave(
         &self,
         path: PathBuf,
@@ -160,6 +173,7 @@ impl Persist {
         expected_size: u64,
         expected_modified: SystemTime,
         reply: async_channel::Sender<AutosaveOutcome>,
+        history: Option<HistoryWrite>,
     ) {
         self.send(Job::Autosave {
             path,
@@ -168,11 +182,13 @@ impl Persist {
             expected_size,
             expected_modified,
             reply,
+            history,
         });
     }
 
     /// Encodes and writes one document on the worker. The receiver decides
     /// what to do when the target encoding cannot represent some characters.
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         path: PathBuf,
@@ -180,6 +196,7 @@ impl Persist {
         snapshot: BufferSnapshot,
         substitute: bool,
         reply: async_channel::Sender<SaveOutcome>,
+        history: Option<HistoryWrite>,
     ) {
         self.send(Job::Save {
             path,
@@ -187,6 +204,7 @@ impl Persist {
             snapshot,
             substitute,
             reply,
+            history,
         });
     }
 
@@ -214,6 +232,96 @@ impl Persist {
 impl Drop for Persist {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn record_history_before_write(
+    data_dir: &Path,
+    path: &Path,
+    doc_encoding: Encoding,
+    new_text: &str,
+    history: Option<&HistoryWrite>,
+) -> Option<String> {
+    let write = history?;
+    let history_dir = history::dir(data_dir);
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    if meta.len() > write.limits.max_file_bytes {
+        let note = history::RecordOutcome::SkippedLarge {
+            size: meta.len(),
+            limit: write.limits.max_file_bytes,
+        }
+        .note();
+        // Register the skip in the index? No snapshot is stored, but the
+        // caller still receives the note for the status bar.
+        return note;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "read old version for history");
+            return None;
+        }
+    };
+    // A manual save of an unchanged document must not create a duplicate
+    // snapshot equal to the version being written.
+    if let Ok(new_bytes) = text_encoding::encode(new_text, doc_encoding)
+        && new_bytes == bytes
+    {
+        return None;
+    }
+    let old_encoding = text_encoding::detect(&bytes).unwrap_or(doc_encoding);
+    match history::record(
+        &history_dir,
+        path,
+        &bytes,
+        old_encoding.id(),
+        write.source,
+        write.limits,
+        history::now_unix(),
+        None,
+    ) {
+        Ok(outcome) => {
+            let note = outcome.note();
+            if let Some(note) = &note {
+                tracing::info!(path = %path.display(), %note, "local history");
+            }
+            note
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "record local history");
+            None
+        }
+    }
+}
+
+/// Serializes a snapshot with the buffer's own line ending. `BufferSnapshot`
+/// derefs to the rope (always LF), so calling `to_string()` directly would
+/// silently drop CRLF/CR line endings on save.
+fn snapshot_text(snapshot: &BufferSnapshot) -> String {
+    match snapshot.line_ending() {
+        LineEnding::Lf => snapshot.rope().to_string(),
+        ending => {
+            let separator = match ending {
+                LineEnding::Crlf => "\r\n",
+                LineEnding::Cr => "\r",
+                LineEnding::Lf => unreachable!(),
+            };
+            let mut out = String::new();
+            for chunk in snapshot.rope().chunks() {
+                let mut parts = chunk.split('\n');
+                if let Some(first) = parts.next() {
+                    out.push_str(first);
+                }
+                for part in parts {
+                    out.push_str(separator);
+                    out.push_str(part);
+                }
+            }
+            out
+        }
     }
 }
 
@@ -270,6 +378,7 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                 expected_size,
                 expected_modified,
                 reply,
+                history,
             } => {
                 // Re-check the metadata on the writer thread: the UI check
                 // happened before this job was queued, and an external write
@@ -280,7 +389,14 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                             && meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
                                 == expected_modified =>
                     {
-                        let text = snapshot.to_string();
+                        let text = snapshot_text(&snapshot);
+                        let history_note = record_history_before_write(
+                            &data_dir,
+                            &path,
+                            encoding,
+                            &text,
+                            history.as_ref(),
+                        );
                         match file::save(&path, &text, encoding) {
                             Ok(written) => {
                                 let modified = std::fs::metadata(&path)
@@ -290,6 +406,7 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                                     written,
                                     modified,
                                     line_count: file::line_count(&text),
+                                    history_note,
                                 }
                             }
                             Err(err) => AutosaveOutcome::Failed(err.to_string()),
@@ -306,8 +423,9 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                 snapshot,
                 substitute,
                 reply,
+                history,
             } => {
-                let text = snapshot.to_string();
+                let text = snapshot_text(&snapshot);
                 let (unencodable, sample) = encoding::unencodable_chars(&text, encoding);
                 let outcome = if unencodable > 0 && !substitute {
                     SaveOutcome::Unencodable {
@@ -341,11 +459,19 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                     if readonly {
                         SaveOutcome::Failed("The file is read-only on disk".into())
                     } else {
+                        let history_note = record_history_before_write(
+                            &data_dir,
+                            &path,
+                            encoding,
+                            &text,
+                            history.as_ref(),
+                        );
                         match file::save(&path, &text, encoding) {
                             Ok(written) => SaveOutcome::Saved {
                                 written,
                                 line_count: file::line_count(&text),
                                 substituted,
+                                history_note,
                             },
                             Err(err) => SaveOutcome::Failed(err.to_string()),
                         }

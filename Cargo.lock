@@ -9240,7 +9240,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-app"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -9287,33 +9287,38 @@ dependencies = [
 
 [[package]]
 name = "zpad-binary"
-version = "0.4.1"
+version = "0.5.0"
 
 [[package]]
 name = "zpad-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chardetng",
  "chrono",
  "encoding_rs",
+ "libc",
  "md5",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "similar",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
  "tracing",
  "urlencoding",
  "uuid",
+ "wait-timeout",
+ "zstd",
 ]
 
 [[package]]
 name = "zpad-search"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -9325,7 +9330,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-text"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "memchr",
@@ -9336,7 +9341,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-theme"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -9353,6 +9358,34 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
  "zocket",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]
