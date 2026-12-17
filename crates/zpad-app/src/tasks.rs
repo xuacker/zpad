@@ -56,6 +56,16 @@ pub async fn run<R: Send + 'static>(lane: TaskLane, job: impl FnOnce() -> R + Se
         .expect("background worker panicked")
 }
 
+/// Runs a detached job on `lane`, for workers that report progress through
+/// their own channel rather than a single return value.
+pub fn spawn(lane: TaskLane, job: impl FnOnce() + Send + 'static) {
+    let task: Task = Box::new(job);
+    match lane {
+        TaskLane::Interactive => pool().spawn(task),
+        TaskLane::Blocking => spawn_blocking(task),
+    }
+}
+
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| Pool::new(INTERACTIVE_THREADS, KEEP_ALIVE))

@@ -1,18 +1,77 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
-/// Lazily reads the folders the sidebar expands. Only the children of a
-/// folder that has been asked for are read, so a large workspace does not
-/// cost a full walk at open time.
-#[derive(Debug)]
+/// Maximum directory entries read for one folder. Huge folders (build output,
+/// caches, node_modules) keep a bounded snapshot and show a truncation row.
+pub const MAX_TREE_DIR_ENTRIES: usize = 4096;
+
+/// One directory entry in an immutable tree snapshot.
+#[derive(Debug, Clone)]
+pub struct TreeEntry {
+    pub path: PathBuf,
+    pub name: Arc<str>,
+    pub is_dir: bool,
+}
+
+/// The sorted, bounded listing read for one directory.
+#[derive(Debug, Clone, Default)]
+pub struct DirListing {
+    pub entries: Vec<TreeEntry>,
+    pub truncated: bool,
+}
+
+/// Reads one directory off the UI thread. The caller merges the result into an
+/// immutable [`Tree`] snapshot with [`Tree::with_listing`].
+pub fn read_dir_entries(dir: &Path, show_hidden: bool) -> DirListing {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            if entries.len() >= MAX_TREE_DIR_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            if matches!(
+                name.as_ref(),
+                ".DS_Store" | ".git" | ".mygo" | "node_modules"
+            ) {
+                continue;
+            }
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            entries.push(TreeEntry {
+                path,
+                name: Arc::from(name.as_ref()),
+                is_dir,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| compare_names(&a.path, &b.path))
+    });
+    DirListing { entries, truncated }
+}
+
+/// Immutable snapshot of the folders the sidebar has read. Directory reads
+/// happen on a background worker; each arrived listing produces a new
+/// revision with [`Tree::with_listing`], leaving the previous rows visible
+/// until the replacement is ready.
+#[derive(Debug, Clone)]
 pub struct Tree {
     root: PathBuf,
     show_hidden: bool,
-    cache: HashMap<PathBuf, Vec<PathBuf>>,
-    dirs: HashSet<PathBuf>,
-    /// Bumped whenever the cached directory listing is discarded, so the
-    /// sidebar can cache its flattened rows.
     revision: u64,
+    children: HashMap<PathBuf, Rc<[TreeEntry]>>,
+    truncated: HashSet<PathBuf>,
 }
 
 impl Tree {
@@ -20,9 +79,9 @@ impl Tree {
         Self {
             root: root.into(),
             show_hidden,
-            cache: HashMap::new(),
-            dirs: HashSet::new(),
             revision: 0,
+            children: HashMap::new(),
+            truncated: HashSet::new(),
         }
     }
 
@@ -34,6 +93,10 @@ impl Tree {
         &self.root
     }
 
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
     pub fn name(&self) -> String {
         self.root
             .file_name()
@@ -41,62 +104,29 @@ impl Tree {
             .unwrap_or_else(|| self.root.display().to_string())
     }
 
-    pub fn set_show_hidden(&mut self, show: bool) {
-        if self.show_hidden != show {
-            self.show_hidden = show;
-            self.refresh();
+    /// The cached listing for `dir`, or `None` while its background read is
+    /// still pending.
+    pub fn children(&self, dir: &Path) -> Option<&Rc<[TreeEntry]>> {
+        self.children.get(dir)
+    }
+
+    pub fn is_truncated(&self, dir: &Path) -> bool {
+        self.truncated.contains(dir)
+    }
+
+    /// Returns a new snapshot with one directory listing replaced. The old
+    /// snapshot stays intact for any in-flight render.
+    pub fn with_listing(&self, dir: PathBuf, listing: DirListing) -> Self {
+        let mut next = self.clone();
+        next.revision = self.revision.wrapping_add(1);
+        next.children
+            .insert(dir.clone(), Rc::from(listing.entries.into_boxed_slice()));
+        if listing.truncated {
+            next.truncated.insert(dir);
+        } else {
+            next.truncated.remove(&dir);
         }
-    }
-
-    pub fn refresh(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        self.cache.clear();
-        self.dirs.clear();
-    }
-
-    pub fn roots(&mut self) -> Vec<PathBuf> {
-        self.children(&self.root.clone())
-    }
-
-    pub fn children(&mut self, dir: &Path) -> Vec<PathBuf> {
-        if let Some(children) = self.cache.get(dir) {
-            return children.clone();
-        }
-        let mut children = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            self.cache.insert(dir.to_path_buf(), Vec::new());
-            return children;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !self.show_hidden && name.starts_with('.') {
-                continue;
-            }
-            if matches!(
-                name.as_ref(),
-                ".DS_Store" | ".git" | ".mygo" | "node_modules"
-            ) {
-                continue;
-            }
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            if is_dir {
-                self.dirs.insert(path.clone());
-            }
-            children.push(path);
-        }
-        children.sort_by(|a, b| {
-            let a_dir = self.dirs.contains(a);
-            let b_dir = self.dirs.contains(b);
-            b_dir.cmp(&a_dir).then_with(|| compare_names(a, b))
-        });
-        self.cache.insert(dir.to_path_buf(), children.clone());
-        children
-    }
-
-    pub fn is_dir(&self, path: &Path) -> bool {
-        self.dirs.contains(path) || path.is_dir()
+        next
     }
 }
 
@@ -177,24 +207,57 @@ mod tests {
         std::fs::write(dir.path().join("README.md"), "# hi").unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".hidden"), "x").unwrap();
-        let mut tree = Tree::new(dir.path(), false);
-        let roots = tree.roots();
-        let names: Vec<String> = roots
+        let roots = read_dir_entries(dir.path(), false);
+        let names: Vec<&str> = roots
+            .entries
             .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|entry| entry.name.as_ref())
             .collect();
         assert_eq!(names, vec!["src", "README.md"]);
-        assert!(tree.is_dir(&roots[0]));
-        let children = tree.children(&roots[0]);
-        assert_eq!(children.len(), 1);
-        tree.set_show_hidden(true);
-        let names: Vec<String> = tree
-            .roots()
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert!(names.contains(&".hidden".to_string()));
-        assert!(!names.contains(&".git".to_string()));
+        assert!(roots.entries[0].is_dir);
+        let tree = Tree::new(dir.path(), false).with_listing(dir.path().to_path_buf(), roots);
+        assert_eq!(tree.revision(), 1);
+        let listed = tree.children(dir.path()).expect("root listing");
+        let children = read_dir_entries(&listed[0].path, false);
+        assert_eq!(children.entries.len(), 1);
+        assert_eq!(children.entries[0].name.as_ref(), "main.rs");
+        let hidden = read_dir_entries(dir.path(), true);
+        assert!(
+            hidden
+                .entries
+                .iter()
+                .any(|entry| entry.name.as_ref() == ".hidden")
+        );
+        assert!(
+            !hidden
+                .entries
+                .iter()
+                .any(|entry| entry.name.as_ref() == ".git")
+        );
+    }
+
+    #[test]
+    fn listing_caps_large_directories_and_records_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..(MAX_TREE_DIR_ENTRIES + 8) {
+            std::fs::write(dir.path().join(format!("f{index:05}.txt")), "x").unwrap();
+        }
+        let listing = read_dir_entries(dir.path(), false);
+        assert!(listing.truncated);
+        assert_eq!(listing.entries.len(), MAX_TREE_DIR_ENTRIES);
+        let tree = Tree::new(dir.path(), false).with_listing(dir.path().to_path_buf(), listing);
+        assert!(tree.is_truncated(dir.path()));
+        let replacement = DirListing::default();
+        let next = tree.with_listing(dir.path().to_path_buf(), replacement);
+        assert_eq!(next.revision(), 2);
+        assert!(!next.is_truncated(dir.path()));
+        assert_eq!(next.children(dir.path()).map(|c| c.len()), Some(0));
+        // The previous snapshot remains usable while a refresh is in flight.
+        assert!(tree.is_truncated(dir.path()));
+        assert_eq!(
+            tree.children(dir.path()).map(|c| c.len()),
+            Some(MAX_TREE_DIR_ENTRIES)
+        );
     }
 }
 

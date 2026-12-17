@@ -128,6 +128,9 @@ const BOOKMARK_COLORS: u8 = 5;
 const MAX_INVERT_MARKS: usize = 5_000;
 const MAX_MARK_RESULTS: usize = 2_000;
 const MAX_SEQUENCE_LINES: usize = 10_000;
+/// Maximum flattened rows the workspace tree builds at once. Larger expanded
+/// trees end with a truncation row instead of stalling the UI.
+const MAX_TREE_VISIBLE_ROWS: usize = 20_000;
 
 /// Preferred monospace families for the editor, in order.
 const MONOSPACE_FAMILIES: &[&str] = &[
@@ -708,14 +711,52 @@ enum SearchScope {
 }
 
 #[derive(Clone)]
+enum TreeRowKind {
+    Entry {
+        siblings: Rc<[files::TreeEntry]>,
+        index: usize,
+    },
+    Placeholder(SharedString),
+}
+
+#[derive(Clone)]
 struct TreeRow {
-    path: PathBuf,
-    name: SharedString,
-    is_dir: bool,
+    kind: TreeRowKind,
     depth: usize,
     open: bool,
     selected: bool,
     renaming: Option<SharedString>,
+}
+
+impl TreeRow {
+    fn entry(&self) -> Option<&files::TreeEntry> {
+        match &self.kind {
+            TreeRowKind::Entry { siblings, index } => siblings.get(*index),
+            TreeRowKind::Placeholder(_) => None,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.entry().map(|entry| entry.path.as_path())
+    }
+
+    fn name(&self) -> SharedString {
+        match &self.kind {
+            TreeRowKind::Entry { siblings, index } => siblings
+                .get(*index)
+                .map(|entry| SharedString::from(entry.name.as_ref()))
+                .unwrap_or_default(),
+            TreeRowKind::Placeholder(text) => text.clone(),
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        self.entry().is_some_and(|entry| entry.is_dir)
+    }
+
+    fn is_placeholder(&self) -> bool {
+        matches!(self.kind, TreeRowKind::Placeholder(_))
+    }
 }
 
 struct ContextMenu {
@@ -2701,39 +2742,88 @@ impl CommandId {
 }
 
 fn collect_tree_rows(
-    tree: &mut files::Tree,
+    tree: &files::Tree,
     dir: &Path,
     depth: usize,
     open: &HashSet<PathBuf>,
     selection: &HashSet<PathBuf>,
     rename: Option<(&Path, &str)>,
     out: &mut Vec<TreeRow>,
-) {
+) -> bool {
     if depth > 16 {
-        return;
+        return false;
     }
-    for path in tree.children(dir) {
-        let is_dir = tree.is_dir(&path);
-        let expanded = is_dir && open.contains(&path);
+    let Some(entries) = tree.children(dir) else {
+        if depth == 0 || open.contains(dir) {
+            if out.len() >= MAX_TREE_VISIBLE_ROWS {
+                out.push(TreeRow {
+                    kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
+                    depth: 0,
+                    open: false,
+                    selected: false,
+                    renaming: None,
+                });
+                return true;
+            }
+            out.push(TreeRow {
+                kind: TreeRowKind::Placeholder("Loading…".into()),
+                depth: depth + usize::from(depth > 0),
+                open: false,
+                selected: false,
+                renaming: None,
+            });
+        }
+        return false;
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        if out.len() >= MAX_TREE_VISIBLE_ROWS {
+            out.push(TreeRow {
+                kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
+                depth,
+                open: false,
+                selected: false,
+                renaming: None,
+            });
+            return true;
+        }
+        let expanded = entry.is_dir && open.contains(&entry.path);
         out.push(TreeRow {
-            name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-                .into(),
-            path: path.clone(),
-            is_dir,
+            kind: TreeRowKind::Entry {
+                siblings: entries.clone(),
+                index,
+            },
             depth,
             open: expanded,
-            selected: selection.contains(&path),
+            selected: selection.contains(&entry.path),
             renaming: rename
-                .filter(|(renaming, _)| *renaming == path.as_path())
+                .filter(|(renaming, _)| *renaming == entry.path.as_path())
                 .map(|(_, value)| value.to_string().into()),
         });
-        if expanded {
-            collect_tree_rows(tree, &path, depth + 1, open, selection, rename, out);
+        if expanded && collect_tree_rows(tree, &entry.path, depth + 1, open, selection, rename, out)
+        {
+            return true;
         }
     }
+    if tree.is_truncated(dir) {
+        if out.len() >= MAX_TREE_VISIBLE_ROWS {
+            out.push(TreeRow {
+                kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
+                depth,
+                open: false,
+                selected: false,
+                renaming: None,
+            });
+            return true;
+        }
+        out.push(TreeRow {
+            kind: TreeRowKind::Placeholder("… more entries not shown".into()),
+            depth: depth + 1,
+            open: false,
+            selected: false,
+            renaming: None,
+        });
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -3044,6 +3134,36 @@ struct WorkspaceRowCache {
 }
 
 #[derive(Clone)]
+struct TabRowData {
+    index: usize,
+    doc: usize,
+    doc_id: u64,
+    name: SharedString,
+    dirty: bool,
+    transient: bool,
+    pinned: bool,
+    pane: PaneKind,
+}
+
+struct TabRowsCache {
+    key: u64,
+    rows: Rc<Vec<TabRowData>>,
+    pane_tabs: [Rc<Vec<TabBarItem>>; 4],
+}
+
+struct OpenDocsCache {
+    key: u64,
+    docs: Rc<Vec<(usize, SharedString, bool, bool)>>,
+}
+
+struct SearchProjectionCache {
+    key: u64,
+    rows: Rc<Vec<SearchListRow>>,
+    filter_label: Option<String>,
+    history: Rc<Vec<String>>,
+}
+
+#[derive(Clone)]
 struct CachedCommandList {
     commands: Rc<Vec<CommandId>>,
     shortcuts: Rc<Vec<String>>,
@@ -3071,8 +3191,8 @@ struct PreviewCache {
     remote_revision: u64,
     markdown: MarkdownString,
     ast: Rc<MarkdownAst>,
-    headings: Vec<(u8, String)>,
-    outline_blocks: Vec<usize>,
+    headings: Rc<Vec<(u8, String)>>,
+    outline_blocks: Rc<Vec<usize>>,
     block_count: usize,
 }
 
@@ -3106,6 +3226,358 @@ struct MarkdownBlockData {
     style: MarkdownStyle,
     theme: Arc<gpui_monaco::theme::Theme>,
     on_link: gpui_monaco::markdown::LinkHandler,
+}
+
+#[derive(Clone, PartialEq)]
+struct PreviewColors {
+    background: u32,
+    surface: u32,
+    surface_hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    dark: bool,
+}
+
+/// Immutable snapshot passed to the preview child view. Comparing `Rc`
+/// pointers keeps unchanged frames from rebuilding the Markdown tree.
+#[derive(Clone)]
+struct PreviewProps {
+    tab_id: u64,
+    cache: Rc<PreviewCache>,
+    style: MarkdownStyle,
+    style_key: String,
+    theme: Arc<gpui_monaco::theme::Theme>,
+    colors: PreviewColors,
+    stale: bool,
+    show_outline: bool,
+    use_list: bool,
+    list_state: ListState,
+    scroll: gpui::ScrollHandle,
+    mermaid_style: MermaidUiStyle,
+    mermaid_revision: u64,
+}
+
+impl PreviewProps {
+    fn same_as(&self, other: &Self) -> bool {
+        self.tab_id == other.tab_id
+            && Rc::ptr_eq(&self.cache, &other.cache)
+            && self.style_key == other.style_key
+            && Arc::ptr_eq(&self.theme, &other.theme)
+            && self.colors == other.colors
+            && self.stale == other.stale
+            && self.show_outline == other.show_outline
+            && self.use_list == other.use_list
+            && self.mermaid_revision == other.mermaid_revision
+            && self.mermaid_style.code_font == other.mermaid_style.code_font
+            && self.mermaid_style.font_size == other.mermaid_style.font_size
+            && self.mermaid_style.background == other.mermaid_style.background
+            && self.mermaid_style.surface == other.mermaid_style.surface
+    }
+}
+
+struct PreviewView {
+    app: WeakEntity<ZPad>,
+    props: Option<PreviewProps>,
+    outline_anchors: Rc<RefCell<Vec<gpui::ScrollAnchor>>>,
+    mermaid_cache: Rc<RefCell<mermaid::MermaidCache>>,
+    last_seen_mermaid: HashSet<u64>,
+}
+
+impl Render for PreviewView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_preview(window, cx)
+    }
+}
+
+impl PreviewView {
+    fn render_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(props) = self.props.clone() else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child("Rendering preview…")
+                .into_any_element();
+        };
+        let tab_id = props.tab_id;
+        let use_list = props.use_list;
+        let colors = props.colors.clone();
+        let outline_anchors = self.outline_anchors.clone();
+        let link_app = self.app.clone();
+        let link_anchors = outline_anchors.clone();
+        let link_headings = props.cache.headings.clone();
+        let link_blocks = props.cache.outline_blocks.clone();
+        let link_list = props.list_state.clone();
+        let link_use_list = use_list;
+        let on_link: gpui_monaco::markdown::LinkHandler =
+            Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
+                if let Some(fragment) = url.strip_prefix('#') {
+                    let fragment = urlencoding::decode(fragment)
+                        .map(|decoded| decoded.into_owned())
+                        .unwrap_or_else(|_| fragment.to_string())
+                        .to_ascii_lowercase();
+                    if let Some(index) = outline_index(link_headings.as_slice(), &fragment) {
+                        if let Some(anchor) = link_anchors.borrow().get(index).cloned() {
+                            anchor.scroll_to(window, cx);
+                        } else if link_use_list && let Some(block) = link_blocks.get(index).copied()
+                        {
+                            link_list.scroll_to(ListOffset {
+                                item_ix: block,
+                                offset_in_item: px(0.),
+                            });
+                        }
+                    }
+                    return true;
+                }
+                let url = url.to_string();
+                let _ = link_app.update(cx, |this, cx| {
+                    this.open_preview_link(&url, window, cx);
+                    cx.notify();
+                });
+                true
+            });
+        let mut outline_headings = props.cache.headings.clone();
+        let body_element: gpui::AnyElement;
+        if use_list {
+            let data = Rc::new(MarkdownBlockData {
+                markdown: props.cache.markdown.clone(),
+                ast: props.cache.ast.clone(),
+                style: props.style.clone(),
+                theme: props.theme.clone(),
+                on_link: on_link.clone(),
+            });
+            let item_data = data.clone();
+            let list_el = list(props.list_state.clone(), move |index, _window, cx| {
+                let block = item_data.ast.render_block_with_selection(
+                    index,
+                    &item_data.markdown,
+                    &item_data.style,
+                    item_data.theme.as_ref(),
+                    Some(item_data.on_link.clone()),
+                    None,
+                    cx,
+                );
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(820.))
+                            .min_w(px(0.))
+                            .px(px(32.))
+                            .pb(px(8.))
+                            .child(block.unwrap_or_else(|| div().into_any_element())),
+                    )
+                    .into_any_element()
+            })
+            .flex_1()
+            .min_h(px(0.))
+            .pt(px(24.))
+            .pb(px(16.));
+            body_element = div()
+                .id("markdown-preview")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(list_el)
+                .into_any_element();
+            *outline_anchors.borrow_mut() = Vec::new();
+        } else {
+            let mermaid_requests = Rc::new(RefCell::new(Vec::new()));
+            let mermaid_seen = Rc::new(RefCell::new(HashSet::new()));
+            let mermaid_renderer = mermaid_code_block_renderer(
+                self.mermaid_cache.clone(),
+                mermaid_requests.clone(),
+                mermaid_seen.clone(),
+                tab_id,
+                colors.dark,
+                props.mermaid_style.clone(),
+            );
+            let (body, anchors, headings) = render_markdown_ast_with_outline_and_code(
+                props.cache.ast.as_ref(),
+                &props.cache.markdown,
+                &props.style,
+                props.theme.as_ref(),
+                Some(on_link.clone()),
+                Some(mermaid_renderer),
+                props.scroll.clone(),
+                cx,
+            );
+            *outline_anchors.borrow_mut() = anchors;
+            outline_headings = Rc::new(headings);
+            let seen = std::mem::take(&mut *mermaid_seen.borrow_mut());
+            let requests = std::mem::take(&mut *mermaid_requests.borrow_mut());
+            if seen != self.last_seen_mermaid || !requests.is_empty() {
+                self.last_seen_mermaid = seen.clone();
+                let app = self.app.clone();
+                window.defer(cx, move |_window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.apply_preview_mermaid(tab_id, seen, requests, cx);
+                    });
+                });
+            }
+            let wheel_app = self.app.clone();
+            body_element = div()
+                .id("markdown-preview")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&props.scroll)
+                .on_scroll_wheel(move |event: &ScrollWheelEvent, _window, cx| {
+                    if event.modifiers.control {
+                        return;
+                    }
+                    let _ = wheel_app.update(cx, |this, cx| {
+                        this.sync_preview_scroll_to_editor(tab_id, cx);
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(820.))
+                        .min_w(px(0.))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .px(px(32.))
+                        .py(px(24.))
+                        .child(body),
+                )
+                .into_any_element();
+        }
+        let mut outer = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .bg(rgba(colors.background));
+        outer = outer.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .when(props.stale, |el| el.opacity(0.55))
+                .child(body_element),
+        );
+        let hover_button_app = self.app.clone();
+        let click_button_app = self.app.clone();
+        let outline_button = div()
+            .id("markdown-outline-button")
+            .absolute()
+            .top(px(10.))
+            .right(px(12.))
+            .h(px(24.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(rgba(colors.surface))
+            .border(px(1.))
+            .border_color(rgba(colors.border))
+            .text_size(px(11.))
+            .text_color(rgba(colors.text))
+            .cursor_pointer()
+            .on_hover(move |hovered, _, cx| {
+                let _ = hover_button_app.update(cx, |this, cx| {
+                    this.set_outline_hover(tab_id, true, *hovered, cx);
+                });
+            })
+            .on_click(move |_, _window, cx| {
+                let _ = click_button_app.update(cx, |this, cx| {
+                    if let Some(index) = this.tab_index_by_id(tab_id) {
+                        this.tabs[index].show_outline = !this.tabs[index].show_outline;
+                    }
+                    cx.notify();
+                });
+            })
+            .child("Outline");
+        outer = outer.child(outline_button);
+        if props.show_outline {
+            let hover_panel_app = self.app.clone();
+            let mut panel = div()
+                .id("markdown-outline-panel")
+                .on_hover(move |hovered, _, cx| {
+                    let _ = hover_panel_app.update(cx, |this, cx| {
+                        this.set_outline_hover(tab_id, false, *hovered, cx);
+                    });
+                })
+                .absolute()
+                .top(px(40.))
+                .right(px(12.))
+                .w(px(280.))
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .p(px(6.))
+                .rounded(px(10.))
+                .bg(rgba(colors.surface))
+                .border(px(1.))
+                .border_color(rgba(colors.border))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.));
+            if outline_headings.is_empty() {
+                panel = panel.child(
+                    div()
+                        .p(px(8.))
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child("No headings"),
+                );
+            }
+            for (index, (level, title)) in outline_headings.iter().cloned().enumerate() {
+                let row_app = self.app.clone();
+                let row_anchors = outline_anchors.clone();
+                let row_blocks = props.cache.outline_blocks.clone();
+                let row_list = props.list_state.clone();
+                panel = panel.child(
+                    div()
+                        .id(("outline-row", index))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6. + (level.saturating_sub(1)) as f32 * 10.))
+                        .pr(px(6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.text))
+                        .hover(move |style| style.bg(rgba(colors.surface_hover)))
+                        .on_click(move |_, window, cx| {
+                            if let Some(anchor) = row_anchors.borrow().get(index).cloned() {
+                                anchor.scroll_to(window, cx);
+                            } else if use_list && let Some(block) = row_blocks.get(index).copied() {
+                                row_list.scroll_to(ListOffset {
+                                    item_ix: block,
+                                    offset_in_item: px(0.),
+                                });
+                            }
+                            let _ = row_app.update(cx, |this, cx| {
+                                if let Some(tab_index) = this.tab_index_by_id(tab_id) {
+                                    this.tabs[tab_index].show_outline = false;
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(title),
+                );
+            }
+            outer = outer.child(panel);
+        }
+        outer.into_any_element()
+    }
 }
 
 #[derive(Clone)]
@@ -3362,6 +3834,169 @@ impl Render for OverlayHostView {
             .occlude()
             .child(content)
             .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+struct TabBarItem {
+    index: usize,
+    name: SharedString,
+    dirty: bool,
+    transient: bool,
+    pinned: bool,
+}
+
+#[derive(Clone)]
+struct TabBarProps {
+    pane: PaneKind,
+    tabs: Rc<Vec<TabBarItem>>,
+    active: Option<usize>,
+    show_close: bool,
+    scroll: gpui::ScrollHandle,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    accent: u32,
+    muted: u32,
+    text: u32,
+}
+
+impl TabBarProps {
+    fn same_as(&self, other: &Self) -> bool {
+        self.pane == other.pane
+            && Rc::ptr_eq(&self.tabs, &other.tabs)
+            && self.active == other.active
+            && self.show_close == other.show_close
+            && self.surface == other.surface
+            && self.hover == other.hover
+            && self.border == other.border
+            && self.accent == other.accent
+            && self.muted == other.muted
+            && self.text == other.text
+    }
+}
+
+struct TabBarView {
+    app: WeakEntity<ZPad>,
+    props: Option<TabBarProps>,
+}
+
+impl Render for TabBarView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.props {
+            Some(props) => tab_bar_view(props, self.app.clone()).into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SearchPanelProps {
+    rows: Rc<Vec<SearchListRow>>,
+    history: Rc<Vec<String>>,
+    query: String,
+    scope: SearchScope,
+    selected: usize,
+    filter_label: Option<String>,
+    include_filter: String,
+    exclude_filter: String,
+    case: bool,
+    word: bool,
+    regex: bool,
+    hex: bool,
+    preserve_case: bool,
+    busy: bool,
+    error: String,
+    truncated: bool,
+    skipped: usize,
+    scanned_files: usize,
+    matches: usize,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+}
+
+impl SearchPanelProps {
+    fn same_as(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.rows, &other.rows)
+            && Rc::ptr_eq(&self.history, &other.history)
+            && self.query == other.query
+            && self.scope == other.scope
+            && self.selected == other.selected
+            && self.filter_label == other.filter_label
+            && self.include_filter == other.include_filter
+            && self.exclude_filter == other.exclude_filter
+            && self.case == other.case
+            && self.word == other.word
+            && self.regex == other.regex
+            && self.hex == other.hex
+            && self.preserve_case == other.preserve_case
+            && self.busy == other.busy
+            && self.error == other.error
+            && self.truncated == other.truncated
+            && self.skipped == other.skipped
+            && self.scanned_files == other.scanned_files
+            && self.matches == other.matches
+            && self.surface == other.surface
+            && self.hover == other.hover
+            && self.border == other.border
+            && self.text == other.text
+            && self.muted == other.muted
+            && self.accent == other.accent
+    }
+}
+
+struct SearchPanelView {
+    app: WeakEntity<ZPad>,
+    props: Option<SearchPanelProps>,
+}
+
+impl Render for SearchPanelView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.props {
+            Some(props) => search_overlay_view(props, self.app.clone()).into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+struct DiffSnapshot {
+    compare: Rc<CompareState>,
+    diff: Option<Entity<DiffEditor>>,
+    hunks: Rc<Vec<history::DiffHunk>>,
+    picker: Option<u8>,
+    picker_items: Rc<Vec<DiffPickerCacheItem>>,
+    picker_loading: bool,
+    diff_loading: bool,
+    diff_error: Option<String>,
+    ignore_whitespace: bool,
+    ignore_case: bool,
+    ignore_blank_lines: bool,
+    hunk_list: ListState,
+    width: f32,
+    height: f32,
+    surface: u32,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+}
+
+struct DiffPanelView {
+    app: WeakEntity<ZPad>,
+    props: Option<Rc<DiffSnapshot>>,
+}
+
+impl Render for DiffPanelView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.props {
+            Some(snapshot) => diff_panel_view(snapshot, self.app.clone()).into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 }
 
@@ -3738,7 +4373,7 @@ struct SidebarProps {
     accent: u32,
     tab: SidebarTab,
     workspace: Option<PathBuf>,
-    open_docs: Vec<(usize, String, bool, bool)>,
+    open_docs: Rc<Vec<(usize, SharedString, bool, bool)>>,
     workspace_rows: Option<Rc<Vec<Rc<TreeRow>>>>,
     function_list: Option<(usize, Rc<Vec<Rc<FlatSymbolItem>>>)>,
     history_rows: Rc<Vec<Rc<HistoryRowView>>>,
@@ -3771,7 +4406,7 @@ impl SidebarProps {
             && self.accent == other.accent
             && self.tab == other.tab
             && self.workspace == other.workspace
-            && self.open_docs == other.open_docs
+            && Rc::ptr_eq(&self.open_docs, &other.open_docs)
             && workspace_same
             && function_same
             && Rc::ptr_eq(&self.history_rows, &other.history_rows)
@@ -4351,6 +4986,12 @@ struct ZPad {
     sidebar_tab: SidebarTab,
     workspace: Option<PathBuf>,
     workspace_tree: Option<files::Tree>,
+    /// Latest background directory read per path; stale completions are
+    /// discarded instead of overwriting a newer snapshot.
+    tree_tickets: HashMap<PathBuf, u64>,
+    tree_ticket_next: u64,
+    /// Bumped when the workspace root or visibility settings change.
+    tree_instance: u64,
     workspace_watcher: Option<RecommendedWatcher>,
     docs_watcher: Option<RecommendedWatcher>,
     docs_watch_paths: Vec<PathBuf>,
@@ -4365,6 +5006,10 @@ struct ZPad {
     status_bar_view: Entity<StatusBarView>,
     sidebar_view: Entity<SidebarView>,
     toolbar_view: Entity<ToolbarView>,
+    tab_bar_views: [Entity<TabBarView>; 4],
+    search_panel_view: Entity<SearchPanelView>,
+    diff_panel_view: Entity<DiffPanelView>,
+    diff_panel_cache: Option<(u64, Rc<DiffSnapshot>)>,
     overlay_host_view: Entity<OverlayHostView>,
     inline_rename: Option<InlineRename>,
     show_settings: bool,
@@ -4446,6 +5091,13 @@ struct ZPad {
     search_busy: bool,
     search_truncated: bool,
     search_skipped: usize,
+    search_scanned_files: usize,
+    search_matches: usize,
+    search_skipping_index: bool,
+    search_versions: Vec<(usize, u64)>,
+    search_rows_revision: u64,
+    search_flush_scheduled: bool,
+    search_projection_cache: Option<SearchProjectionCache>,
     search_collapsed: HashSet<String>,
     search_file_filter: Option<String>,
     search_include_filter: String,
@@ -4575,13 +5227,18 @@ struct ZPad {
     stats_cache: Option<StatsCache>,
     stats_pending: Option<(u64, usize)>,
     stats_generation: u64,
-    preview_cache: HashMap<u64, PreviewCache>,
+    status_cache: Option<(u64, String)>,
+    preview_cache: HashMap<u64, Rc<PreviewCache>>,
     preview_pending: HashMap<u64, PreviewPendingJob>,
     preview_generation: u64,
+    preview_views: HashMap<u64, Entity<PreviewView>>,
+    mermaid_revision: u64,
     /// Local preview images already prepared (or rejected) by the background
     /// resize step, so the render path never decodes a large image.
     prepared_images: HashMap<PathBuf, PreparedImage>,
     workspace_row_cache: Option<WorkspaceRowCache>,
+    tab_rows_cache: Option<TabRowsCache>,
+    open_docs_cache: Option<OpenDocsCache>,
     command_cache: Option<CommandCache>,
     /// Bumped when a remote image download finishes, so the cached preview
     /// picks up the local path.
@@ -4681,7 +5338,7 @@ impl ZPad {
             accent: 0,
             tab: SidebarTab::OpenFiles,
             workspace: None,
-            open_docs: Vec::new(),
+            open_docs: Rc::new(Vec::new()),
             workspace_rows: None,
             function_list: None,
             history_rows: Rc::new(Vec::new()),
@@ -4718,6 +5375,20 @@ impl ZPad {
         let toolbar_view = cx.new(move |_| ToolbarView {
             app: toolbar_app,
             props: toolbar_props,
+        });
+        let tab_bar_views = std::array::from_fn(|_| {
+            let app = app_weak.clone();
+            cx.new(move |_| TabBarView { app, props: None })
+        });
+        let search_panel_app = app_weak.clone();
+        let search_panel_view = cx.new(move |_| SearchPanelView {
+            app: search_panel_app,
+            props: None,
+        });
+        let diff_panel_app = app_weak.clone();
+        let diff_panel_view = cx.new(move |_| DiffPanelView {
+            app: diff_panel_app,
+            props: None,
         });
         let overlay_app = app_weak;
         let overlay_host_view = cx.new(move |_| OverlayHostView {
@@ -4772,6 +5443,9 @@ impl ZPad {
                 .map(PathBuf::from)
                 .filter(|path| path.is_dir()),
             workspace_tree: None,
+            tree_tickets: HashMap::new(),
+            tree_ticket_next: 0,
+            tree_instance: 0,
             workspace_watcher: None,
             docs_watcher: None,
             docs_watch_paths: Vec::new(),
@@ -4786,6 +5460,10 @@ impl ZPad {
             status_bar_view,
             sidebar_view,
             toolbar_view,
+            tab_bar_views,
+            search_panel_view,
+            diff_panel_view,
+            diff_panel_cache: None,
             overlay_host_view,
             inline_rename: None,
             show_settings: false,
@@ -4865,6 +5543,13 @@ impl ZPad {
             search_busy: false,
             search_truncated: false,
             search_skipped: 0,
+            search_scanned_files: 0,
+            search_matches: 0,
+            search_skipping_index: false,
+            search_versions: Vec::new(),
+            search_rows_revision: 0,
+            search_flush_scheduled: false,
+            search_projection_cache: None,
             search_collapsed: HashSet::new(),
             search_file_filter: None,
             search_include_filter: String::new(),
@@ -4971,11 +5656,16 @@ impl ZPad {
             stats_cache: None,
             stats_pending: None,
             stats_generation: 0,
+            status_cache: None,
             preview_cache: HashMap::new(),
             preview_pending: HashMap::new(),
             preview_generation: 0,
+            preview_views: HashMap::new(),
+            mermaid_revision: 0,
             prepared_images: HashMap::new(),
             workspace_row_cache: None,
+            tab_rows_cache: None,
+            open_docs_cache: None,
             command_cache: None,
             remote_image_revision: 0,
             close_after_save: None,
@@ -4994,9 +5684,8 @@ impl ZPad {
             window_state_persisted_at: Instant::now(),
         };
 
-        if let Some(root) = this.workspace.clone() {
-            this.workspace_tree = Some(files::Tree::new(root, this.settings.show_hidden));
-        }
+        let restored_root = this.workspace.clone();
+        this.set_workspace_root(restored_root, cx);
         this.watch_workspace(cx);
         if restore_session {
             let missing_names = this.restore_session_tabs(&restored, true, window, cx);
@@ -5208,6 +5897,86 @@ impl ZPad {
                 .map(|selection| selection.head.to_monaco());
         }
         None
+    }
+
+    fn active_status_key(&self, cx: &App) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.active.hash(&mut hasher);
+        self.focused_pane.index().hash(&mut hasher);
+        self.block_mode.hash(&mut hasher);
+        if let Some(doc) = self.active_doc() {
+            doc.id.hash(&mut hasher);
+            doc.display_name.hash(&mut hasher);
+            doc.path.hash(&mut hasher);
+            doc.encoding.id().hash(&mut hasher);
+            doc.size.hash(&mut hasher);
+            doc.line_count.hash(&mut hasher);
+            doc.saved_version.hash(&mut hasher);
+            doc.draft_dirty.hash(&mut hasher);
+            doc.is_pending().hash(&mut hasher);
+            doc.deferred.hash(&mut hasher);
+            if let Some(large) = doc.large() {
+                large.source.eol().hash(&mut hasher);
+                large.source.known_line_count().hash(&mut hasher);
+                large.source.version().hash(&mut hasher);
+                large.indexing.hash(&mut hasher);
+                large.index_error.hash(&mut hasher);
+            }
+            if let Some(qem) = doc.qem() {
+                let qem = qem.borrow();
+                qem.encoding_label().hash(&mut hasher);
+                qem.row_count().hash(&mut hasher);
+                qem.is_dirty().hash(&mut hasher);
+                qem.is_indexing().hash(&mut hasher);
+            }
+            if let Some(hex) = doc.hex() {
+                hex.size.hash(&mut hasher);
+                hex.cursor.hash(&mut hasher);
+                hex.dirty.hash(&mut hasher);
+            }
+            if let Some(model) = doc.model() {
+                let model = model.read(cx);
+                model.version().hash(&mut hasher);
+                match model.line_ending() {
+                    gpui_monaco::text::LineEnding::Lf => 0u8,
+                    gpui_monaco::text::LineEnding::Crlf => 1,
+                    gpui_monaco::text::LineEnding::Cr => 2,
+                }
+                .hash(&mut hasher);
+                model.buffer().len().hash(&mut hasher);
+                model.buffer().line_count().hash(&mut hasher);
+            }
+        }
+        if let Some(editor) = self.active_editor() {
+            let selections = editor.read(cx).selections();
+            selections
+                .iter()
+                .filter(|selection| !selection.is_empty())
+                .count()
+                .hash(&mut hasher);
+            if self.block_mode {
+                for selection in selections {
+                    selection.start().row.hash(&mut hasher);
+                    selection.start().column.hash(&mut hasher);
+                    selection.end().row.hash(&mut hasher);
+                    selection.end().column.hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    fn cached_active_status(&mut self, cx: &App) -> String {
+        let key = self.active_status_key(cx);
+        if let Some((cached_key, text)) = self.status_cache.as_ref()
+            && *cached_key == key
+        {
+            return text.clone();
+        }
+        let text = self.active_status(cx);
+        self.status_cache = Some((key, text.clone()));
+        text
     }
 
     fn active_status(&self, cx: &App) -> String {
@@ -7992,9 +8761,9 @@ impl ZPad {
 
     fn open_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.workspace = Some(path.clone());
-        self.workspace_tree = Some(files::Tree::new(path.clone(), self.settings.show_hidden));
-        self.watch_workspace(cx);
         self.open_folders.clear();
+        self.set_workspace_root(Some(path.clone()), cx);
+        self.watch_workspace(cx);
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Workspace;
         self.settings.sidebar_open = true;
@@ -9610,8 +10379,7 @@ impl ZPad {
         // about to move.
         self.stop_search();
         self.search_busy = false;
-        self.search_rows.clear();
-        self.search_sel = 0;
+        self.reset_search_results();
         self.show_diff = false;
         self.diff = None;
         self.diff_a = None;
@@ -10006,6 +10774,7 @@ impl ZPad {
         let removed = self.tabs.remove(index);
         self.preview_cache.remove(&removed.id);
         self.preview_pending.remove(&removed.id);
+        self.preview_views.remove(&removed.id);
         let removed_editor = removed.editor.as_ref().map(|editor| editor.entity_id());
         if let Some(editor_id) = removed_editor {
             let still_used = self.tabs.iter().any(|tab| {
@@ -11175,8 +11944,8 @@ impl ZPad {
     fn set_show_hidden(&mut self, value: bool, cx: &mut Context<Self>) {
         self.settings.show_hidden = value;
         if let Some(root) = self.workspace.clone() {
-            self.workspace_tree = Some(files::Tree::new(root, value));
             self.open_folders.clear();
+            self.set_workspace_root(Some(root), cx);
         }
         self.editor_preferences_changed(cx);
     }
@@ -12885,6 +13654,232 @@ impl ZPad {
         cx.notify();
     }
 
+    fn tabs_cache_key(&self, cx: &App) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.tabs.len().hash(&mut hasher);
+        for tab in &self.tabs {
+            tab.id.hash(&mut hasher);
+            tab.doc.hash(&mut hasher);
+            tab.pane.index().hash(&mut hasher);
+            tab.pinned.hash(&mut hasher);
+            tab.transient.hash(&mut hasher);
+            let Some(doc) = self.docs.get(tab.doc) else {
+                continue;
+            };
+            doc.id.hash(&mut hasher);
+            doc.display_name.hash(&mut hasher);
+            doc.path.hash(&mut hasher);
+            doc.saved_version.hash(&mut hasher);
+            doc.draft_dirty.hash(&mut hasher);
+            doc.size.hash(&mut hasher);
+            doc.line_count.hash(&mut hasher);
+            doc.is_pending().hash(&mut hasher);
+            doc.deferred.hash(&mut hasher);
+            doc.large.is_some().hash(&mut hasher);
+            doc.qem.is_some().hash(&mut hasher);
+            doc.qem
+                .as_ref()
+                .map(|qem| qem.borrow().is_dirty())
+                .hash(&mut hasher);
+            doc.hex
+                .as_ref()
+                .map(|hex| (hex.dirty, hex.size, hex.cursor))
+                .hash(&mut hasher);
+            doc.model()
+                .map(|model| model.read(cx).version())
+                .hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn cached_tab_rows(&mut self, cx: &App) -> (Rc<Vec<TabRowData>>, [Rc<Vec<TabBarItem>>; 4]) {
+        let key = self.tabs_cache_key(cx);
+        if let Some(cache) = self.tab_rows_cache.as_ref()
+            && cache.key == key
+        {
+            return (cache.rows.clone(), cache.pane_tabs.clone());
+        }
+        let rows: Vec<TabRowData> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let doc = self.docs.get(tab.doc)?;
+                Some(TabRowData {
+                    index,
+                    doc: tab.doc,
+                    doc_id: doc.id,
+                    name: SharedString::from(self.doc_name(doc)),
+                    dirty: self.doc_is_dirty(doc, cx),
+                    transient: tab.transient,
+                    pinned: tab.pinned,
+                    pane: tab.pane,
+                })
+            })
+            .collect();
+        let mut pane_items: [Vec<TabBarItem>; 4] = std::array::from_fn(|_| Vec::new());
+        for row in &rows {
+            pane_items[row.pane.index()].push(TabBarItem {
+                index: row.index,
+                name: row.name.clone(),
+                dirty: row.dirty,
+                transient: row.transient,
+                pinned: row.pinned,
+            });
+        }
+        let rows = Rc::new(rows);
+        let pane_tabs = pane_items.map(Rc::new);
+        self.tab_rows_cache = Some(TabRowsCache {
+            key,
+            rows: rows.clone(),
+            pane_tabs: pane_tabs.clone(),
+        });
+        (rows, pane_tabs)
+    }
+
+    fn cached_open_docs(
+        &mut self,
+        tabs_key: u64,
+        rows: &Rc<Vec<TabRowData>>,
+        active_doc_id: Option<u64>,
+    ) -> Rc<Vec<(usize, SharedString, bool, bool)>> {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tabs_key.hash(&mut hasher);
+        self.focused_pane.index().hash(&mut hasher);
+        active_doc_id.hash(&mut hasher);
+        for pane in self.layout.leaf_panes() {
+            pane.index().hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if let Some(cache) = self.open_docs_cache.as_ref()
+            && cache.key == key
+        {
+            return cache.docs.clone();
+        }
+        let mut pane_order = self.layout.leaf_panes();
+        if let Some(pos) = pane_order
+            .iter()
+            .position(|pane| *pane == self.focused_pane)
+        {
+            let focused = pane_order.remove(pos);
+            pane_order.insert(0, focused);
+        }
+        let mut open_docs = Vec::new();
+        let mut seen = HashSet::new();
+        for pane in pane_order {
+            for row in rows.iter().filter(|row| row.pane == pane) {
+                if !seen.insert(row.doc) {
+                    continue;
+                }
+                let is_active = active_doc_id == Some(row.doc_id);
+                open_docs.push((row.doc, row.name.clone(), row.dirty, is_active));
+            }
+        }
+        let docs = Rc::new(open_docs);
+        self.open_docs_cache = Some(OpenDocsCache {
+            key,
+            docs: docs.clone(),
+        });
+        docs
+    }
+
+    fn search_projection_key(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.search_rows_revision.hash(&mut hasher);
+        self.search_file_filter.hash(&mut hasher);
+        let mut collapsed: Vec<&str> = self.search_collapsed.iter().map(String::as_str).collect();
+        collapsed.sort_unstable();
+        collapsed.hash(&mut hasher);
+        self.workspace.hash(&mut hasher);
+        for doc in &self.docs {
+            doc.id.hash(&mut hasher);
+            doc.display_name.hash(&mut hasher);
+            doc.path.hash(&mut hasher);
+        }
+        self.settings.search_history.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn cached_search_projection(
+        &mut self,
+    ) -> (Rc<Vec<SearchListRow>>, Option<String>, Rc<Vec<String>>) {
+        let key = self.search_projection_key();
+        if let Some(cache) = self.search_projection_cache.as_ref()
+            && cache.key == key
+        {
+            return (
+                cache.rows.clone(),
+                cache.filter_label.clone(),
+                cache.history.clone(),
+            );
+        }
+        let mut rows = Vec::new();
+        let mut collapsed_now = false;
+        let mut filter_label = None;
+        for (index, row) in self.search_rows.iter().enumerate() {
+            let key = Self::search_target_key(&row.target);
+            let shown = self
+                .search_file_filter
+                .as_deref()
+                .is_none_or(|filter| filter == key);
+            let name = self.search_target_name(&row.target);
+            match &row.hit {
+                Some(hit) => {
+                    if shown && !collapsed_now {
+                        rows.push(SearchListRow {
+                            target: row.target.clone(),
+                            key,
+                            index,
+                            name,
+                            line: hit.line,
+                            column: hit.column,
+                            preview: row.preview.clone(),
+                            start: hit.start,
+                            end: hit.end,
+                            count: 0,
+                            header: false,
+                            collapsed: false,
+                        });
+                    }
+                }
+                None => {
+                    collapsed_now = shown && self.search_collapsed.contains(&key);
+                    if shown {
+                        if self.search_file_filter.as_deref() == Some(key.as_str()) {
+                            filter_label = Some(name.clone());
+                        }
+                        rows.push(SearchListRow {
+                            target: row.target.clone(),
+                            key,
+                            index,
+                            name,
+                            line: 0,
+                            column: 0,
+                            preview: String::new(),
+                            start: 0,
+                            end: 0,
+                            count: row.count,
+                            header: true,
+                            collapsed: collapsed_now,
+                        });
+                    }
+                }
+            }
+        }
+        let rows = Rc::new(rows);
+        let history = Rc::new(self.settings.search_history.clone());
+        self.search_projection_cache = Some(SearchProjectionCache {
+            key,
+            rows: rows.clone(),
+            filter_label: filter_label.clone(),
+            history: history.clone(),
+        });
+        (rows, filter_label, history)
+    }
+
     /// Flattens the workspace tree into the sidebar's rows, reusing the last
     /// result while the listing, filter, expansion, selection and rename are
     /// unchanged. This is the largest per-frame allocation in the shell.
@@ -12892,7 +13887,7 @@ impl ZPad {
         &mut self,
         rename: Option<&(PathBuf, String)>,
     ) -> Rc<Vec<Rc<TreeRow>>> {
-        let Some(tree) = self.workspace_tree.as_mut() else {
+        let Some(tree) = self.workspace_tree.as_ref() else {
             return Rc::new(Vec::new());
         };
         let revision = tree.revision();
@@ -12927,8 +13922,10 @@ impl ZPad {
                 };
                 let matching: Vec<PathBuf> = rows
                     .iter()
-                    .filter(|row| !row.is_dir && matches(&row.name))
-                    .map(|row| row.path.clone())
+                    .filter_map(|row| {
+                        let entry = row.entry()?;
+                        (!entry.is_dir && matches(entry.name.as_ref())).then(|| entry.path.clone())
+                    })
                     .collect();
                 let mut keep_dirs = HashSet::new();
                 for path in &matching {
@@ -12943,10 +13940,13 @@ impl ZPad {
                 }
                 let matching: HashSet<PathBuf> = matching.into_iter().collect();
                 rows.retain(|row| {
-                    if row.is_dir {
-                        keep_dirs.contains(&row.path)
+                    let Some(entry) = row.entry() else {
+                        return false;
+                    };
+                    if entry.is_dir {
+                        keep_dirs.contains(&entry.path)
                     } else {
-                        matching.contains(&row.path)
+                        matching.contains(&entry.path)
                     }
                 });
             }
@@ -13174,8 +14174,7 @@ impl ZPad {
             }
             CommandId::SearchHistory => {
                 self.search_query.clear();
-                self.search_rows.clear();
-                self.search_sel = 0;
+                self.reset_search_results();
                 self.status.clear();
                 self.open_search_panel(cx);
             }
@@ -13964,8 +14963,8 @@ impl ZPad {
                     .open(&path)
                 {
                     Ok(_) => {
-                        self.expand_folder(dir.clone(), cx);
-                        self.refresh_workspace(cx);
+                        self.open_folders.insert(dir.clone());
+                        self.refresh_tree_dirs(std::iter::once(dir.clone()), cx);
                         self.open_path(path, window, cx);
                         Ok(())
                     }
@@ -13976,8 +14975,8 @@ impl ZPad {
                 let path = dir.join(&name);
                 match std::fs::create_dir(&path) {
                     Ok(()) => {
-                        self.expand_folder(dir.clone(), cx);
-                        self.refresh_workspace(cx);
+                        self.open_folders.insert(dir.clone());
+                        self.refresh_tree_dirs(std::iter::once(dir.clone()), cx);
                         Ok(())
                     }
                     Err(err) => Err(err.to_string()),
@@ -15362,14 +16361,121 @@ impl ZPad {
         cx.notify();
     }
 
-    fn expand_folder(&mut self, dir: PathBuf, _cx: &mut Context<Self>) {
-        self.open_folders.insert(dir);
+    fn toggle_tree_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.open_folders.remove(path) {
+            self.open_folders.insert(path.to_path_buf());
+        }
+        self.ensure_tree_loads(cx);
+        cx.notify();
+    }
+
+    /// Replaces the workspace snapshot and invalidates any directory read
+    /// still in flight for the previous workspace.
+    fn set_workspace_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.tree_instance = self.tree_instance.wrapping_add(1);
+        self.tree_tickets.clear();
+        self.workspace_row_cache = None;
+        self.workspace_tree = root
+            .as_ref()
+            .map(|root| files::Tree::new(root.clone(), self.settings.show_hidden));
+        if let Some(root) = root {
+            self.request_tree_dir(root, cx);
+        }
+    }
+
+    fn request_tree_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.workspace_tree.is_none() {
+            return;
+        }
+        self.tree_ticket_next = self.tree_ticket_next.wrapping_add(1);
+        let ticket = self.tree_ticket_next;
+        self.tree_tickets.insert(dir.clone(), ticket);
+        let instance = self.tree_instance;
+        let show_hidden = self.settings.show_hidden;
+        let work_dir = dir.clone();
+        let rx = tasks::submit(tasks::TaskLane::Blocking, move || {
+            files::read_dir_entries(&work_dir, show_hidden)
+        });
+        cx.spawn(async move |this, cx| {
+            let listing = rx.recv().await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.tree_instance != instance || this.tree_tickets.get(&dir) != Some(&ticket) {
+                    return;
+                }
+                this.tree_tickets.remove(&dir);
+                if let Some(tree) = this.workspace_tree.take() {
+                    this.workspace_tree = Some(tree.with_listing(dir, listing));
+                    this.workspace_row_cache = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads every expanded folder whose listing has not arrived yet.
+    fn ensure_tree_loads(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(tree) = self.workspace_tree.as_ref() else {
+            return;
+        };
+        let mut candidates = Vec::with_capacity(self.open_folders.len() + 1);
+        candidates.push(root);
+        candidates.extend(self.open_folders.iter().cloned());
+        candidates.sort();
+        candidates.dedup();
+        let mut wanted = Vec::new();
+        for dir in candidates {
+            if tree.children(&dir).is_none() && !self.tree_tickets.contains_key(&dir) {
+                wanted.push(dir);
+            }
+        }
+        for dir in wanted {
+            self.request_tree_dir(dir, cx);
+        }
+    }
+
+    /// Re-reads the given directories off the UI thread. The old listings
+    /// stay visible until each replacement arrives.
+    fn refresh_tree_dirs(
+        &mut self,
+        dirs: impl IntoIterator<Item = PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        if self.workspace_tree.is_none() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut wanted = Vec::new();
+        for dir in dirs {
+            if dir != root && !dir.starts_with(&root) {
+                continue;
+            }
+            if dir != root && !self.open_folders.contains(&dir) {
+                continue;
+            }
+            if seen.insert(dir.clone()) {
+                wanted.push(dir);
+            }
+        }
+        for dir in wanted {
+            self.request_tree_dir(dir, cx);
+        }
     }
 
     fn refresh_workspace(&mut self, cx: &mut Context<Self>) {
-        if let Some(tree) = self.workspace_tree.as_mut() {
-            tree.refresh();
-        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let mut dirs = Vec::with_capacity(self.open_folders.len() + 1);
+        dirs.push(root);
+        dirs.extend(self.open_folders.iter().cloned());
+        self.refresh_tree_dirs(dirs, cx);
         cx.notify();
     }
 
@@ -15378,11 +16484,14 @@ impl ZPad {
         let Some(root) = self.workspace.clone() else {
             return;
         };
-        let (tx, rx) = async_channel::bounded(8);
+        let (tx, rx) = async_channel::bounded::<Vec<PathBuf>>(64);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let overflow_tx = overflow.clone();
         let Ok(mut watcher) =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok() {
-                    let _ = tx.try_send(());
+                let paths = event.map(|event| event.paths).unwrap_or_default();
+                if tx.try_send(paths).is_err() {
+                    overflow_tx.store(true, Ordering::Relaxed);
                 }
             })
         else {
@@ -15397,10 +16506,27 @@ impl ZPad {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
-                while rx.try_recv().is_ok() {}
+                let mut dirs = Vec::new();
+                let mut refresh_all = overflow.swap(false, Ordering::Relaxed);
+                while let Ok(paths) = rx.try_recv() {
+                    if paths.is_empty() {
+                        refresh_all = true;
+                        continue;
+                    }
+                    for path in paths {
+                        if let Some(parent) = path.parent() {
+                            dirs.push(parent.to_path_buf());
+                        }
+                    }
+                }
+                if overflow.swap(false, Ordering::Relaxed) {
+                    refresh_all = true;
+                }
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(tree) = this.workspace_tree.as_mut() {
-                        tree.refresh();
+                    if refresh_all {
+                        this.refresh_workspace(cx);
+                    } else {
+                        this.refresh_tree_dirs(dirs, cx);
                     }
                     cx.notify();
                 });
@@ -15411,7 +16537,10 @@ impl ZPad {
 
     fn close_workspace(&mut self, cx: &mut Context<Self>) {
         self.workspace = None;
+        self.tree_instance = self.tree_instance.wrapping_add(1);
+        self.tree_tickets.clear();
         self.workspace_tree = None;
+        self.workspace_row_cache = None;
         self.workspace_watcher = None;
         self.open_folders.clear();
         self.sidebar_tab = SidebarTab::OpenFiles;
@@ -15442,6 +16571,7 @@ impl ZPad {
             self.open_folders.insert(dir.to_path_buf());
             parent = dir.parent();
         }
+        self.ensure_tree_loads(cx);
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Workspace;
         self.settings.sidebar_open = true;
@@ -15529,6 +16659,7 @@ impl ZPad {
         let paths = Self::top_level_paths(paths);
         let mut duplicated = 0usize;
         let mut failed = 0usize;
+        let mut affected = Vec::new();
         for from in paths {
             if std::fs::symlink_metadata(&from).is_err() {
                 failed += 1;
@@ -15536,13 +16667,16 @@ impl ZPad {
             }
             let dest = files::duplicate_destination(&from);
             match files::copy_path(&from, &dest) {
-                Ok(()) => duplicated += 1,
+                Ok(()) => {
+                    duplicated += 1;
+                    if let Some(parent) = from.parent() {
+                        affected.push(parent.to_path_buf());
+                    }
+                }
                 Err(_) => failed += 1,
             }
         }
-        if let Some(tree) = self.workspace_tree.as_mut() {
-            tree.refresh();
-        }
+        self.refresh_tree_dirs(affected, cx);
         self.status = if failed == 0 {
             format!(
                 "Duplicated {duplicated} item{}",
@@ -15569,6 +16703,7 @@ impl ZPad {
         let mut completed = 0usize;
         let mut failed = 0usize;
         let mut remaining = Vec::new();
+        let mut affected = vec![dir.clone()];
         for from in paths {
             let Some(name) = from.file_name() else {
                 failed += 1;
@@ -15606,6 +16741,9 @@ impl ZPad {
                 match moved {
                     Ok(()) => {
                         self.rebase_open_documents(&from, &target, cx);
+                        if let Some(parent) = from.parent() {
+                            affected.push(parent.to_path_buf());
+                        }
                         completed += 1;
                     }
                     Err(_) => {
@@ -15635,10 +16773,8 @@ impl ZPad {
                 });
             }
         }
-        if let Some(tree) = self.workspace_tree.as_mut() {
-            tree.refresh();
-        }
         self.open_folders.insert(dir);
+        self.refresh_tree_dirs(affected, cx);
         self.status = if failed == 0 {
             format!(
                 "{} {completed} item{}",
@@ -15661,6 +16797,7 @@ impl ZPad {
         let selected: HashSet<PathBuf> = paths.iter().cloned().collect();
         let mut moved = 0usize;
         let mut failed = 0usize;
+        let mut affected = vec![to_dir.clone()];
         for from in paths {
             // Moving a selected folder already moves everything below it.
             if selected
@@ -15688,15 +16825,16 @@ impl ZPad {
             match std::fs::rename(&from, &target) {
                 Ok(()) => {
                     self.rebase_open_documents(&from, &target, cx);
+                    if let Some(parent) = from.parent() {
+                        affected.push(parent.to_path_buf());
+                    }
                     moved += 1;
                 }
                 Err(_) => failed += 1,
             }
         }
-        if let Some(tree) = self.workspace_tree.as_mut() {
-            tree.refresh();
-        }
         self.open_folders.insert(to_dir.clone());
+        self.refresh_tree_dirs(affected, cx);
         self.tree_selection.clear();
         self.tree_anchor = None;
         self.status = if failed == 0 {
@@ -15737,6 +16875,11 @@ impl ZPad {
         for path in &deleted {
             self.close_tabs_within(path, cx);
         }
+        let affected: Vec<PathBuf> = deleted
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        self.refresh_tree_dirs(affected, cx);
         self.tree_selection.clear();
         self.tree_anchor = None;
         self.status = if failed == 0 {
@@ -15748,9 +16891,6 @@ impl ZPad {
         } else {
             format!("Moved {} to trash, {failed} failed", deleted.len())
         };
-        if let Some(tree) = self.workspace_tree.as_mut() {
-            tree.refresh();
-        }
         self.save_session(cx);
         cx.notify();
     }
@@ -15803,13 +16943,18 @@ impl ZPad {
         match std::fs::rename(&form.path, &new) {
             Ok(()) => {
                 self.rebase_open_documents(&form.path, &new, cx);
+                let mut affected = Vec::new();
+                if let Some(parent) = form.path.parent() {
+                    affected.push(parent.to_path_buf());
+                }
+                if let Some(parent) = new.parent() {
+                    affected.push(parent.to_path_buf());
+                }
                 self.tree_selection.clear();
                 self.tree_selection.insert(new.clone());
                 self.tree_anchor = Some(new);
                 self.status = "Renamed".into();
-                if let Some(tree) = self.workspace_tree.as_mut() {
-                    tree.refresh();
-                }
+                self.refresh_tree_dirs(affected, cx);
                 self.save_session(cx);
             }
             Err(err) => {
@@ -18818,15 +19963,21 @@ impl ZPad {
                         remote_revision,
                         markdown: parsed.markdown,
                         ast: Rc::new(parsed.ast),
-                        headings: parsed.headings,
-                        outline_blocks: parsed.outline_blocks,
+                        headings: Rc::new(parsed.headings),
+                        outline_blocks: Rc::new(parsed.outline_blocks),
                         block_count,
-                    },
+                    }
+                    .into(),
                 );
                 let (outline, outline_blocks) = this
                     .preview_cache
                     .get(&tab_id)
-                    .map(|cache| (cache.headings.clone(), cache.outline_blocks.clone()))
+                    .map(|cache| {
+                        (
+                            cache.headings.as_ref().clone(),
+                            cache.outline_blocks.as_ref().clone(),
+                        )
+                    })
                     .unwrap_or_default();
                 if let Some(tab) = this.tabs.get_mut(tab_index) {
                     let old_count = tab.markdown_list.item_count();
@@ -18907,6 +20058,7 @@ impl ZPad {
             for key in stale {
                 self.mermaid_cache.borrow_mut().discard(key);
             }
+            self.mermaid_revision = self.mermaid_revision.wrapping_add(1);
             // A split preview may have been showing the discarded pending
             // entry; render once more so it can enqueue its own job.
             cx.notify();
@@ -18944,11 +20096,28 @@ impl ZPad {
                 let _ = this.update(cx, |this, cx| {
                     this.mermaid_inflight = this.mermaid_inflight.saturating_sub(1);
                     this.mermaid_cache.borrow_mut().insert_result(key, result);
+                    this.mermaid_revision = this.mermaid_revision.wrapping_add(1);
                     this.pump_mermaid(cx);
                     cx.notify();
                 });
             })
             .detach();
+        }
+    }
+
+    fn apply_preview_mermaid(
+        &mut self,
+        tab_id: u64,
+        seen: HashSet<u64>,
+        requests: Vec<mermaid::MermaidJob>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview_views.contains_key(&tab_id) {
+            return;
+        }
+        self.prune_mermaid_queue(tab_id, &seen, cx);
+        for job in requests {
+            self.ensure_mermaid(job, cx);
         }
     }
 
@@ -18961,13 +20130,18 @@ impl ZPad {
         tab_index: usize,
         t: &zpad_theme::Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::AnyElement {
         let Some(tab_id) = self.tabs.get(tab_index).map(|tab| tab.id) else {
             return div().into_any_element();
         };
-        let (doc_index, pinned_outline, scroll) = {
+        let (doc_index, pinned_outline, scroll, list_state) = {
             let tab = &self.tabs[tab_index];
-            (tab.doc, tab.show_outline, tab.preview_scroll.clone())
+            (
+                tab.doc,
+                tab.show_outline,
+                tab.preview_scroll.clone(),
+                tab.markdown_list.clone(),
+            )
         };
         let (doc_id, version, doc_dir, model) = {
             let doc = &self.docs[doc_index];
@@ -18990,12 +20164,13 @@ impl ZPad {
         let theme_id = zpad_theme::resolve(&self.settings.theme, self.dark)
             .id
             .clone();
+        let code_font: SharedString = editor_font_family(&self.settings).into();
         let style = MarkdownStyle {
             foreground: gpui::Hsla::from(rgba(t.text)),
             link: gpui::Hsla::from(rgba(t.accent)),
             code_background: gpui::Hsla::from(rgba(t.surface_hover)),
             code_corner_radius: px(3.),
-            code_font: editor_font_family(&self.settings).into(),
+            code_font: code_font.clone(),
             font_size: px(self.settings.font_size + 2.),
             line_height: 1.6,
             separator: gpui::Hsla::from(rgba(t.border)),
@@ -19017,7 +20192,8 @@ impl ZPad {
         let stale = !fresh;
         let Some(cache) = self
             .preview_cache
-            .remove(&tab_id)
+            .get(&tab_id)
+            .cloned()
             .filter(|cache| cache.doc_id == doc_id)
         else {
             return div()
@@ -19037,27 +20213,10 @@ impl ZPad {
         let theme = gpui_monaco::theme::theme_named(cx, &theme_id).unwrap_or_else(|| {
             gpui_monaco::theme::theme_named(cx, "vs-dark").expect("vs-dark is built in")
         });
-        let view = cx.entity();
-        let on_link: gpui_monaco::markdown::LinkHandler =
-            std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
-                let url = url.to_string();
-                view.update(cx, |this, cx| {
-                    this.open_preview_link(&url, window, cx);
-                    cx.notify();
-                });
-                true
-            });
         let block_count = cache.block_count;
         let has_mermaid = markdown_has_mermaid_syntax(&cache.markdown.value);
         let use_list = !has_mermaid && block_count > MARKDOWN_VIRTUALIZE_BLOCKS;
-        let headings_for_outline;
-        let body_element: AnyElement;
         if use_list {
-            headings_for_outline = cache.headings.clone();
-            let markdown_string = cache.markdown.clone();
-            let ast = cache.ast.clone();
-            let outline_blocks = cache.outline_blocks.clone();
-            self.preview_cache.insert(tab_id, cache);
             let view_weak = cx.entity().downgrade();
             if let Some(tab) = self.tabs.get_mut(tab_index) {
                 let old_count = tab.markdown_list.item_count();
@@ -19072,9 +20231,6 @@ impl ZPad {
                     tab.markdown_list.remeasure();
                     tab.markdown_style_key = style_key.clone();
                 }
-                tab.outline = headings_for_outline.clone();
-                tab.outline_blocks = outline_blocks;
-                tab.outline_anchors.clear();
                 tab.markdown_list_active = true;
                 if tab.markdown_handler_blocks != block_count {
                     let handler_view = view_weak.clone();
@@ -19113,271 +20269,101 @@ impl ZPad {
                     });
                 }
             }
-            let list_state = self.tabs[tab_index].markdown_list.clone();
-            let data = Rc::new(MarkdownBlockData {
-                markdown: markdown_string,
-                ast,
-                style: style.clone(),
-                theme: theme.clone(),
-                on_link,
-            });
-            let item_data = data.clone();
-            let list_el = list(list_state, move |index, _window, cx| {
-                let block = item_data.ast.render_block_with_selection(
-                    index,
-                    &item_data.markdown,
-                    &item_data.style,
-                    &item_data.theme,
-                    Some(item_data.on_link.clone()),
-                    None,
-                    cx,
-                );
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(820.))
-                            .min_w(px(0.))
-                            .px(px(32.))
-                            .pb(px(8.))
-                            .child(block.unwrap_or_else(|| div().into_any_element())),
-                    )
-                    .into_any_element()
-            })
-            .flex_1()
-            .min_h(px(0.))
-            .pt(px(24.))
-            .pb(px(16.));
-            body_element = div()
-                .id("markdown-preview")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .child(list_el)
-                .into_any_element();
+        } else if let Some(tab) = self.tabs.get_mut(tab_index) {
+            tab.markdown_list_active = false;
+            tab.outline_anchors.clear();
+        }
+        let preview_view = if let Some(view) = self.preview_views.get(&tab_id) {
+            view.clone()
         } else {
-            let mermaid_requests = Rc::new(RefCell::new(Vec::new()));
-            let mermaid_seen = Rc::new(RefCell::new(HashSet::new()));
-            let mermaid_renderer = mermaid_code_block_renderer(
-                self.mermaid_cache.clone(),
-                mermaid_requests.clone(),
-                mermaid_seen.clone(),
-                tab_id,
-                self.dark,
-                MermaidUiStyle {
-                    code_font: style.code_font.clone(),
-                    font_size: style.font_size,
-                    background: t.background,
-                    surface: t.surface,
-                    surface_hover: t.surface_hover,
-                    border: t.border,
-                    text: t.text,
-                    muted: t.muted,
-                    accent: t.accent,
-                },
-            );
-            let (body, anchors, headings) = render_markdown_ast_with_outline_and_code(
-                cache.ast.as_ref(),
-                &cache.markdown,
-                &style,
-                &theme,
-                Some(on_link),
-                Some(mermaid_renderer),
-                scroll.clone(),
-                cx,
-            );
-            self.preview_cache.insert(tab_id, cache);
-            let seen_mermaid = std::mem::take(&mut *mermaid_seen.borrow_mut());
-            self.prune_mermaid_queue(tab_id, &seen_mermaid, cx);
-            let pending_mermaid = std::mem::take(&mut *mermaid_requests.borrow_mut());
-            for job in pending_mermaid {
-                self.ensure_mermaid(job, cx);
+            let app = cx.entity().downgrade();
+            let mermaid_cache = self.mermaid_cache.clone();
+            let view = cx.new(move |_| PreviewView {
+                app,
+                props: None,
+                outline_anchors: Rc::new(RefCell::new(Vec::new())),
+                mermaid_cache,
+                last_seen_mermaid: HashSet::new(),
+            });
+            self.preview_views.insert(tab_id, view.clone());
+            view
+        };
+        let props = PreviewProps {
+            tab_id,
+            cache: cache.clone(),
+            style,
+            style_key,
+            theme,
+            colors: PreviewColors {
+                background: t.background,
+                surface: t.surface,
+                surface_hover: t.surface_hover,
+                border: t.border,
+                text: t.text,
+                muted: t.muted,
+                accent: t.accent,
+                dark: self.dark,
+            },
+            stale,
+            show_outline,
+            use_list,
+            list_state: list_state.clone(),
+            scroll: scroll.clone(),
+            mermaid_style: MermaidUiStyle {
+                code_font,
+                font_size: px(self.settings.font_size + 2.),
+                background: t.background,
+                surface: t.surface,
+                surface_hover: t.surface_hover,
+                border: t.border,
+                text: t.text,
+                muted: t.muted,
+                accent: t.accent,
+            },
+            mermaid_revision: self.mermaid_revision,
+        };
+        preview_view.update(cx, |view, cx| {
+            if !view
+                .props
+                .as_ref()
+                .is_some_and(|current| current.same_as(&props))
+            {
+                view.props = Some(props);
+                cx.notify();
             }
-            if let Some(tab) = self.tabs.get_mut(tab_index) {
-                tab.outline = headings.clone();
-                tab.outline_anchors = anchors;
-                tab.outline_blocks.clear();
-                tab.markdown_list_active = false;
-            }
-            headings_for_outline = headings;
-            body_element = div()
-                .id("markdown-preview")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .on_scroll_wheel(cx.listener(
-                    move |this: &mut ZPad, event: &ScrollWheelEvent, _, cx| {
-                        if event.modifiers.control {
-                            return;
-                        }
-                        this.sync_preview_scroll_to_editor(tab_id, cx);
-                        cx.stop_propagation();
-                    },
-                ))
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(820.))
-                        .min_w(px(0.))
-                        .mx_auto()
-                        .flex()
-                        .flex_col()
-                        .px(px(32.))
-                        .py(px(24.))
-                        .child(body),
-                )
-                .into_any_element();
-            if let Some(ratio) = self
+        });
+        if !use_list
+            && let Some(ratio) = self
                 .tabs
                 .get_mut(tab_index)
                 .and_then(|tab| tab.preview_sync.take())
-            {
-                let max = f32::from(scroll.max_offset().y);
-                if max > 0. || ratio == 0. {
-                    scroll.set_offset(point(px(0.), px(-max * ratio)));
-                } else {
-                    // The scroll extent is measured during prepaint; apply the
-                    // pending ratio once this frame has laid out.
-                    let pending = scroll.clone();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(30))
-                            .await;
-                        let max = f32::from(pending.max_offset().y);
-                        pending.set_offset(point(px(0.), px(-max * ratio)));
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
-                }
+        {
+            let max = f32::from(scroll.max_offset().y);
+            if max > 0. || ratio == 0. {
+                scroll.set_offset(point(px(0.), px(-max * ratio)));
+                preview_view.update(cx, |_, cx| cx.notify());
+            } else {
+                let pending = scroll.clone();
+                let pending_view = preview_view.clone();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let max = f32::from(pending.max_offset().y);
+                    pending.set_offset(point(px(0.), px(-max * ratio)));
+                    pending_view.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
             }
         }
-        let mut outer = div()
-            .relative()
+        div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
-            .bg(rgba(t.background));
-        outer = outer.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .when(stale, |el| el.opacity(0.55))
-                .child(body_element),
-        );
-        let outline_button = div()
-            .id("markdown-outline-button")
-            .absolute()
-            .top(px(10.))
-            .right(px(12.))
-            .h(px(24.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .bg(rgba(t.surface))
-            .border(px(1.))
-            .border_color(rgba(t.border))
-            .text_size(px(11.))
-            .text_color(rgba(t.text))
-            .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                this.set_outline_hover(tab_id, true, *hovered, cx);
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(tab) = this.tabs.get_mut(tab_index) {
-                    tab.show_outline = !tab.show_outline;
-                }
-                cx.notify();
-            }))
-            .child("Outline");
-        outer = outer.child(outline_button);
-        if show_outline {
-            let mut panel = div()
-                .id("markdown-outline-panel")
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    this.set_outline_hover(tab_id, false, *hovered, cx);
-                }))
-                .absolute()
-                .top(px(40.))
-                .right(px(12.))
-                .w(px(280.))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p(px(6.))
-                .rounded(px(10.))
-                .bg(rgba(t.surface))
-                .border(px(1.))
-                .border_color(rgba(t.border))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(1.));
-            if headings_for_outline.is_empty() {
-                panel = panel.child(
-                    div()
-                        .p(px(8.))
-                        .text_size(px(11.))
-                        .text_color(rgba(t.muted))
-                        .child("No headings"),
-                );
-            }
-            for (index, (level, title)) in headings_for_outline.iter().cloned().enumerate() {
-                panel = panel.child(
-                    div()
-                        .id(("outline-row", index))
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .pl(px(6. + (level.saturating_sub(1)) as f32 * 10.))
-                        .pr(px(6.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(rgba(t.text))
-                        .hover(move |style| style.bg(rgba(t.surface_hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let anchor = this
-                                .tabs
-                                .get(tab_index)
-                                .and_then(|tab| tab.outline_anchors.get(index))
-                                .cloned();
-                            let block = this
-                                .tabs
-                                .get(tab_index)
-                                .and_then(|tab| tab.outline_blocks.get(index))
-                                .copied();
-                            if let Some(anchor) = anchor {
-                                anchor.scroll_to(window, cx);
-                            } else if let Some(block) = block
-                                && let Some(tab) = this.tabs.get_mut(tab_index)
-                            {
-                                tab.markdown_list.scroll_to(ListOffset {
-                                    item_ix: block,
-                                    offset_in_item: px(0.),
-                                });
-                            }
-                            if let Some(tab) = this.tabs.get_mut(tab_index) {
-                                tab.show_outline = false;
-                            }
-                            cx.notify();
-                        }))
-                        .child(title),
-                );
-            }
-            outer = outer.child(panel);
-        }
-        outer.into_any_element()
+            .child(preview_view)
+            .into_any_element()
     }
 
     fn try_paste_image(&mut self, cx: &mut Context<Self>) -> bool {
@@ -19517,7 +20503,6 @@ impl ZPad {
             editor.update(cx, |editor, cx| {
                 editor.set_scroll_position(gpui::point(px(0.), px(editor_max * ratio)), cx);
             });
-            cx.notify();
         }
     }
 
@@ -20429,16 +21414,210 @@ impl ZPad {
         }
     }
 
+    fn bump_search_rows(&mut self) {
+        self.search_rows_revision = self.search_rows_revision.wrapping_add(1);
+        self.search_projection_cache = None;
+    }
+
+    fn reset_search_results(&mut self) {
+        self.search_rows.clear();
+        self.search_versions.clear();
+        self.search_sel = 0;
+        self.search_matches = 0;
+        self.search_scanned_files = 0;
+        self.search_truncated = false;
+        self.search_skipped = 0;
+        self.search_skipping_index = false;
+        self.bump_search_rows();
+    }
+
+    fn schedule_search_notify(&mut self, cx: &mut Context<Self>) {
+        if self.search_flush_scheduled {
+            return;
+        }
+        self.search_flush_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.search_flush_scheduled = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_search_batch(&mut self, generation: u64, batch: SearchBatch, cx: &mut Context<Self>) {
+        if self.search_generation != generation {
+            return;
+        }
+        if let Some(err) = batch.error {
+            self.search_error = err.clone();
+            self.status = err;
+            self.search_busy = false;
+            self.search_cancel = None;
+            self.reset_search_results();
+            cx.notify();
+            return;
+        }
+        let old_len = self.search_rows.len();
+        if !batch.rows.is_empty() {
+            self.search_matches += batch.rows.iter().filter(|row| row.hit.is_some()).count();
+            self.search_rows.extend(batch.rows);
+            self.bump_search_rows();
+        }
+        self.search_versions.extend(batch.versions);
+        self.search_scanned_files = batch.scanned_files;
+        self.search_skipped = batch.skipped;
+        self.search_truncated = batch.truncated;
+        if old_len == 0 && self.search_sel == 0 && !self.search_rows.is_empty() {
+            self.search_sel = self
+                .search_rows
+                .iter()
+                .position(|row| row.hit.is_some())
+                .unwrap_or(0);
+        }
+        if batch.cancelled {
+            self.search_busy = false;
+            self.search_cancel = None;
+            self.reset_search_results();
+            self.schedule_search_notify(cx);
+            return;
+        }
+        if batch.done {
+            self.search_busy = false;
+            self.search_cancel = None;
+            let mut document_changed = false;
+            if !self.search_versions.is_empty() {
+                let stale: HashSet<usize> = self
+                    .search_versions
+                    .iter()
+                    .filter(|(doc, version)| {
+                        let Some(state) = self.docs.get(*doc) else {
+                            return true;
+                        };
+                        if let Some(large) = state.large() {
+                            large.source.version() != *version
+                        } else if let Some(model) = state.model() {
+                            model.read(cx).version() as u64 != *version
+                        } else {
+                            true
+                        }
+                    })
+                    .map(|(doc, _)| *doc)
+                    .collect();
+                let open: HashSet<usize> = self.open_doc_indices().into_iter().collect();
+                let mut rows = Vec::with_capacity(self.search_rows.len());
+                let mut keep = false;
+                for row in std::mem::take(&mut self.search_rows) {
+                    match &row.target {
+                        SearchTarget::Doc(doc) => {
+                            if row.hit.is_none() {
+                                keep = open.contains(doc);
+                            }
+                            if keep && !stale.contains(doc) {
+                                rows.push(row);
+                            } else if stale.contains(doc) {
+                                document_changed = true;
+                            }
+                        }
+                        SearchTarget::Path(_) => rows.push(row),
+                    }
+                }
+                self.search_rows = rows;
+                self.search_versions.clear();
+                self.bump_search_rows();
+                self.search_matches = self
+                    .search_rows
+                    .iter()
+                    .filter(|row| row.hit.is_some())
+                    .count();
+            }
+            let matches = self
+                .search_rows
+                .iter()
+                .filter(|row| row.hit.is_some())
+                .count();
+            self.search_matches = matches;
+            let files = self
+                .search_rows
+                .iter()
+                .filter(|row| row.hit.is_none())
+                .count();
+            if document_changed
+                && self.search_scope == SearchScope::CurrentFile
+                && self.search_rows.is_empty()
+            {
+                self.status = "The document changed during the search".into();
+                self.schedule_search_notify(cx);
+                return;
+            }
+            if matches == 0 {
+                self.status = "No matches".into();
+            } else if self.search_scope == SearchScope::CurrentFile {
+                self.status = format!("{matches} matches in current file");
+            } else {
+                let mut status = format!("{matches} matches in {files} files");
+                if self.search_truncated {
+                    status.push_str(" · truncated");
+                }
+                if self.search_skipping_index {
+                    status.push_str(" · large file still indexing");
+                }
+                if self.search_skipped > 0 {
+                    status.push_str(&format!(" · {} skipped", self.search_skipped));
+                }
+                self.status = status;
+            }
+            if self.search_sel >= self.search_rows.len()
+                || !self
+                    .search_rows
+                    .get(self.search_sel)
+                    .is_some_and(|row| row.hit.is_some())
+            {
+                self.search_sel = self
+                    .search_rows
+                    .iter()
+                    .position(|row| row.hit.is_some())
+                    .unwrap_or(0);
+            }
+        }
+        self.schedule_search_notify(cx);
+    }
+
+    fn spawn_search_stream(
+        &mut self,
+        generation: u64,
+        worker: impl FnOnce(async_channel::Sender<SearchBatch>) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = async_channel::bounded::<SearchBatch>(64);
+        tasks::spawn(tasks::TaskLane::Interactive, move || worker(tx));
+        cx.spawn(async move |this, cx| {
+            while let Ok(batch) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_search_batch(generation, batch, cx)
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.search_generation == generation && this.search_busy {
+                    this.search_busy = false;
+                    this.search_cancel = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Typing or changing a toggle invalidates the rows: they no longer
     /// stand for what the panel shows, and a scan on its way is dropped.
     fn search_input_changed(&mut self, cx: &mut Context<Self>) {
         self.stop_search();
         self.search_busy = false;
-        self.search_rows.clear();
-        self.search_sel = 0;
+        self.reset_search_results();
         self.search_error.clear();
-        self.search_truncated = false;
-        self.search_skipped = 0;
         self.search_collapsed.clear();
         self.search_file_filter = None;
         self.status.clear();
@@ -20472,8 +21651,7 @@ impl ZPad {
         }
         self.stop_search();
         self.search_busy = false;
-        self.search_rows.clear();
-        self.search_sel = 0;
+        self.reset_search_results();
         self.status = "Search cancelled".into();
         cx.notify();
     }
@@ -20558,6 +21736,11 @@ impl ZPad {
             self.search_busy = false;
             self.search_cancel = None;
             self.search_rows = rows;
+            self.search_versions.clear();
+            self.search_scanned_files = 1;
+            self.search_matches = hit_count;
+            self.search_skipping_index = false;
+            self.bump_search_rows();
             self.search_sel = usize::from(self.search_rows.len() > 1);
             self.search_truncated = hit_count >= 2000;
             self.search_skipped = 0;
@@ -20604,6 +21787,11 @@ impl ZPad {
             self.search_busy = false;
             self.search_cancel = None;
             self.search_rows = rows;
+            self.search_versions.clear();
+            self.search_scanned_files = 1;
+            self.search_matches = hit_count;
+            self.search_skipping_index = false;
+            self.bump_search_rows();
             self.search_sel = usize::from(self.search_rows.len() > 1);
             self.search_truncated = hit_count >= 2000;
             self.search_skipped = 0;
@@ -20651,75 +21839,28 @@ impl ZPad {
         let generation = self.search_generation;
         self.search_cancel = Some(cancel.clone());
         self.search_busy = true;
+        self.search_skipping_index = false;
+        self.search_scanned_files = 0;
+        self.search_matches = 0;
+        self.search_error.clear();
         self.status = "Searching…".into();
         let options = self.search_options();
         let query_for_worker = query.clone();
-        cx.spawn(async move |this, cx| {
-            let result = tasks::run(tasks::TaskLane::Interactive, move || {
-                scan_documents(vec![input], &query_for_worker, options, &cancel)
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                this.search_busy = false;
-                this.search_cancel = None;
-                match result {
-                    Ok(scan) if !scan.cancelled => {
-                        let stale = scan.versions.iter().any(|(doc, version)| {
-                            let Some(state) = this.docs.get(*doc) else {
-                                return true;
-                            };
-                            if let Some(model) = state.model() {
-                                model.read(cx).version() as u64 != *version
-                            } else if let Some(large) = state.large() {
-                                large.source.version() != *version
-                            } else {
-                                false
-                            }
-                        });
-                        if stale {
-                            this.search_rows.clear();
-                            this.search_sel = 0;
-                            this.search_busy = false;
-                            this.status = "The document changed during the search".into();
-                            cx.notify();
-                            return;
-                        }
-                        this.search_rows = scan.rows;
-                        this.search_truncated = scan.truncated;
-                        this.search_skipped = scan.skipped;
-                        this.search_error.clear();
-                        this.search_sel = this
-                            .search_rows
-                            .iter()
-                            .position(|row| row.hit.is_some())
-                            .unwrap_or(0);
-                        this.status = format!(
-                            "{} matches in current file",
-                            this.search_rows
-                                .iter()
-                                .filter(|row| row.hit.is_some())
-                                .count()
-                        );
-                    }
-                    Ok(_) => {
-                        this.search_rows.clear();
-                        this.search_sel = 0;
-                    }
-                    Err(err) => {
-                        this.search_rows.clear();
-                        this.search_sel = 0;
-                        this.search_error = err;
-                        this.status = this.search_error.clone();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let cancel_for_worker = cancel.clone();
+        self.spawn_search_stream(
+            generation,
+            move |tx| {
+                scan_documents_stream(
+                    vec![input],
+                    query_for_worker,
+                    options,
+                    cancel_for_worker,
+                    tx,
+                );
+            },
+            cx,
+        );
+        self.schedule_search_notify(cx);
         true
     }
 
@@ -20832,6 +21973,11 @@ impl ZPad {
         self.search_busy = false;
         self.search_cancel = None;
         self.search_rows = rows;
+        self.search_versions.clear();
+        self.search_scanned_files = 1;
+        self.search_matches = count;
+        self.search_skipping_index = false;
+        self.bump_search_rows();
         self.search_sel = usize::from(self.search_rows.len() > 1);
         self.search_truncated = count >= 2000;
         self.search_skipped = 0;
@@ -20842,11 +21988,8 @@ impl ZPad {
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.stop_search();
-        self.search_rows.clear();
-        self.search_sel = 0;
+        self.reset_search_results();
         self.search_error.clear();
-        self.search_truncated = false;
-        self.search_skipped = 0;
         if self.search_query.is_empty() {
             self.search_busy = false;
             self.status.clear();
@@ -20921,107 +22064,34 @@ impl ZPad {
         let generation = self.search_generation;
         self.search_cancel = Some(cancel.clone());
         self.search_busy = true;
+        self.search_skipping_index = skipping_index;
+        self.search_scanned_files = 0;
+        self.search_matches = 0;
         self.status = "Searching…".into();
-        cx.notify();
         let show_hidden = self.settings.show_hidden;
-        cx.spawn(async move |this, cx| {
-            let result = if let Some(root) = folder_root {
-                let query = query.clone();
-                let cancel = cancel.clone();
-                let path_filter = path_filter.clone();
-                tasks::run(tasks::TaskLane::Interactive, move || {
-                    scan_folder(root, &query, options, &cancel, show_hidden, path_filter)
-                })
-                .await
-            } else {
-                tasks::run(tasks::TaskLane::Interactive, move || {
-                    scan_documents(inputs, &query, options, &cancel)
-                })
-                .await
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                this.search_busy = false;
-                this.search_cancel = None;
-                match result {
-                    Ok(scan) => {
-                        if scan.cancelled {
-                            this.search_rows.clear();
-                            this.search_sel = 0;
-                            return;
-                        }
-                        let stale = scan
-                            .versions
-                            .iter()
-                            .filter(|(doc, version)| {
-                                let Some(state) = this.docs.get(*doc) else {
-                                    return true;
-                                };
-                                if let Some(large) = state.large() {
-                                    large.source.version() != *version
-                                } else if let Some(model) = state.model() {
-                                    model.read(cx).version() as u64 != *version
-                                } else {
-                                    true
-                                }
-                            })
-                            .map(|(doc, _)| *doc)
-                            .collect::<HashSet<_>>();
-                        let open = this.open_doc_indices().into_iter().collect::<HashSet<_>>();
-                        let mut rows = Vec::with_capacity(scan.rows.len());
-                        let mut keep = false;
-                        for row in scan.rows {
-                            match &row.target {
-                                SearchTarget::Doc(doc) => {
-                                    if row.hit.is_none() {
-                                        keep = open.contains(doc);
-                                    }
-                                    if keep && !stale.contains(doc) {
-                                        rows.push(row);
-                                    }
-                                }
-                                SearchTarget::Path(_) => rows.push(row),
-                            }
-                        }
-                        this.search_rows = rows;
-                        this.search_truncated = scan.truncated || skipping_index;
-                        this.search_skipped = scan.skipped;
-                        this.search_sel = this
-                            .search_rows
-                            .iter()
-                            .position(|row| row.hit.is_some())
-                            .unwrap_or(0);
-                        let matches = this.search_rows.iter().filter(|r| r.hit.is_some()).count();
-                        let files = this.search_rows.iter().filter(|r| r.hit.is_none()).count();
-                        this.status = if matches == 0 {
-                            "No matches".into()
-                        } else {
-                            let mut status = format!("{matches} matches in {files} files");
-                            if scan.truncated {
-                                status.push_str(" · truncated");
-                            }
-                            if skipping_index {
-                                status.push_str(" · large file still indexing");
-                            }
-                            if scan.skipped > 0 {
-                                status.push_str(&format!(" · {} skipped", scan.skipped));
-                            }
-                            status
-                        };
-                    }
-                    Err(err) => {
-                        this.search_rows.clear();
-                        this.search_sel = 0;
-                        this.search_error = err;
-                        this.status = this.search_error.clone();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if let Some(root) = folder_root {
+            let cancel = cancel.clone();
+            let query = query.clone();
+            let path_filter = path_filter.clone();
+            self.spawn_search_stream(
+                generation,
+                move |tx| {
+                    scan_folder_stream(root, query, options, cancel, show_hidden, path_filter, tx);
+                },
+                cx,
+            );
+        } else {
+            let cancel = cancel.clone();
+            let query = query.clone();
+            self.spawn_search_stream(
+                generation,
+                move |tx| {
+                    scan_documents_stream(inputs, query, options, cancel, tx);
+                },
+                cx,
+            );
+        }
+        self.schedule_search_notify(cx);
     }
 
     fn preview_current_replace(
@@ -21351,8 +22421,7 @@ impl ZPad {
                                 this.reload_external(index, cx);
                             }
                         }
-                        this.search_rows.clear();
-                        this.search_sel = 0;
+                        this.reset_search_results();
                         this.search_open = false;
                         this.replace_checked.clear();
                         this.status = format!(
@@ -21440,6 +22509,7 @@ impl ZPad {
         if !self.search_collapsed.remove(&key) {
             self.search_collapsed.insert(key);
         }
+        self.bump_search_rows();
         cx.notify();
     }
 
@@ -21450,17 +22520,20 @@ impl ZPad {
             .filter(|row| row.hit.is_none())
             .map(|row| Self::search_target_key(&row.target))
             .collect();
+        self.bump_search_rows();
         cx.notify();
     }
 
     fn expand_all_search_files(&mut self, cx: &mut Context<Self>) {
         self.search_collapsed.clear();
+        self.bump_search_rows();
         cx.notify();
     }
 
     fn filter_search_file(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         self.search_file_filter = key;
         self.search_collapsed.clear();
+        self.bump_search_rows();
         cx.notify();
     }
 
@@ -22570,12 +23643,10 @@ impl ZPad {
             .as_ref()
             .map(PathBuf::from)
             .filter(|path| path.is_dir());
-        self.workspace_tree = self
-            .workspace
-            .as_ref()
-            .map(|root| files::Tree::new(root.clone(), self.settings.show_hidden));
-        self.workspace_watcher = None;
         self.open_folders.clear();
+        let restored_root = self.workspace.clone();
+        self.set_workspace_root(restored_root, cx);
+        self.workspace_watcher = None;
         self.watch_workspace(cx);
         self.sidebar_open = restored.sidebar_open;
         self.sidebar_width = restored.sidebar_width.clamp(180.0, 360.0);
@@ -22712,7 +23783,7 @@ impl ZPad {
                 .into_any_element();
         }
         if preview {
-            let preview_el = self.markdown_preview(tab_index, t, cx).into_any_element();
+            let preview_el = self.markdown_preview(tab_index, t, cx);
             if let Some(editor) = editor {
                 let divider = div().w(px(5.)).h_full().flex_shrink_0().bg(rgba(t.border));
                 return div()
@@ -22778,7 +23849,7 @@ impl ZPad {
     fn render_layout_node(
         &mut self,
         layout: &PaneLayout,
-        tab_rows: &[(usize, String, bool, bool, bool, PaneKind)],
+        pane_tabs: &[Rc<Vec<TabBarItem>>; 4],
         t: &Theme,
         distraction_free: bool,
         show_close: bool,
@@ -22788,13 +23859,6 @@ impl ZPad {
         match layout {
             PaneLayout::Leaf(pane) => {
                 let pane = *pane;
-                let pane_tabs: Vec<(usize, String, bool, bool, bool)> = tab_rows
-                    .iter()
-                    .filter(|row| row.5 == pane)
-                    .map(|(index, name, dirty, transient, pinned, _)| {
-                        (*index, name.clone(), *dirty, *transient, *pinned)
-                    })
-                    .collect();
                 let active = self.pane_active(pane);
                 let mut node = div()
                     .flex()
@@ -22804,20 +23868,31 @@ impl ZPad {
                     .min_h(px(0.))
                     .overflow_hidden();
                 if !distraction_free {
-                    node = node.child(tab_bar(
-                        &pane_tabs,
-                        active,
+                    let bar_props = TabBarProps {
                         pane,
+                        tabs: pane_tabs[pane.index()].clone(),
+                        active,
                         show_close,
-                        self.pane_scroll(pane),
-                        t.surface,
-                        t.surface_hover,
-                        t.border,
-                        t.accent,
-                        t.muted,
-                        t.text,
-                        cx,
-                    ));
+                        scroll: self.pane_scroll(pane).clone(),
+                        surface: t.surface,
+                        hover: t.surface_hover,
+                        border: t.border,
+                        accent: t.accent,
+                        muted: t.muted,
+                        text: t.text,
+                    };
+                    let bar_view = self.tab_bar_views[pane.index()].clone();
+                    bar_view.update(cx, |view, cx| {
+                        if !view
+                            .props
+                            .as_ref()
+                            .is_some_and(|props| props.same_as(&bar_props))
+                        {
+                            view.props = Some(bar_props);
+                            cx.notify();
+                        }
+                    });
+                    node = node.child(bar_view);
                 }
                 let content = if let Some(index) = active {
                     self.tab_content(index, t, window, cx)
@@ -22850,7 +23925,7 @@ impl ZPad {
                 let ratio = *ratio;
                 let first_node = self.render_layout_node(
                     first,
-                    tab_rows,
+                    pane_tabs,
                     t,
                     distraction_free,
                     show_close,
@@ -22859,7 +23934,7 @@ impl ZPad {
                 );
                 let second_node = self.render_layout_node(
                     second,
-                    tab_rows,
+                    pane_tabs,
                     t,
                     distraction_free,
                     show_close,
@@ -23170,48 +24245,9 @@ impl Render for ZPad {
             Vec::new()
         };
         let active_doc_id = self.active_doc().map(|doc| doc.id);
-        let tab_rows: Vec<(usize, String, bool, bool, bool, PaneKind)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                let doc = &self.docs[tab.doc];
-                (
-                    index,
-                    self.doc_name(doc),
-                    self.doc_is_dirty(doc, cx),
-                    tab.transient,
-                    tab.pinned,
-                    tab.pane,
-                )
-            })
-            .collect();
-        // Pane-aware Open Files order: the focused pane's tabs come first
-        // in tab order, then the remaining panes in layout order, with a
-        // document shown once.
-        let mut pane_order = self.layout.leaf_panes();
-        if let Some(pos) = pane_order
-            .iter()
-            .position(|pane| *pane == self.focused_pane)
-        {
-            let focused = pane_order.remove(pos);
-            pane_order.insert(0, focused);
-        }
-        let mut open_docs = Vec::new();
-        let mut open_doc_seen = HashSet::new();
-        for pane in pane_order {
-            for (tab_index, name, dirty, _, _, tab_pane) in &tab_rows {
-                if *tab_pane != pane {
-                    continue;
-                }
-                let doc_index = self.tabs[*tab_index].doc;
-                if !open_doc_seen.insert(doc_index) {
-                    continue;
-                }
-                let is_active = active_doc_id == Some(self.docs[doc_index].id);
-                open_docs.push((doc_index, name.clone(), *dirty, is_active));
-            }
-        }
+        let tabs_key = self.tabs_cache_key(cx);
+        let (tab_rows, pane_tabs) = self.cached_tab_rows(cx);
+        let open_docs = self.cached_open_docs(tabs_key, &tab_rows, active_doc_id);
         let rename_info = self
             .inline_rename
             .as_ref()
@@ -23227,7 +24263,10 @@ impl Render for ZPad {
                 .as_ref()
                 .is_none_or(|source| !Rc::ptr_eq(source, rows));
             if changed {
-                self.tree_visible = rows.iter().map(|row| row.path.clone()).collect();
+                self.tree_visible = rows
+                    .iter()
+                    .filter_map(|row| row.path().map(Path::to_path_buf))
+                    .collect();
                 self.tree_visible_source = Some(rows.clone());
             }
         } else if !self.tree_visible.is_empty() || self.tree_visible_source.is_some() {
@@ -23239,7 +24278,7 @@ impl Render for ZPad {
         } else if let Some(notice) = self.session_notice.clone() {
             notice
         } else {
-            self.active_status(cx)
+            self.cached_active_status(cx)
         };
         let startup_ms = self.startup_ms.round() as u64;
         let version = env!("CARGO_PKG_VERSION");
@@ -23286,7 +24325,7 @@ impl Render for ZPad {
         let show_pane_close = layout.leaf_panes().len() > 1;
         let pane_area = self.render_layout_node(
             &layout,
-            &tab_rows,
+            &pane_tabs,
             t,
             distraction_free,
             show_pane_close,
@@ -23502,6 +24541,138 @@ impl Render for ZPad {
                 }
             });
         }
+        {
+            let panel_props = if self.search_open {
+                let (rows, filter_label, history) = self.cached_search_projection();
+                Some(SearchPanelProps {
+                    rows,
+                    history,
+                    query: self.search_query.clone(),
+                    scope: self.search_scope,
+                    selected: self.search_sel,
+                    filter_label,
+                    include_filter: self.search_include_filter.clone(),
+                    exclude_filter: self.search_exclude_filter.clone(),
+                    case: self.search_case,
+                    word: self.search_word,
+                    regex: self.search_regex,
+                    hex: self.search_hex,
+                    preserve_case: self.search_preserve_case,
+                    busy: self.search_busy,
+                    error: self.search_error.clone(),
+                    truncated: self.search_truncated,
+                    skipped: self.search_skipped,
+                    scanned_files: self.search_scanned_files,
+                    matches: self.search_matches,
+                    surface: t.surface,
+                    hover: t.surface_hover,
+                    border: t.border,
+                    text: t.text,
+                    muted: t.muted,
+                    accent: t.accent,
+                })
+            } else {
+                None
+            };
+            self.search_panel_view.update(cx, |view, cx| {
+                let changed = match (&view.props, &panel_props) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !a.same_as(b),
+                    _ => true,
+                };
+                if changed {
+                    view.props = panel_props;
+                    cx.notify();
+                }
+            });
+        }
+        {
+            let snapshot = if self.show_diff {
+                let compare = self.compare.clone().or_else(|| {
+                    let a = self.diff_a.as_ref()?;
+                    let b = self.diff_b.as_ref()?;
+                    Some(Rc::new(CompareState {
+                        a_label: self.diff_source_label(a),
+                        b_label: self.diff_source_label(b),
+                        a_text: String::new(),
+                        b_text: String::new(),
+                        a_target: None,
+                        b_target: None,
+                        hunks: Rc::new(Vec::new()),
+                    }))
+                });
+                compare.map(|compare| {
+                    use std::hash::{Hash as _, Hasher as _};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    (Rc::as_ptr(&compare) as *const () as usize).hash(&mut hasher);
+                    self.diff
+                        .as_ref()
+                        .map(|diff| diff.entity_id())
+                        .hash(&mut hasher);
+                    (Rc::as_ptr(&compare.hunks) as *const () as usize).hash(&mut hasher);
+                    self.diff_picker.hash(&mut hasher);
+                    (Rc::as_ptr(&self.diff_picker_items) as *const () as usize).hash(&mut hasher);
+                    self.diff_picker_loading.hash(&mut hasher);
+                    self.diff_loading.hash(&mut hasher);
+                    self.diff_load_error.hash(&mut hasher);
+                    self.diff_ignore_whitespace.hash(&mut hasher);
+                    self.diff_ignore_case.hash(&mut hasher);
+                    self.diff_ignore_blank_lines.hash(&mut hasher);
+                    diff_width.to_bits().hash(&mut hasher);
+                    diff_height.to_bits().hash(&mut hasher);
+                    t.surface.hash(&mut hasher);
+                    t.surface_hover.hash(&mut hasher);
+                    t.border.hash(&mut hasher);
+                    t.text.hash(&mut hasher);
+                    t.muted.hash(&mut hasher);
+                    t.accent.hash(&mut hasher);
+                    let key = hasher.finish();
+                    if let Some((cached_key, cached)) = self.diff_panel_cache.as_ref()
+                        && *cached_key == key
+                    {
+                        return cached.clone();
+                    }
+                    let snapshot = Rc::new(DiffSnapshot {
+                        compare: compare.clone(),
+                        diff: self.diff.clone(),
+                        hunks: compare.hunks.clone(),
+                        picker: self.diff_picker,
+                        picker_items: self.diff_picker_items.clone(),
+                        picker_loading: self.diff_picker_loading,
+                        diff_loading: self.diff_loading,
+                        diff_error: self.diff_load_error.clone(),
+                        ignore_whitespace: self.diff_ignore_whitespace,
+                        ignore_case: self.diff_ignore_case,
+                        ignore_blank_lines: self.diff_ignore_blank_lines,
+                        hunk_list: self.diff_hunk_list.clone(),
+                        width: diff_width,
+                        height: diff_height,
+                        surface: t.surface,
+                        hover: t.surface_hover,
+                        border: t.border,
+                        text: t.text,
+                        muted: t.muted,
+                        accent: t.accent,
+                    });
+                    self.diff_panel_cache = Some((key, snapshot.clone()));
+                    snapshot
+                })
+            } else {
+                self.diff_panel_cache = None;
+                None
+            };
+            self.diff_panel_view.update(cx, |view, cx| {
+                let changed = match (&view.props, &snapshot) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                    _ => true,
+                };
+                if changed {
+                    view.props = snapshot;
+                    cx.notify();
+                }
+            });
+        }
         let root = div()
             .relative()
             .size_full()
@@ -23576,8 +24747,7 @@ impl Render for ZPad {
                     .flex_1()
                     .min_h(px(0.))
                     .when(sidebar_open, |el| {
-                        el.child(self.sidebar_view.clone())
-                        .child(
+                        el.child(self.sidebar_view.clone()).child(
                             div()
                                 .id("sidebar-sash")
                                 .w(px(5.))
@@ -23768,455 +24938,9 @@ impl Render for ZPad {
                     cx,
                 ))
             })
-            .when(self.show_diff, |el| {
-                let compare_for_render = self.compare.clone().or_else(|| {
-                    let a = self.diff_a.as_ref()?;
-                    let b = self.diff_b.as_ref()?;
-                    Some(Rc::new(CompareState {
-                        a_label: self.diff_source_label(a),
-                        b_label: self.diff_source_label(b),
-                        a_text: String::new(),
-                        b_text: String::new(),
-                        a_target: None,
-                        b_target: None,
-                        hunks: Rc::new(Vec::new()),
-                    }))
-                });
-                if let Some(compare) = compare_for_render {
-                    let diff = self.diff.clone();
-                    let hunks = compare.hunks.clone();
-                    let picker = self.diff_picker;
-                    let picker_items = self.diff_picker_items.clone();
-                    let picker_loading = self.diff_picker_loading;
-                    let diff_loading = self.diff_loading;
-                    let diff_error = self.diff_load_error.clone();
-                    let panel = div()
-                        .id("diff-panel")
-                        .relative()
-                        .w(px(diff_width))
-                        .h(px(diff_height))
-                        .flex()
-                        .flex_col()
-                        .p(px(8.))
-                        .rounded(px(12.))
-                        .bg(rgba(t.surface))
-                        .border(px(1.))
-                        .border_color(rgba(t.border))
-                        .shadow_lg()
-                        .child(
-                            div()
-                                .h(px(32.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(8.))
-                                .child(div().text_size(px(14.)).child("Compare Text"))
-                                .child(diff_side_button(
-                                    "diff-a",
-                                    &format!("A: {} ▾", clip_text(&compare.a_label, 26)),
-                                    cx,
-                                    |this, _window, cx| {
-                                        this.toggle_diff_picker(0, cx);
-                                    },
-                                ))
-                                .child(diff_side_button(
-                                    "diff-b",
-                                    &format!("B: {} ▾", clip_text(&compare.b_label, 26)),
-                                    cx,
-                                    |this, _window, cx| {
-                                        this.toggle_diff_picker(1, cx);
-                                    },
-                                ))
-                                .child(diff_side_button(
-                                    "diff-run",
-                                    "Compare",
-                                    cx,
-                                    |this, window, cx| this.build_diff(window, cx),
-                                ))
-                                .child(div().flex_1())
-                                .child(div().text_size(px(11.)).text_color(rgba(t.muted)).child(
-                                    format!(
-                                        "{} hunk{}",
-                                        hunks.len(),
-                                        if hunks.len() == 1 { "" } else { "s" }
-                                    ),
-                                ))
-                                .child(diff_side_button(
-                                    "diff-prev",
-                                    "↑",
-                                    cx,
-                                    |this, _window, cx| this.diff_hunk(false, cx),
-                                ))
-                                .child(diff_side_button(
-                                    "diff-next",
-                                    "↓",
-                                    cx,
-                                    |this, _window, cx| this.diff_hunk(true, cx),
-                                ))
-                                .child(
-                                    div()
-                                        .id("diff-close")
-                                        .px(px(8.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_diff(cx);
-                                        }))
-                                        .child("Close"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(26.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(8.))
-                                .child(diff_toggle_button(
-                                    "diff-ignore-ws",
-                                    "Ignore WS",
-                                    self.diff_ignore_whitespace,
-                                    t.muted,
-                                    t.accent,
-                                    t.border,
-                                    cx,
-                                    |this, cx| this.toggle_diff_option(0, cx),
-                                ))
-                                .child(diff_toggle_button(
-                                    "diff-ignore-case",
-                                    "Ignore case",
-                                    self.diff_ignore_case,
-                                    t.muted,
-                                    t.accent,
-                                    t.border,
-                                    cx,
-                                    |this, cx| this.toggle_diff_option(1, cx),
-                                ))
-                                .child(diff_toggle_button(
-                                    "diff-ignore-blank",
-                                    "Ignore blank",
-                                    self.diff_ignore_blank_lines,
-                                    t.muted,
-                                    t.accent,
-                                    t.border,
-                                    cx,
-                                    |this, cx| this.toggle_diff_option(2, cx),
-                                ))
-                                .child(div().flex_1())
-                                .child(diff_side_button(
-                                    "diff-copy-patch",
-                                    "Copy patch",
-                                    cx,
-                                    |this, _window, cx| this.copy_diff_patch(cx),
-                                ))
-                                .child(diff_side_button(
-                                    "diff-export-patch",
-                                    "Export…",
-                                    cx,
-                                    |this, _window, cx| this.export_diff_patch(cx),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .gap(px(8.))
-                                .when(!hunks.is_empty(), |body| {
-                                    let view = cx.entity().downgrade();
-                                    let list_state = self.diff_hunk_list.clone();
-                                    let hunks_for_list = hunks.clone();
-                                    let apply_a = compare.a_target.is_some();
-                                    let apply_b = compare.b_target.is_some();
-                                    let hunk_list = gpui::list(
-                                        list_state,
-                                        move |index, _window, _cx| {
-                                            let Some(hunk) = hunks_for_list.get(index) else {
-                                                return div().into_any_element();
-                                            };
-                                            let click_view = view.clone();
-                                            let revert_view = view.clone();
-                                            let mut block = div()
-                                                .id(("diff-hunk", index))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(3.))
-                                                .p(px(6.))
-                                                .rounded(px(6.))
-                                                .bg(rgba(t.border))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .text_size(px(10.))
-                                                                .text_color(rgba(t.muted))
-                                                                .child(format!(
-                                                                    "L{} · -{} +{}",
-                                                                    hunk.old_start_line + 1,
-                                                                    hunk.removed_count(),
-                                                                    hunk.added_count()
-                                                                )),
-                                                        )
-                                                        .when(apply_a, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .id(("diff-hunk-apply", index))
-                                                                    .px(px(5.))
-                                                                    .py(px(2.))
-                                                                    .rounded(px(3.))
-                                                                    .cursor_pointer()
-                                                                    .text_size(px(9.))
-                                                                    .bg(rgba(t.accent))
-                                                                    .text_color(gpui::white())
-                                                                    .on_click(move |_, window, cx| {
-                                                                        let _ = click_view.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.apply_diff_hunk(
-                                                                                    index,
-                                                                                    0,
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    })
-                                                                    .child("Apply hunk"),
-                                                            )
-                                                        })
-                                                        .when(apply_b, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .id(("diff-hunk-revert", index))
-                                                                    .px(px(5.))
-                                                                    .py(px(2.))
-                                                                    .rounded(px(3.))
-                                                                    .cursor_pointer()
-                                                                    .text_size(px(9.))
-                                                                    .bg(rgba(t.accent))
-                                                                    .text_color(gpui::white())
-                                                                    .on_click(move |_, window, cx| {
-                                                                        let _ = revert_view.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.apply_diff_hunk(
-                                                                                    index,
-                                                                                    1,
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    })
-                                                                    .child("Revert hunk"),
-                                                            )
-                                                        }),
-                                                );
-                                            for line in hunk.preview.iter().take(8) {
-                                                let color = match line.tag {
-                                                    '-' => 0xFFF08A8A,
-                                                    '+' => 0xFF86D88F,
-                                                    _ => t.muted,
-                                                };
-                                                block = block.child(
-                                                    div()
-                                                        .text_size(px(10.))
-                                                        .text_color(rgba(color))
-                                                        .font_family("monospace")
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden()
-                                                        .child(format!(
-                                                            "{} {}",
-                                                            line.tag,
-                                                            line.text.trim_end_matches(['\r', '\n'])
-                                                        )),
-                                                );
-                                            }
-                                            if hunk.preview.len() > 8 {
-                                                block = block.child(
-                                                    div()
-                                                        .text_size(px(9.))
-                                                        .text_color(rgba(t.muted))
-                                                        .child(format!(
-                                                            "… +{} lines",
-                                                            hunk.preview.len() - 8
-                                                        )),
-                                                );
-                                            }
-                                            block.into_any_element()
-                                        },
-                                    )
-                                    .flex_1()
-                                    .min_h(px(0.));
-                                    body.child(
-                                        div()
-                                            .id("diff-hunks")
-                                            .w(px(258.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.))
-                                            .pr(px(4.))
-                                            .child(
-                                                div()
-                                                    .px(px(4.))
-                                                    .text_size(px(10.))
-                                                    .text_color(rgba(t.muted))
-                                                    .child(
-                                                        "Hunks · apply or revert into an open document",
-                                                    ),
-                                            )
-                                            .child(hunk_list),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .min_h(px(0.))
-                                        .when_some(diff.clone(), |area, diff| area.child(diff))
-                                        .when(diff.is_none(), |area| {
-                                            let (message, color) = if diff_loading {
-                                                ("Loading comparison…".to_string(), t.muted)
-                                            } else if let Some(err) = diff_error {
-                                                (err, 0xFFF08A8A)
-                                            } else {
-                                                (
-                                                    "The two sides are identical.".to_string(),
-                                                    t.muted,
-                                                )
-                                            };
-                                            area.flex().items_center().justify_center().child(
-                                                div()
-                                                    .id("diff-status-message")
-                                                    .px(px(12.))
-                                                    .text_size(px(12.))
-                                                    .text_color(rgba(color))
-                                                    .child(message),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .when_some(picker, |panel, side| {
-                            panel.child(diff_picker_overlay(
-                                side,
-                                &picker_items,
-                                picker_loading,
-                                t.surface,
-                                t.surface_hover,
-                                t.border,
-                                t.text,
-                                t.muted,
-                                t.accent,
-                                cx,
-                            ))
-                        });
-                    el.child(
-                        div()
-                            .id("diff-backdrop")
-                            .absolute()
-                            .inset(px(0.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(gpui::rgba(0x00000055))
-                            .occlude()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_diff(cx);
-                            }))
-                            .child(
-                                panel.on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
-                            ),
-                    )
-                } else {
-                    el
-                }
-            })
+            .when(self.show_diff, |el| el.child(self.diff_panel_view.clone()))
             .when(self.search_open, |el| {
-                let mut rows = Vec::new();
-                let mut collapsed_now = false;
-                let mut filter_label = None;
-                for (index, row) in self.search_rows.iter().enumerate() {
-                    let key = ZPad::search_target_key(&row.target);
-                    let shown = self
-                        .search_file_filter
-                        .as_deref()
-                        .is_none_or(|filter| filter == key);
-                    let name = self.search_target_name(&row.target);
-                    match &row.hit {
-                        Some(hit) => {
-                            if shown && !collapsed_now {
-                                rows.push(SearchListRow {
-                                    target: row.target.clone(),
-                                    key,
-                                    index,
-                                    name,
-                                    line: hit.line,
-                                    column: hit.column,
-                                    preview: row.preview.clone(),
-                                    start: hit.start,
-                                    end: hit.end,
-                                    count: 0,
-                                    header: false,
-                                    collapsed: false,
-                                });
-                            }
-                        }
-                        None => {
-                            collapsed_now = shown && self.search_collapsed.contains(&key);
-                            if shown {
-                                if self.search_file_filter.as_deref() == Some(key.as_str()) {
-                                    filter_label = Some((key.clone(), name.clone()));
-                                }
-                                rows.push(SearchListRow {
-                                    target: row.target.clone(),
-                                    key,
-                                    index,
-                                    name,
-                                    line: 0,
-                                    column: 0,
-                                    preview: String::new(),
-                                    start: 0,
-                                    end: 0,
-                                    count: row.count,
-                                    header: true,
-                                    collapsed: collapsed_now,
-                                });
-                            }
-                        }
-                    }
-                }
-                el.child(search_overlay(
-                    &self.search_query,
-                    &self.settings.search_history,
-                    self.search_scope,
-                    &rows,
-                    self.search_sel,
-                    filter_label.as_ref().map(|(_, name)| name.as_str()),
-                    &self.search_include_filter,
-                    &self.search_exclude_filter,
-                    self.search_case,
-                    self.search_word,
-                    self.search_regex,
-                    self.search_hex,
-                    self.search_preserve_case,
-                    self.search_busy,
-                    &self.search_error,
-                    self.search_truncated,
-                    self.search_skipped,
-                    t.surface,
-                    t.surface_hover,
-                    t.border,
-                    t.text,
-                    t.muted,
-                    t.accent,
-                    cx,
-                ))
+                el.child(self.search_panel_view.clone())
             })
             .when_some(document_statistics.as_ref(), |el, stats| {
                 el.child(statistics_overlay(
@@ -24566,21 +25290,18 @@ fn divider(border: u32) -> impl IntoElement {
     div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(rgba(border))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn tab_bar(
-    tabs: &[(usize, String, bool, bool, bool)],
-    active: Option<usize>,
-    pane: PaneKind,
-    show_close: bool,
-    scroll: &gpui::ScrollHandle,
-    surface: u32,
-    hover: u32,
-    border: u32,
-    accent: u32,
-    muted: u32,
-    text: u32,
-    cx: &mut Context<ZPad>,
-) -> impl IntoElement {
+fn tab_bar_view(props: &TabBarProps, view: WeakEntity<ZPad>) -> impl IntoElement {
+    let pane = props.pane;
+    let active = props.active;
+    let show_close = props.show_close;
+    let surface = props.surface;
+    let hover = props.hover;
+    let border = props.border;
+    let accent = props.accent;
+    let muted = props.muted;
+    let text = props.text;
+    let scroll = props.scroll.clone();
+    let tabs = props.tabs.clone();
     let mut bar = div()
         .h(px(TAB_BAR_HEIGHT))
         .flex()
@@ -24589,6 +25310,7 @@ fn tab_bar(
         .bg(rgba(surface))
         .border_b(px(1.))
         .border_color(rgba(border));
+    let drop_view = view.clone();
     let mut strip = div()
         .id(("tab-strip", pane.index()))
         .flex()
@@ -24597,10 +25319,12 @@ fn tab_bar(
         .flex_1()
         .min_w(px(0.))
         .overflow_x_scroll()
-        .track_scroll(scroll)
-        .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-            this.reorder_tab(drag.from, usize::MAX, pane, cx);
-        }));
+        .track_scroll(&scroll)
+        .on_drop(move |drag: &TabDrag, _window, cx| {
+            let _ = drop_view.update(cx, |this, cx| {
+                this.reorder_tab(drag.from, usize::MAX, pane, cx);
+            });
+        });
     if tabs.is_empty() {
         strip = strip.child(
             div()
@@ -24610,9 +25334,21 @@ fn tab_bar(
                 .child("No open files"),
         );
     }
-    for (index, name, dirty, transient, pinned) in tabs.iter().cloned() {
+    for item in tabs.iter() {
+        let index = item.index;
+        let name = item.name.clone();
+        let dirty = item.dirty;
+        let transient = item.transient;
+        let pinned = item.pinned;
         let is_active = active == Some(index);
         let id_index = index;
+
+        let click_view = view.clone();
+        let click_name = name.clone();
+        let middle_view = view.clone();
+        let aux_view = view.clone();
+        let drag_view = view.clone();
+        let close_tab_view = view.clone();
         strip = strip.child(
             div()
                 .id(("tab", id_index))
@@ -24632,52 +25368,60 @@ fn tab_bar(
                 })
                 .when(transient, |el| el.italic())
                 .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                .on_click(move |event: &ClickEvent, window, cx| {
                     if transient
                         && matches!(event, ClickEvent::Mouse(click) if click.down.click_count >= 2)
-                        && let Some(tab) = this.tabs.get_mut(index)
                     {
-                        tab.transient = false;
+                        let _ = click_view.update(cx, |this, _| {
+                            if let Some(tab) = this.tabs.get_mut(index) {
+                                tab.transient = false;
+                            }
+                        });
                     }
-                    this.activate_tab(index, pane, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, window, cx| {
+                    let _ = click_view.update(cx, |this, cx| {
+                        this.activate_tab(index, pane, window, cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    let _ = middle_view.update(cx, |this, cx| {
                         this.close_tab_at(index, window, cx);
-                    }),
-                )
-                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    });
+                })
+                .on_aux_click(move |event: &ClickEvent, window, cx| {
                     if matches!(
                         event,
                         ClickEvent::Mouse(click) if click.down.button == MouseButton::Right
                     ) {
-                        let Some(tab_id) = this.tabs.get(index).map(|tab| tab.id) else {
-                            return;
-                        };
                         let position = event.position();
-                        let viewport = window.viewport_size();
-                        let max_x = (f32::from(viewport.width) - 240.0).max(0.0);
-                        let max_y = (f32::from(viewport.height) - 360.0).max(0.0);
-                        this.tab_context = Some(TabContextMenu {
-                            tab_id,
-                            x: f32::from(position.x).clamp(0.0, max_x),
-                            y: f32::from(position.y).clamp(0.0, max_y),
+                        let _ = aux_view.update(cx, |this, cx| {
+                            let Some(tab_id) = this.tabs.get(index).map(|tab| tab.id) else {
+                                return;
+                            };
+                            let viewport = window.viewport_size();
+                            let max_x = (f32::from(viewport.width) - 240.0).max(0.0);
+                            let max_y = (f32::from(viewport.height) - 360.0).max(0.0);
+                            this.tab_context = Some(TabContextMenu {
+                                tab_id,
+                                x: f32::from(position.x).clamp(0.0, max_x),
+                                y: f32::from(position.y).clamp(0.0, max_y),
+                            });
+                            this.context_menu = None;
+                            cx.notify();
                         });
-                        this.context_menu = None;
-                        cx.notify();
                     }
-                }))
+                })
                 .on_drag(
                     TabDrag {
                         from: index,
-                        name: name.clone(),
+                        name: click_name.to_string(),
                     },
                     |drag, _, _, cx| cx.new(|_| drag.clone()),
                 )
-                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                    this.reorder_tab(drag.from, index, pane, cx);
-                }))
+                .on_drop(move |drag: &TabDrag, _window, cx| {
+                    let _ = drag_view.update(cx, |this, cx| {
+                        this.reorder_tab(drag.from, index, pane, cx);
+                    });
+                })
                 .child(if pinned {
                     "📌 "
                 } else if dirty {
@@ -24696,9 +25440,11 @@ fn tab_bar(
                         .rounded(px(4.))
                         .text_size(px(10.))
                         .hover(move |style| style.bg(rgba(border)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_tab_at(index, window, cx);
-                        }))
+                        .on_click(move |_, window, cx| {
+                            let _ = close_tab_view.update(cx, |this, cx| {
+                                this.close_tab_at(index, window, cx);
+                            });
+                        })
                         .child("×"),
                 ),
         );
@@ -24707,6 +25453,7 @@ fn tab_bar(
     let left_handle = scroll_handle.clone();
     let right_handle = scroll_handle.clone();
     if tabs.len() > 1 {
+        let left_view = view.clone();
         bar = bar.child(
             div()
                 .id(("tab-scroll-left", pane.index()))
@@ -24720,32 +25467,32 @@ fn tab_bar(
                 .text_size(px(13.))
                 .text_color(rgba(muted))
                 .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(move |_event, _window, cx| {
                     let offset = left_handle.offset();
                     let max = left_handle.max_offset();
                     let x = (f32::from(offset.x) + 160.0).clamp(-f32::from(max.x), 0.0);
                     left_handle.set_offset(gpui::point(px(x), offset.y));
-                    cx.notify();
-                }))
+                    let _ = left_view.update(cx, |_, cx| cx.notify());
+                })
                 .child("‹"),
         );
     }
     let strip_wheel_handle = scroll_handle.clone();
-    let strip = strip.on_scroll_wheel(cx.listener(
-        move |_: &mut ZPad, event: &ScrollWheelEvent, _, cx| {
-            let delta = event.delta.pixel_delta(px(24.)).y;
-            if delta != px(0.) {
-                let offset = strip_wheel_handle.offset();
-                let max = strip_wheel_handle.max_offset();
-                let x = (f32::from(offset.x) + f32::from(delta)).clamp(-f32::from(max.x), 0.0);
-                strip_wheel_handle.set_offset(gpui::point(px(x), offset.y));
-                cx.notify();
-            }
-            cx.stop_propagation();
-        },
-    ));
+    let strip_wheel_view = view.clone();
+    let strip = strip.on_scroll_wheel(move |event: &ScrollWheelEvent, _window, cx| {
+        let delta = event.delta.pixel_delta(px(24.)).y;
+        if delta != px(0.) {
+            let offset = strip_wheel_handle.offset();
+            let max = strip_wheel_handle.max_offset();
+            let x = (f32::from(offset.x) + f32::from(delta)).clamp(-f32::from(max.x), 0.0);
+            strip_wheel_handle.set_offset(gpui::point(px(x), offset.y));
+            let _ = strip_wheel_view.update(cx, |_, cx| cx.notify());
+        }
+        cx.stop_propagation();
+    });
     bar = bar.child(strip);
     if tabs.len() > 1 {
+        let right_view = view.clone();
         bar = bar.child(
             div()
                 .id(("tab-scroll-right", pane.index()))
@@ -24759,17 +25506,18 @@ fn tab_bar(
                 .text_size(px(13.))
                 .text_color(rgba(muted))
                 .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(move |_event, _window, cx| {
                     let offset = right_handle.offset();
                     let max = right_handle.max_offset();
                     let x = (f32::from(offset.x) - 160.0).clamp(-f32::from(max.x), 0.0);
                     right_handle.set_offset(gpui::point(px(x), offset.y));
-                    cx.notify();
-                }))
+                    let _ = right_view.update(cx, |_, cx| cx.notify());
+                })
                 .child("›"),
         );
     }
     if show_close {
+        let close_pane_view = view.clone();
         bar = bar.child(
             div()
                 .id(("pane-close", pane.index()))
@@ -24781,9 +25529,11 @@ fn tab_bar(
                 .text_size(px(11.))
                 .text_color(rgba(muted))
                 .hover(move |style| style.bg(rgba(hover)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_pane(pane, window, cx);
-                }))
+                .on_click(move |_event, window, cx| {
+                    let _ = close_pane_view.update(cx, |this, cx| {
+                        this.close_pane(pane, window, cx);
+                    });
+                })
                 .child("⊟"),
         );
     }
@@ -25034,9 +25784,28 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                         let Some(row) = rows.get(index).cloned() else {
                             continue;
                         };
-                        let path = row.path.clone();
+                        if row.is_placeholder() {
+                            items.push(
+                                div()
+                                    .id(("tree-placeholder", index))
+                                    .h(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .pl(px(8. + row.depth as f32 * 12.))
+                                    .pr(px(6.))
+                                    .text_size(px(10.))
+                                    .text_color(rgba(muted))
+                                    .child(row.name())
+                                    .into_any_element(),
+                            );
+                            continue;
+                        }
+                        let Some(path) = row.path().map(Path::to_path_buf) else {
+                            continue;
+                        };
                         let path_for_menu = path.clone();
                         let path_for_drop = path.clone();
+                        let path_for_click = path.clone();
                         let drag_view = view.clone();
                         let drag_paths = if row.selected {
                             drag_view
@@ -25053,11 +25822,11 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                         } else {
                             vec![path.clone()]
                         };
-                        let is_dir = row.is_dir;
+                        let is_dir = row.is_dir();
                         let open = row.open;
                         let selected = row.selected;
                         let renaming = row.renaming.clone();
-                        let name = row.name.clone();
+                        let name = row.name();
                         let id = path.to_string_lossy().into_owned();
                         let click_view = view.clone();
                         let drop_view = view.clone();
@@ -25099,33 +25868,34 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                                     );
                                     if modifiers.control || modifiers.platform {
                                         let _ = click_view.update(cx, |this, cx| {
-                                            this.toggle_tree_selection(&path, cx);
+                                            this.toggle_tree_selection(&path_for_click, cx);
                                         });
                                         return;
                                     }
                                     if modifiers.shift {
                                         let _ = click_view.update(cx, |this, cx| {
-                                            this.select_tree_range(&path, cx);
+                                            this.select_tree_range(&path_for_click, cx);
                                         });
                                         return;
                                     }
                                     let _ = click_view.update(cx, |this, cx| {
                                         this.tree_selection.clear();
-                                        this.tree_selection.insert(path.clone());
-                                        this.tree_anchor = Some(path.clone());
+                                        this.tree_selection.insert(path_for_click.clone());
+                                        this.tree_anchor = Some(path_for_click.clone());
                                         if is_dir {
                                             // The first click of a double-click already
                                             // toggled it; don't toggle straight back.
                                             if !double {
-                                                if !this.open_folders.remove(&path) {
-                                                    this.open_folders.insert(path.clone());
-                                                }
-                                                cx.notify();
+                                                this.toggle_tree_folder(&path_for_click, cx);
                                             }
                                         } else if double {
-                                            this.open_path(path.clone(), window, cx);
+                                            this.open_path(path_for_click.clone(), window, cx);
                                         } else {
-                                            this.open_preview_path(path.clone(), window, cx);
+                                            this.open_preview_path(
+                                                path_for_click.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     });
                                 })
@@ -25847,6 +26617,8 @@ fn localize_markdown_images_resolved(
     out
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 struct SearchScan {
     rows: Vec<SearchRow>,
     truncated: bool,
@@ -25856,6 +26628,351 @@ struct SearchScan {
     /// Folder-search files skipped because they are binary, oversized or
     /// not valid UTF-8 for the mmap path.
     skipped: usize,
+}
+
+struct SearchBatch {
+    rows: Vec<SearchRow>,
+    versions: Vec<(usize, u64)>,
+    scanned_files: usize,
+    skipped: usize,
+    truncated: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+struct SearchBatchSink {
+    tx: async_channel::Sender<SearchBatch>,
+    rows: Vec<SearchRow>,
+    versions: Vec<(usize, u64)>,
+    scanned_files: usize,
+    skipped: usize,
+    truncated: bool,
+    last_flush: Instant,
+}
+
+impl SearchBatchSink {
+    fn new(tx: async_channel::Sender<SearchBatch>) -> Self {
+        Self {
+            tx,
+            rows: Vec::new(),
+            versions: Vec::new(),
+            scanned_files: 0,
+            skipped: 0,
+            truncated: false,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn maybe_flush(&mut self) {
+        if self.rows.len() >= 100 || self.last_flush.elapsed() >= Duration::from_millis(16) {
+            self.flush(false, false, None, false);
+        }
+    }
+
+    fn flush(&mut self, done: bool, cancelled: bool, error: Option<String>, force: bool) {
+        if !force
+            && !done
+            && !cancelled
+            && error.is_none()
+            && self.rows.is_empty()
+            && self.versions.is_empty()
+            && self.last_flush.elapsed() < Duration::from_millis(16)
+        {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let versions = std::mem::take(&mut self.versions);
+        let _ = self.tx.send_blocking(SearchBatch {
+            rows,
+            versions,
+            scanned_files: self.scanned_files,
+            skipped: self.skipped,
+            truncated: self.truncated,
+            done,
+            cancelled,
+            error,
+        });
+        self.last_flush = Instant::now();
+    }
+}
+
+fn scan_folder_stream(
+    root: PathBuf,
+    query: String,
+    options: search::SearchOptions,
+    cancel: Arc<AtomicBool>,
+    show_hidden: bool,
+    filter: SearchPathFilter,
+    tx: async_channel::Sender<SearchBatch>,
+) {
+    const MAX_TOTAL: usize = 2000;
+    let mut sink = SearchBatchSink::new(tx);
+    let searcher = match search::Searcher::new(&query, options) {
+        Ok(searcher) => searcher,
+        Err(err) => {
+            sink.flush(true, false, Some(err.to_string()), true);
+            return;
+        }
+    };
+    let mmap_query = if options.regex {
+        zpad_search::SearchQuery::Regex(query.clone())
+    } else {
+        zpad_search::SearchQuery::Literal(query.clone())
+    };
+    let mmap_options = zpad_search::SearchOptions {
+        case_sensitive: options.case_sensitive,
+        whole_word: options.whole_word,
+    };
+    let mut files = Vec::new();
+    collect_search_files(&root, show_hidden, &cancel, &mut files);
+    files.retain(|path| filter.allows(path, &root));
+    files.sort();
+    if cancel.load(Ordering::Relaxed) {
+        sink.flush(true, true, None, true);
+        return;
+    }
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut skipped = 0usize;
+    use rayon::prelude::*;
+    const FOLDER_BATCH: usize = 64;
+    for batch in files.chunks(FOLDER_BATCH) {
+        if cancel.load(Ordering::Relaxed) {
+            sink.truncated = truncated;
+            sink.skipped = skipped;
+            sink.flush(true, true, None, true);
+            return;
+        }
+        let results: Vec<FolderFileScan> = batch
+            .par_iter()
+            .map(|path| {
+                scan_folder_file(path, &searcher, &mmap_query, mmap_options, &cancel, false)
+            })
+            .collect();
+        'batch: for (path, result) in batch.iter().zip(results) {
+            let result = if matches!(&result, FolderFileScan::Serial) {
+                scan_folder_file(path, &searcher, &mmap_query, mmap_options, &cancel, true)
+            } else {
+                result
+            };
+            match result {
+                FolderFileScan::Cancelled => {
+                    sink.truncated = truncated;
+                    sink.skipped = skipped;
+                    sink.flush(true, true, None, true);
+                    return;
+                }
+                FolderFileScan::Skipped => {
+                    skipped += 1;
+                    sink.skipped = skipped;
+                    sink.scanned_files += 1;
+                }
+                FolderFileScan::Empty | FolderFileScan::Serial => {
+                    sink.scanned_files += 1;
+                }
+                FolderFileScan::Hits {
+                    path,
+                    hits,
+                    file_truncated,
+                } => {
+                    sink.scanned_files += 1;
+                    let remaining = MAX_TOTAL.saturating_sub(total);
+                    if remaining == 0 {
+                        truncated = true;
+                        break 'batch;
+                    }
+                    let take = hits.len().min(remaining);
+                    if take < hits.len() || file_truncated {
+                        truncated = true;
+                    }
+                    total += take;
+                    sink.rows
+                        .push(SearchRow::header(SearchTarget::Path(path.clone()), take));
+                    for (hit, preview) in hits.into_iter().take(take) {
+                        sink.rows.push(SearchRow::hit(
+                            SearchTarget::Path(path.clone()),
+                            hit,
+                            preview,
+                        ));
+                    }
+                }
+            }
+            sink.truncated = truncated;
+            sink.maybe_flush();
+        }
+        if total >= MAX_TOTAL {
+            truncated = true;
+            break;
+        }
+    }
+    if total >= MAX_TOTAL {
+        truncated = true;
+    }
+    sink.truncated = truncated;
+    sink.skipped = skipped;
+    sink.flush(true, false, None, true);
+}
+
+fn scan_documents_stream(
+    inputs: Vec<SearchInput>,
+    query: String,
+    options: search::SearchOptions,
+    cancel: Arc<AtomicBool>,
+    tx: async_channel::Sender<SearchBatch>,
+) {
+    const MAX_PER_FILE: usize = 200;
+    const MAX_TOTAL: usize = 2000;
+    let mut sink = SearchBatchSink::new(tx);
+    let searcher = match search::Searcher::new(&query, options) {
+        Ok(searcher) => searcher,
+        Err(err) => {
+            sink.flush(true, false, Some(err.to_string()), true);
+            return;
+        }
+    };
+    let mmap_query = if options.regex {
+        zpad_search::SearchQuery::Regex(query.clone())
+    } else {
+        zpad_search::SearchQuery::Literal(query.clone())
+    };
+    let mmap_options = zpad_search::SearchOptions {
+        case_sensitive: options.case_sensitive,
+        whole_word: options.whole_word,
+    };
+    let mut total = 0usize;
+    let mut truncated = false;
+    let count = inputs.len();
+    for (position, input) in inputs.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            sink.flush(true, true, None, true);
+            return;
+        }
+        let remaining = MAX_TOTAL.saturating_sub(total);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let per_file = remaining.min(MAX_PER_FILE);
+        let target = match &input {
+            SearchInput::Snapshot { target, .. } | SearchInput::Mmap { target, .. } => {
+                target.clone()
+            }
+        };
+        match input {
+            SearchInput::Snapshot { snapshot, .. } => {
+                let (mut hits, cancelled) = search_snapshot_hits(
+                    &searcher,
+                    &query,
+                    options,
+                    &snapshot,
+                    per_file + 1,
+                    &cancel,
+                );
+                if cancelled {
+                    sink.flush(true, true, None, true);
+                    return;
+                }
+                sink.scanned_files += 1;
+                if hits.is_empty() {
+                    sink.maybe_flush();
+                    continue;
+                }
+                if hits.len() > per_file {
+                    hits.truncate(per_file);
+                    truncated = true;
+                }
+                total += hits.len();
+                sink.rows
+                    .push(SearchRow::header(target.clone(), hits.len()));
+                let rope = snapshot.rope();
+                for hit in hits {
+                    let line_start =
+                        rope.point_to_offset(gpui_monaco::text::Point::new(hit.line as u32, 0));
+                    let line_len = rope.line_len(hit.line as u32) as usize;
+                    let line_text = rope.slice(line_start..line_start + line_len).to_string();
+                    let preview = clip_preview(&line_text, hit.column);
+                    sink.rows.push(SearchRow::hit(target.clone(), hit, preview));
+                }
+                if let SearchTarget::Doc(doc) = target {
+                    sink.versions.push((doc, snapshot.version() as u64));
+                }
+            }
+            SearchInput::Mmap {
+                snapshot, index, ..
+            } => {
+                let outcome = match zpad_search::search(
+                    &snapshot,
+                    &mmap_query,
+                    mmap_options,
+                    per_file + 1,
+                    &cancel,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        sink.flush(true, false, Some(err.to_string()), true);
+                        return;
+                    }
+                };
+                if outcome.cancelled {
+                    sink.flush(true, true, None, true);
+                    return;
+                }
+                sink.scanned_files += 1;
+                if !outcome.is_current(&snapshot) {
+                    sink.maybe_flush();
+                    continue;
+                }
+                let mut hits = outcome.hits;
+                if hits.is_empty() {
+                    sink.maybe_flush();
+                    continue;
+                }
+                if hits.len() > per_file {
+                    hits.truncate(per_file);
+                    truncated = true;
+                }
+                if outcome.truncated {
+                    truncated = true;
+                }
+                total += hits.len();
+                sink.rows
+                    .push(SearchRow::header(target.clone(), hits.len()));
+                for hit in hits {
+                    let line = snapshot.line_of_offset(&index, hit.start).unwrap_or(0);
+                    let line_start = snapshot.line_start(&index, line).unwrap_or(0);
+                    let line_text = snapshot.line_text(&index, line).unwrap_or("");
+                    let column =
+                        usize::try_from(hit.start.saturating_sub(line_start)).unwrap_or(usize::MAX);
+                    let preview = clip_preview(line_text, column);
+                    sink.rows.push(SearchRow::hit(
+                        target.clone(),
+                        search::Hit {
+                            start: usize::try_from(hit.start).unwrap_or(usize::MAX),
+                            end: usize::try_from(hit.end).unwrap_or(usize::MAX),
+                            line: usize::try_from(line).unwrap_or(usize::MAX),
+                            column,
+                        },
+                        preview,
+                    ));
+                }
+                if let SearchTarget::Doc(doc) = target {
+                    sink.versions.push((doc, outcome.version));
+                }
+            }
+        }
+        sink.truncated = truncated;
+        sink.maybe_flush();
+        if total >= MAX_TOTAL && (position + 1 < count || truncated) {
+            truncated = true;
+            break;
+        }
+    }
+    if total >= MAX_TOTAL {
+        truncated = true;
+    }
+    sink.truncated = truncated;
+    sink.flush(true, false, None, true);
 }
 
 /// Scans snapshots off the UI thread. Matches are grouped by document, with
@@ -26108,6 +27225,7 @@ fn search_snapshot_hits(
     (hits, false)
 }
 
+#[cfg(test)]
 fn scan_documents(
     inputs: Vec<SearchInput>,
     query: &str,
@@ -26850,6 +27968,7 @@ fn hex_search_preview(bytes: &[u8], offset: usize, length: usize) -> String {
     format!("{hex}  |{ascii}|")
 }
 
+#[cfg(test)]
 fn scan_folder(
     root: PathBuf,
     query: &str,
@@ -27457,33 +28576,32 @@ fn clip_preview(line: &str, column: usize) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_overlay(
-    query: &str,
-    history: &[String],
-    scope: SearchScope,
-    rows: &[SearchListRow],
-    selected: usize,
-    filter_label: Option<&str>,
-    include_filter: &str,
-    exclude_filter: &str,
-    case: bool,
-    word: bool,
-    regex: bool,
-    hex: bool,
-    preserve_case: bool,
-    busy: bool,
-    error: &str,
-    truncated: bool,
-    skipped: usize,
-    surface: u32,
-    hover: u32,
-    border: u32,
-    text: u32,
-    muted: u32,
-    accent: u32,
-    cx: &mut Context<ZPad>,
-) -> impl IntoElement {
+fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl IntoElement {
+    let rows = props.rows.clone();
+    let history = props.history.clone();
+    let query = props.query.as_str();
+    let scope = props.scope;
+    let selected = props.selected;
+    let filter_label = props.filter_label.as_deref();
+    let include_filter = props.include_filter.as_str();
+    let exclude_filter = props.exclude_filter.as_str();
+    let case = props.case;
+    let word = props.word;
+    let regex = props.regex;
+    let hex = props.hex;
+    let preserve_case = props.preserve_case;
+    let busy = props.busy;
+    let error = props.error.as_str();
+    let truncated = props.truncated;
+    let skipped = props.skipped;
+    let scanned_files = props.scanned_files;
+    let found_matches = props.matches;
+    let surface = props.surface;
+    let hover = props.hover;
+    let border = props.border;
+    let text = props.text;
+    let muted = props.muted;
+    let accent = props.accent;
     let mut list = div()
         .id("search-results")
         .flex()
@@ -27495,6 +28613,7 @@ fn search_overlay(
         list = list.overflow_y_scroll();
     }
     if query.is_empty() && !history.is_empty() {
+        let clear_view = view.clone();
         list = list.child(
             div()
                 .h(px(22.))
@@ -27512,12 +28631,18 @@ fn search_overlay(
                         .rounded(px(3.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(rgba(hover)))
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_search_history(cx)))
+                        .on_click(move |_, _, cx| {
+                            let _ = clear_view.update(cx, |this, cx| {
+                                this.clear_search_history(cx);
+                            });
+                        })
                         .child("Clear"),
                 ),
         );
         for (index, item) in history.iter().cloned().enumerate() {
             let query = item.clone();
+            let row_view = view.clone();
+            let remove_view = view.clone();
             list = list.child(
                 div()
                     .id(("search-history-row", index))
@@ -27530,9 +28655,11 @@ fn search_overlay(
                     .text_size(px(11.))
                     .text_color(rgba(text))
                     .hover(move |style| style.bg(rgba(hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.use_search_history(query.clone(), cx);
-                    }))
+                    .on_click(move |_, _, cx| {
+                        let _ = row_view.update(cx, |this, cx| {
+                            this.use_search_history(query.clone(), cx);
+                        });
+                    })
                     .child(clip_text(&item, 100))
                     .child(div().flex_1())
                     .child(
@@ -27542,37 +28669,35 @@ fn search_overlay(
                             .rounded(px(3.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgba(hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.remove_search_history(index, cx);
-                            }))
+                            .on_click(move |_, _, cx| {
+                                let _ = remove_view.update(cx, |this, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_search_history(index, cx);
+                                });
+                            })
                             .child("×"),
                     ),
             );
         }
     } else if rows.is_empty() {
         let message = if busy {
-            "Searching…"
+            format!("Searching… {scanned_files} files scanned · {found_matches} matches")
         } else if !error.is_empty() {
-            error
+            error.to_string()
         } else if query.is_empty() {
-            "Type a query and press Enter"
+            "Type a query and press Enter".to_string()
         } else {
-            "No matches"
+            "No matches".to_string()
         };
         list = list.child(
             div()
                 .p(px(12.))
                 .text_size(px(11.))
                 .text_color(rgba(if error.is_empty() { muted } else { accent }))
-                .child(message.to_string()),
+                .child(message),
         );
     }
     if !rows.is_empty() {
-        // Only the visible window is built. The old code created one element
-        // per row (up to 2001) on every frame while the panel was open.
-        let rows = Rc::new(rows.to_vec());
-        let view = cx.entity().downgrade();
         let list_rows = uniform_list("search-results-list", rows.len(), {
             let rows = rows.clone();
             let view = view.clone();
@@ -27670,7 +28795,7 @@ fn search_overlay(
         list = list.child(list_rows);
     }
     let toggle =
-        |id: &'static str, label: &'static str, on: bool, cx: &mut Context<ZPad>, which: u8| {
+        |id: &'static str, label: &'static str, on: bool, which: u8, view: WeakEntity<ZPad>| {
             div()
                 .id(id)
                 .h(px(22.))
@@ -27682,24 +28807,26 @@ fn search_overlay(
                 .text_size(px(11.))
                 .when(on, |el| el.bg(rgba(accent)))
                 .when(!on, |el| el.bg(rgba(border)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if which == 8 {
-                        this.search_preserve_case = !this.search_preserve_case;
-                        cx.notify();
-                        return;
-                    }
-                    match which {
-                        0 => this.search_case = !this.search_case,
-                        1 => this.search_word = !this.search_word,
-                        2 => this.search_regex = !this.search_regex,
-                        3 => this.search_scope = SearchScope::CurrentFile,
-                        4 => this.search_scope = SearchScope::OpenFiles,
-                        5 => this.search_scope = SearchScope::Workspace,
-                        7 => this.search_scope = SearchScope::Selection,
-                        _ => this.search_hex = !this.search_hex,
-                    }
-                    this.search_input_changed(cx);
-                }))
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if which == 8 {
+                            this.search_preserve_case = !this.search_preserve_case;
+                            cx.notify();
+                            return;
+                        }
+                        match which {
+                            0 => this.search_case = !this.search_case,
+                            1 => this.search_word = !this.search_word,
+                            2 => this.search_regex = !this.search_regex,
+                            3 => this.search_scope = SearchScope::CurrentFile,
+                            4 => this.search_scope = SearchScope::OpenFiles,
+                            5 => this.search_scope = SearchScope::Workspace,
+                            7 => this.search_scope = SearchScope::Selection,
+                            _ => this.search_hex = !this.search_hex,
+                        }
+                        this.search_input_changed(cx);
+                    });
+                })
                 .child(label)
         };
     let matches = rows.iter().filter(|row| !row.header).count();
@@ -27707,7 +28834,7 @@ fn search_overlay(
     let status = if !error.is_empty() {
         error.to_string()
     } else if busy {
-        "Searching…".into()
+        format!("Searching… {scanned_files} files · {found_matches} matches")
     } else if matches == 0 {
         String::new()
     } else {
@@ -27720,6 +28847,13 @@ fn search_overlay(
         }
         status
     };
+    let close_view = view.clone();
+    let filter_clear_view = view.clone();
+    let collapse_view = view.clone();
+    let expand_view = view.clone();
+    let replace_view = view.clone();
+    let mark_view = view.clone();
+    let cancel_view = view.clone();
     div()
         .absolute()
         .inset(px(0.))
@@ -27761,11 +28895,13 @@ fn search_overlay(
                                 .text_size(px(11.))
                                 .text_color(rgba(muted))
                                 .hover(move |style| style.bg(rgba(hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.stop_search();
-                                    this.search_busy = false;
-                                    this.close_search_panel(cx);
-                                }))
+                                .on_click(move |_, _, cx| {
+                                    let _ = close_view.update(cx, |this, cx| {
+                                        this.stop_search();
+                                        this.search_busy = false;
+                                        this.close_search_panel(cx);
+                                    });
+                                })
                                 .child("Close"),
                         ),
                 )
@@ -27804,9 +28940,11 @@ fn search_overlay(
                                     .id("search-filter-clear")
                                     .px(px(4.))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.filter_search_file(None, cx);
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = filter_clear_view.update(cx, |this, cx| {
+                                            this.filter_search_file(None, cx);
+                                        });
+                                    })
                                     .child("×"),
                             ),
                     )
@@ -27819,41 +28957,41 @@ fn search_overlay(
                             "search-scope-current",
                             "Current",
                             scope == SearchScope::CurrentFile,
-                            cx,
                             3,
+                            view.clone(),
                         ))
                         .child(toggle(
                             "search-scope-selection",
                             "Selection",
                             scope == SearchScope::Selection,
-                            cx,
                             7,
+                            view.clone(),
                         ))
                         .child(toggle(
                             "search-scope-open",
                             "Open Files",
                             scope == SearchScope::OpenFiles,
-                            cx,
                             4,
+                            view.clone(),
                         ))
                         .child(toggle(
                             "search-scope-workspace",
                             "Workspace",
                             scope == SearchScope::Workspace,
-                            cx,
                             5,
+                            view.clone(),
                         ))
                         .child(div().w(px(6.)))
-                        .child(toggle("search-case", "Aa", case, cx, 0))
-                        .child(toggle("search-word", "ab", word, cx, 1))
-                        .child(toggle("search-regex", ".*", regex, cx, 2))
-                        .child(toggle("search-hex", "0x", hex, cx, 6))
+                        .child(toggle("search-case", "Aa", case, 0, view.clone()))
+                        .child(toggle("search-word", "ab", word, 1, view.clone()))
+                        .child(toggle("search-regex", ".*", regex, 2, view.clone()))
+                        .child(toggle("search-hex", "0x", hex, 6, view.clone()))
                         .child(toggle(
                             "search-preserve-case",
                             "Preserve",
                             preserve_case,
-                            cx,
                             8,
+                            view.clone(),
                         ))
                         .when(scope == SearchScope::Workspace && !rows.is_empty(), |el| {
                             el.child(
@@ -27868,9 +29006,11 @@ fn search_overlay(
                                     .text_size(px(10.))
                                     .text_color(rgba(muted))
                                     .hover(move |style| style.bg(rgba(hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.collapse_all_search_files(cx);
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = collapse_view.update(cx, |this, cx| {
+                                            this.collapse_all_search_files(cx);
+                                        });
+                                    })
                                     .child("Collapse"),
                             )
                             .child(
@@ -27885,9 +29025,11 @@ fn search_overlay(
                                     .text_size(px(10.))
                                     .text_color(rgba(muted))
                                     .hover(move |style| style.bg(rgba(hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.expand_all_search_files(cx);
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = expand_view.update(cx, |this, cx| {
+                                            this.expand_all_search_files(cx);
+                                        });
+                                    })
                                     .child("Expand"),
                             )
                         })
@@ -27907,13 +29049,15 @@ fn search_overlay(
                                         .text_size(px(11.))
                                         .bg(rgba(border))
                                         .hover(move |style| style.bg(rgba(hover)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.begin_prompt(
-                                                PromptKind::SearchReplace,
-                                                String::new(),
-                                                cx,
-                                            );
-                                        }))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = replace_view.update(cx, |this, cx| {
+                                                this.begin_prompt(
+                                                    PromptKind::SearchReplace,
+                                                    String::new(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
                                         .child("Replace…"),
                                 )
                             },
@@ -27931,9 +29075,11 @@ fn search_overlay(
                                     .text_size(px(11.))
                                     .bg(rgba(border))
                                     .hover(move |style| style.bg(rgba(hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mark_search_results(cx);
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = mark_view.update(cx, |this, cx| {
+                                            this.mark_search_results(cx);
+                                        });
+                                    })
                                     .child("Mark All"),
                             )
                         })
@@ -27959,9 +29105,11 @@ fn search_overlay(
                                     .text_size(px(11.))
                                     .bg(rgba(border))
                                     .hover(move |style| style.bg(rgba(hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_search(cx);
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = cancel_view.update(cx, |this, cx| {
+                                            this.cancel_search(cx);
+                                        });
+                                    })
                                     .child("Cancel"),
                             )
                         })
@@ -27977,7 +29125,7 @@ fn search_overlay(
                                 label: &'static str,
                                 value: &str,
                                 include: bool,
-                                cx: &mut Context<ZPad>| {
+                                view: WeakEntity<ZPad>| {
                         let clear_id = if include {
                             "search-include-clear"
                         } else {
@@ -27988,6 +29136,9 @@ fn search_overlay(
                         } else {
                             clip_text(value, 40)
                         };
+                        let prompt_view = view.clone();
+                        let clear_view = view.clone();
+                        let has_value = !value.is_empty();
                         div()
                             .id(id)
                             .h(px(22.))
@@ -28000,38 +29151,42 @@ fn search_overlay(
                             .text_size(px(10.))
                             .text_color(rgba(if value.is_empty() { muted } else { text }))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let current = if include {
-                                    this.search_include_filter.clone()
-                                } else {
-                                    this.search_exclude_filter.clone()
-                                };
-                                this.begin_prompt(
-                                    PromptKind::SearchFilter { include },
-                                    current,
-                                    cx,
-                                );
-                            }))
+                            .on_click(move |_, _, cx| {
+                                let _ = prompt_view.update(cx, |this, cx| {
+                                    let current = if include {
+                                        this.search_include_filter.clone()
+                                    } else {
+                                        this.search_exclude_filter.clone()
+                                    };
+                                    this.begin_prompt(
+                                        PromptKind::SearchFilter { include },
+                                        current,
+                                        cx,
+                                    );
+                                });
+                            })
                             .child(format!("{label}: {shown}"))
-                            .when(!value.is_empty(), |el| {
+                            .when(has_value, |el| {
                                 el.child(
                                     div()
                                         .id(clear_id)
                                         .px(px(3.))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if include {
-                                                this.search_include_filter.clear();
-                                            } else {
-                                                this.search_exclude_filter.clear();
-                                            }
-                                            if !this.search_query.is_empty() {
-                                                this.run_search(cx);
-                                            } else {
-                                                cx.notify();
-                                            }
-                                        }))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = clear_view.update(cx, |this, cx| {
+                                                cx.stop_propagation();
+                                                if include {
+                                                    this.search_include_filter.clear();
+                                                } else {
+                                                    this.search_exclude_filter.clear();
+                                                }
+                                                if !this.search_query.is_empty() {
+                                                    this.run_search(cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
                                         .child("×"),
                                 )
                             })
@@ -28046,14 +29201,14 @@ fn search_overlay(
                                 "Include",
                                 include_filter,
                                 true,
-                                cx,
+                                view.clone(),
                             ))
                             .child(chip(
                                 "search-exclude-chip",
                                 "Exclude",
                                 exclude_filter,
                                 false,
-                                cx,
+                                view.clone(),
                             )),
                     )
                 })
@@ -29278,7 +30433,7 @@ fn character_panel_overlay(
 fn diff_side_button(
     id: &'static str,
     label: &str,
-    cx: &mut Context<ZPad>,
+    view: WeakEntity<ZPad>,
     action: impl Fn(&mut ZPad, &mut Window, &mut Context<ZPad>) + 'static,
 ) -> impl IntoElement {
     div()
@@ -29293,7 +30448,9 @@ fn diff_side_button(
         .border_color(gpui::rgba(0x88888855))
         .text_size(px(11.))
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        .on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| action(this, window, cx));
+        })
         .child(label.to_string())
 }
 
@@ -29305,7 +30462,7 @@ fn diff_toggle_button(
     muted: u32,
     accent: u32,
     border: u32,
-    cx: &mut Context<ZPad>,
+    view: WeakEntity<ZPad>,
     action: impl Fn(&mut ZPad, &mut Context<ZPad>) + 'static,
 ) -> impl IntoElement {
     div()
@@ -29321,7 +30478,9 @@ fn diff_toggle_button(
         .text_color(rgba(if active { accent } else { muted }))
         .cursor_pointer()
         .child(format!("{} {label}", if active { "✓" } else { "·" }))
-        .on_click(cx.listener(move |this, _, _window, cx| action(this, cx)))
+        .on_click(move |_, _window, cx| {
+            let _ = view.update(cx, |this, cx| action(this, cx));
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -29335,7 +30494,7 @@ fn diff_picker_overlay(
     text: u32,
     muted: u32,
     _accent: u32,
-    cx: &mut Context<ZPad>,
+    view: WeakEntity<ZPad>,
 ) -> impl IntoElement {
     let mut panel = div()
         .id("diff-picker")
@@ -29378,6 +30537,8 @@ fn diff_picker_overlay(
     }
     for (index, item) in items.iter().cloned().enumerate() {
         let id = ("diff-pick-row", index);
+        let row_view = view.clone();
+        let source = item.source.clone();
         panel = panel.child(
             div()
                 .id(id)
@@ -29414,12 +30575,355 @@ fn diff_picker_overlay(
                                 .child(item.detail),
                         ),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_diff_side_source(side, item.source.clone(), window, cx);
-                })),
+                .on_click(move |_, window, cx| {
+                    let _ = row_view.update(cx, |this, cx| {
+                        this.set_diff_side_source(side, source.clone(), window, cx);
+                    });
+                }),
         );
     }
     panel
+}
+
+fn diff_panel_view(snapshot: &DiffSnapshot, view: WeakEntity<ZPad>) -> impl IntoElement {
+    let compare = snapshot.compare.clone();
+    let diff = snapshot.diff.clone();
+    let hunks = snapshot.hunks.clone();
+    let picker = snapshot.picker;
+    let picker_items = snapshot.picker_items.clone();
+    let picker_loading = snapshot.picker_loading;
+    let diff_loading = snapshot.diff_loading;
+    let diff_error = snapshot.diff_error.clone();
+    let surface = snapshot.surface;
+    let hover = snapshot.hover;
+    let border = snapshot.border;
+    let text = snapshot.text;
+    let muted = snapshot.muted;
+    let accent = snapshot.accent;
+    let panel = div()
+        .id("diff-panel")
+        .relative()
+        .w(px(snapshot.width))
+        .h(px(snapshot.height))
+        .flex()
+        .flex_col()
+        .p(px(8.))
+        .rounded(px(12.))
+        .bg(rgba(surface))
+        .border(px(1.))
+        .border_color(rgba(border))
+        .shadow_lg()
+        .child(
+            div()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .child(div().text_size(px(14.)).child("Compare Text"))
+                .child(diff_side_button(
+                    "diff-a",
+                    &format!("A: {} ▾", clip_text(&compare.a_label, 26)),
+                    view.clone(),
+                    |this, _window, cx| {
+                        this.toggle_diff_picker(0, cx);
+                    },
+                ))
+                .child(diff_side_button(
+                    "diff-b",
+                    &format!("B: {} ▾", clip_text(&compare.b_label, 26)),
+                    view.clone(),
+                    |this, _window, cx| {
+                        this.toggle_diff_picker(1, cx);
+                    },
+                ))
+                .child(diff_side_button(
+                    "diff-run",
+                    "Compare",
+                    view.clone(),
+                    |this, window, cx| this.build_diff(window, cx),
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "{} hunk{}",
+                            hunks.len(),
+                            if hunks.len() == 1 { "" } else { "s" }
+                        )),
+                )
+                .child(diff_side_button(
+                    "diff-prev",
+                    "↑",
+                    view.clone(),
+                    |this, _window, cx| this.diff_hunk(false, cx),
+                ))
+                .child(diff_side_button(
+                    "diff-next",
+                    "↓",
+                    view.clone(),
+                    |this, _window, cx| this.diff_hunk(true, cx),
+                ))
+                .child({
+                    let close_view = view.clone();
+                    div()
+                        .id("diff-close")
+                        .px(px(8.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = close_view.update(cx, |this, cx| {
+                                this.close_diff(cx);
+                            });
+                        })
+                        .child("Close")
+                }),
+        )
+        .child(
+            div()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .child(diff_toggle_button(
+                    "diff-ignore-ws",
+                    "Ignore WS",
+                    snapshot.ignore_whitespace,
+                    muted,
+                    accent,
+                    border,
+                    view.clone(),
+                    |this, cx| this.toggle_diff_option(0, cx),
+                ))
+                .child(diff_toggle_button(
+                    "diff-ignore-case",
+                    "Ignore case",
+                    snapshot.ignore_case,
+                    muted,
+                    accent,
+                    border,
+                    view.clone(),
+                    |this, cx| this.toggle_diff_option(1, cx),
+                ))
+                .child(diff_toggle_button(
+                    "diff-ignore-blank",
+                    "Ignore blank",
+                    snapshot.ignore_blank_lines,
+                    muted,
+                    accent,
+                    border,
+                    view.clone(),
+                    |this, cx| this.toggle_diff_option(2, cx),
+                ))
+                .child(div().flex_1())
+                .child(diff_side_button(
+                    "diff-copy-patch",
+                    "Copy patch",
+                    view.clone(),
+                    |this, _window, cx| this.copy_diff_patch(cx),
+                ))
+                .child(diff_side_button(
+                    "diff-export-patch",
+                    "Export…",
+                    view.clone(),
+                    |this, _window, cx| this.export_diff_patch(cx),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(8.))
+                .when(!hunks.is_empty(), |body| {
+                    let hunk_view = view.clone();
+                    let list_state = snapshot.hunk_list.clone();
+                    let hunks_for_list = hunks.clone();
+                    let apply_a = compare.a_target.is_some();
+                    let apply_b = compare.b_target.is_some();
+                    let hunk_list = gpui::list(list_state, move |index, _window, _cx| {
+                        let Some(hunk) = hunks_for_list.get(index) else {
+                            return div().into_any_element();
+                        };
+                        let click_view = hunk_view.clone();
+                        let revert_view = hunk_view.clone();
+                        let mut block = div()
+                            .id(("diff-hunk", index))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .p(px(6.))
+                            .rounded(px(6.))
+                            .bg(rgba(border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(10.))
+                                            .text_color(rgba(muted))
+                                            .child(format!(
+                                                "L{} · -{} +{}",
+                                                hunk.old_start_line + 1,
+                                                hunk.removed_count(),
+                                                hunk.added_count()
+                                            )),
+                                    )
+                                    .when(apply_a, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("diff-hunk-apply", index))
+                                                .px(px(5.))
+                                                .py(px(2.))
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .text_size(px(9.))
+                                                .bg(rgba(accent))
+                                                .text_color(gpui::white())
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = click_view.update(cx, |this, cx| {
+                                                        this.apply_diff_hunk(index, 0, window, cx);
+                                                    });
+                                                })
+                                                .child("Apply hunk"),
+                                        )
+                                    })
+                                    .when(apply_b, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("diff-hunk-revert", index))
+                                                .px(px(5.))
+                                                .py(px(2.))
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .text_size(px(9.))
+                                                .bg(rgba(accent))
+                                                .text_color(gpui::white())
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = revert_view.update(cx, |this, cx| {
+                                                        this.apply_diff_hunk(index, 1, window, cx);
+                                                    });
+                                                })
+                                                .child("Revert hunk"),
+                                        )
+                                    }),
+                            );
+                        for line in hunk.preview.iter().take(8) {
+                            let color = match line.tag {
+                                '-' => 0xFFF08A8A,
+                                '+' => 0xFF86D88F,
+                                _ => muted,
+                            };
+                            block = block.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgba(color))
+                                    .font_family("monospace")
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(format!(
+                                        "{} {}",
+                                        line.tag,
+                                        line.text.trim_end_matches(['\r', '\n'])
+                                    )),
+                            );
+                        }
+                        if hunk.preview.len() > 8 {
+                            block = block.child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgba(muted))
+                                    .child(format!("… +{} lines", hunk.preview.len() - 8)),
+                            );
+                        }
+                        block.into_any_element()
+                    })
+                    .flex_1()
+                    .min_h(px(0.));
+                    body.child(
+                        div()
+                            .id("diff-hunks")
+                            .w(px(258.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .pr(px(4.))
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(rgba(muted))
+                                    .child("Hunks · apply or revert into an open document"),
+                            )
+                            .child(hunk_list),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .when_some(diff.clone(), |area, diff| area.child(diff))
+                        .when(diff.is_none(), |area| {
+                            let (message, color) = if diff_loading {
+                                ("Loading comparison…".to_string(), muted)
+                            } else if let Some(err) = diff_error {
+                                (err, 0xFFF08A8A)
+                            } else {
+                                ("The two sides are identical.".to_string(), muted)
+                            };
+                            area.flex().items_center().justify_center().child(
+                                div()
+                                    .id("diff-status-message")
+                                    .px(px(12.))
+                                    .text_size(px(12.))
+                                    .text_color(rgba(color))
+                                    .child(message),
+                            )
+                        }),
+                ),
+        )
+        .when_some(picker, |panel, side| {
+            panel.child(diff_picker_overlay(
+                side,
+                picker_items.as_slice(),
+                picker_loading,
+                surface,
+                hover,
+                border,
+                text,
+                muted,
+                accent,
+                view.clone(),
+            ))
+        });
+    let close_view = view.clone();
+    let stop_view = view;
+    div()
+        .id("diff-backdrop")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .occlude()
+        .on_click(move |_, _, cx| {
+            let _ = close_view.update(cx, |this, cx| {
+                this.close_diff(cx);
+            });
+        })
+        .child(panel.on_click(move |_, _, cx| {
+            let _ = stop_view.update(cx, |_, cx| cx.stop_propagation());
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36828,6 +38332,144 @@ mod tests {
         assert_eq!(scan.rows[0].count, 200);
         assert_eq!(scan.rows.len(), 201);
         assert!(scan.truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_search_stream_emits_incremental_batches_and_reports_progress() {
+        let dir = std::env::temp_dir().join(format!(
+            "zpad-folder-stream-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..2 {
+            let mut body = String::new();
+            for _ in 0..120 {
+                body.push_str("needle line\n");
+            }
+            std::fs::write(dir.join(format!("file-{index}.txt")), body).unwrap();
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        scan_folder_stream(
+            dir.clone(),
+            "needle".into(),
+            search::SearchOptions::default(),
+            cancel.clone(),
+            false,
+            SearchPathFilter::default(),
+            tx,
+        );
+        let mut batches = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            batches.push(batch);
+        }
+        assert!(batches.len() >= 2, "expected progressive batches");
+        assert!(
+            batches
+                .iter()
+                .any(|batch| !batch.done && batch.rows.iter().any(|row| row.hit.is_some()))
+        );
+        let rows: Vec<SearchRow> = batches
+            .iter_mut()
+            .flat_map(|batch| std::mem::take(&mut batch.rows))
+            .collect();
+        assert_eq!(rows.iter().filter(|row| row.hit.is_some()).count(), 240);
+        assert_eq!(rows.iter().filter(|row| row.hit.is_none()).count(), 2);
+        assert!(
+            rows.iter()
+                .filter_map(|row| row.hit.as_ref())
+                .all(|hit| hit.line < 120)
+        );
+        let last = batches.last().unwrap();
+        assert!(last.done);
+        assert!(!last.cancelled);
+        assert_eq!(last.scanned_files, 2);
+        assert!(last.error.is_none());
+
+        let (tx, rx) = async_channel::unbounded();
+        scan_folder_stream(
+            dir.clone(),
+            "needle".into(),
+            search::SearchOptions::default(),
+            Arc::new(AtomicBool::new(true)),
+            false,
+            SearchPathFilter::default(),
+            tx,
+        );
+        let batch = rx.try_recv().unwrap();
+        assert!(batch.done);
+        assert!(batch.cancelled);
+        assert!(batch.rows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_tree_rows_share_entries_and_show_loading_and_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "zpad-tree-rows-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("sub/inner.txt"), "b").unwrap();
+        let root_listing = files::read_dir_entries(&dir, false);
+        let tree = files::Tree::new(&dir, false).with_listing(dir.clone(), root_listing);
+        let sub_path = tree
+            .children(&dir)
+            .unwrap()
+            .iter()
+            .find(|entry| entry.is_dir)
+            .unwrap()
+            .path
+            .clone();
+        let open: HashSet<PathBuf> = [sub_path.clone()].into_iter().collect();
+        let selection = HashSet::new();
+        let mut loading_rows = Vec::new();
+        collect_tree_rows(&tree, &dir, 0, &open, &selection, None, &mut loading_rows);
+        assert!(
+            loading_rows
+                .iter()
+                .any(|row| row.is_placeholder() && row.name().as_ref() == "Loading…")
+        );
+
+        let sub_listing = files::read_dir_entries(&sub_path, false);
+        let tree = tree.with_listing(sub_path.clone(), sub_listing);
+        let mut rows = Vec::new();
+        collect_tree_rows(&tree, &dir, 0, &open, &selection, None, &mut rows);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| !row.is_placeholder()));
+        let root_rows: Vec<&TreeRow> = rows.iter().filter(|row| row.depth == 0).collect();
+        let (
+            TreeRowKind::Entry {
+                siblings: first, ..
+            },
+            TreeRowKind::Entry {
+                siblings: second, ..
+            },
+        ) = (&root_rows[0].kind, &root_rows[1].kind)
+        else {
+            panic!("root rows must reference their directory listing");
+        };
+        assert!(Rc::ptr_eq(first, second));
+        assert_eq!(root_rows[0].name().as_ref(), "sub");
+        assert_eq!(root_rows[1].name().as_ref(), "a.txt");
+
+        let truncated_listing = files::DirListing {
+            truncated: true,
+            ..Default::default()
+        };
+        let truncated = tree.with_listing(sub_path, truncated_listing);
+        let mut rows = Vec::new();
+        collect_tree_rows(&truncated, &dir, 0, &open, &selection, None, &mut rows);
+        assert!(
+            rows.iter()
+                .any(|row| row.is_placeholder() && row.name().contains("more entries"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
