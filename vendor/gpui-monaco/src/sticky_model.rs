@@ -719,6 +719,46 @@ impl CodeEditor {
         options.sticky_scroll.enabled = !options.sticky_scroll.enabled;
         self.update_options(options, cx);
     }
+
+    /// The outline symbol header lines enclosing the primary cursor,
+    /// outermost first, from the sticky-scroll outline model. Each entry is
+    /// the trimmed source line (clipped to a short label). Empty until the
+    /// outline model has loaded or when the document has no symbols.
+    ///
+    /// Read-only: safe to call while rendering a host view; it never starts
+    /// a parse. Symbol providers used by the sticky model supply the scopes.
+    pub fn current_symbol_context(&self, cx: &gpui::App) -> Vec<String> {
+        let Some(elements) = self.sticky.elements.as_ref() else {
+            return Vec::new();
+        };
+        let row = self.cursors.primary().position.row;
+        let chain = enclosing(elements, row);
+        if chain.is_empty() {
+            return Vec::new();
+        }
+        let model = self.model().read(cx);
+        let rope = model.buffer().rope();
+        let line_count = rope.line_count();
+        chain
+            .into_iter()
+            .take(4)
+            .filter_map(|(start, _)| {
+                if start >= line_count {
+                    return None;
+                }
+                let line = rope.line(start);
+                let text = line.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let mut label: String = text.chars().take(48).collect();
+                if text.chars().count() > 48 {
+                    label.push('…');
+                }
+                Some(label)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

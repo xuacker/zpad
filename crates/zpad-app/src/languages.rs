@@ -1195,11 +1195,13 @@ pub struct WorkspaceSymbolRecord {
 }
 
 /// Language id for files whose grammar has a document-symbols tags query.
+#[allow(dead_code)]
 pub fn workspace_language_for_path(path: &std::path::Path) -> Option<&'static str> {
     let id = zpad_core::formatter::language_id_for_path(path)?;
     matches!(id, "go" | "python" | "c" | "cpp" | "shell" | "java" | "php").then_some(id)
 }
 
+#[allow(dead_code)]
 fn definition_grammar(id: &str) -> Option<(TsLanguage, &'static str)> {
     match id {
         "go" => Some((tree_sitter_go::LANGUAGE.into(), tree_sitter_go::TAGS_QUERY)),
@@ -1232,15 +1234,80 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+fn symbols_from_query(
+    language: &TsLanguage,
+    query: &gpui_monaco::syntax::tree_sitter::Query,
+    text: &str,
+) -> Vec<WorkspaceSymbolRecord> {
+    use gpui_monaco::syntax::tree_sitter::{Parser, QueryCursor, StreamingIterator};
+
+    if text.len() > 2 << 20 {
+        return Vec::new();
+    }
+    let mut parser = Parser::new();
+    if parser.set_language(language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let capture_names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+    while let Some(matched) = matches.next() {
+        let mut kind: Option<String> = None;
+        let mut name: Option<(String, usize)> = None;
+        for capture in matched.captures() {
+            let capture_name = capture_names[capture.index as usize];
+            if let Some(definition) = capture_name.strip_prefix("definition.") {
+                kind = Some(definition.to_string());
+            } else if capture_name == "name"
+                && let Ok(value) = capture.node.utf8_text(text.as_bytes())
+            {
+                let value = value.lines().next().unwrap_or("").trim().to_string();
+                if !value.is_empty() {
+                    name = Some((value, capture.node.start_byte()));
+                }
+            }
+        }
+        let (Some(kind), Some((name, start_byte))) = (kind, name) else {
+            continue;
+        };
+        let start_byte = start_byte.min(text.len());
+        let line_start = text[..start_byte]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let line = text[..start_byte]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count() as u32;
+        let column = text[line_start..start_byte].encode_utf16().count() as u32;
+        if !seen.insert((name.clone(), line, column)) {
+            continue;
+        }
+        out.push(WorkspaceSymbolRecord {
+            name,
+            kind,
+            line,
+            column,
+        });
+    }
+    out
+}
+
 /// Parses one file with the same tree-sitter tags query the Function List
 /// uses and returns flat definition symbols. Files in other languages give an
 /// empty list; syntax errors still yield whatever definitions tree-sitter
 /// recovered.
+#[allow(dead_code)]
 pub fn workspace_symbols_for_text(
     path: &std::path::Path,
     text: &str,
 ) -> Vec<WorkspaceSymbolRecord> {
-    use gpui_monaco::syntax::tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+    use gpui_monaco::syntax::tree_sitter::Query;
 
     let Some(id) = workspace_language_for_path(path) else {
         return Vec::new();
@@ -1251,13 +1318,6 @@ pub fn workspace_symbols_for_text(
     if text.len() > 1 << 20 {
         return Vec::new();
     }
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(text, None) else {
-        return Vec::new();
-    };
     SYMBOL_QUERIES.with(|queries| {
         let mut queries = queries.borrow_mut();
         let query = queries
@@ -1266,48 +1326,61 @@ pub fn workspace_symbols_for_text(
         let Some(query) = query.as_ref() else {
             return Vec::new();
         };
-        let capture_names = query.capture_names();
-        let mut cursor = QueryCursor::new();
-        let mut out = Vec::new();
-        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
-        while let Some(matched) = matches.next() {
-            let mut kind: Option<String> = None;
-            let mut name: Option<(String, usize)> = None;
-            for capture in matched.captures() {
-                let capture_name = capture_names[capture.index as usize];
-                if let Some(definition) = capture_name.strip_prefix("definition.") {
-                    kind = Some(definition.to_string());
-                } else if capture_name == "name"
-                    && let Ok(value) = capture.node.utf8_text(text.as_bytes())
-                {
-                    let value = value.lines().next().unwrap_or("").trim().to_string();
-                    if !value.is_empty() {
-                        name = Some((value, capture.node.start_byte()));
-                    }
-                }
-            }
-            let (Some(kind), Some((name, start_byte))) = (kind, name) else {
-                continue;
-            };
-            let start_byte = start_byte.min(text.len());
-            let line_start = text[..start_byte]
-                .rfind('\n')
-                .map(|index| index + 1)
-                .unwrap_or(0);
-            let line = text[..start_byte]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count() as u32;
-            let column = text[line_start..start_byte].encode_utf16().count() as u32;
-            out.push(WorkspaceSymbolRecord {
-                name,
-                kind,
-                line,
-                column,
-            });
-        }
-        out
+        symbols_from_query(&language, query, text)
     })
+}
+
+/// Parses a file with any language in the full registry whose grammar has a
+/// `tags.scm` query (Rust, JS/TS, JSON, Markdown, CSS and the ZPad grammars
+/// included). Used off the UI thread for quick navigation and definitions.
+pub fn workspace_symbols_for_text_with_registry(
+    path: &std::path::Path,
+    text: &str,
+    registry: &LanguageRegistry,
+) -> Vec<WorkspaceSymbolRecord> {
+    let Some(language) = registry.language_for_path(path) else {
+        return Vec::new();
+    };
+    workspace_symbols_for_language(&language, text)
+}
+
+/// The language-id variant for untitled documents that have no path.
+pub fn workspace_symbols_for_language_id(
+    language_id: &str,
+    text: &str,
+    registry: &LanguageRegistry,
+) -> Vec<WorkspaceSymbolRecord> {
+    let Some(language) = registry.language_for_id(language_id) else {
+        return Vec::new();
+    };
+    workspace_symbols_for_language(&language, text)
+}
+
+/// Parses `text` with one resolved registry language's tags query.
+pub fn workspace_symbols_for_language(
+    language: &Language,
+    text: &str,
+) -> Vec<WorkspaceSymbolRecord> {
+    let Some(grammar) = language.grammar.as_ref() else {
+        return Vec::new();
+    };
+    let Some(query) = grammar.tags_query() else {
+        return Vec::new();
+    };
+    symbols_from_query(grammar.ts_language(), query, text)
+}
+
+/// Whether a path resolves to a language with a tags query in `registry`.
+pub fn path_has_workspace_symbols(path: &std::path::Path, registry: &LanguageRegistry) -> bool {
+    registry
+        .language_for_path(path)
+        .and_then(|language| {
+            language
+                .grammar
+                .as_ref()
+                .and_then(|grammar| grammar.tags_query().map(|_| ()))
+        })
+        .is_some()
 }
 
 /// The official tree-sitter grammar for a ZPad language id, with its
@@ -1623,6 +1696,26 @@ mod tests {
         names.sort();
         names.dedup();
         names
+    }
+
+    #[test]
+    fn registry_symbols_cover_bundled_rust_grammar_and_shell() {
+        let registry = super::registry();
+        let records = super::workspace_symbols_for_text_with_registry(
+            std::path::Path::new("sample.rs"),
+            "struct Widget { field: u8 }\nimpl Widget {\n    fn render(&self) {}\n}\nfn main() {}\n",
+            &registry,
+        );
+        let names: Vec<&str> = records.iter().map(|record| record.name.as_str()).collect();
+        assert!(names.contains(&"Widget"), "{names:?}");
+        assert!(names.contains(&"render"), "{names:?}");
+        assert!(names.contains(&"main"), "{names:?}");
+        let by_id = super::workspace_symbols_for_language_id(
+            "shell",
+            "alpha() {\n  echo hi\n}\n",
+            &registry,
+        );
+        assert!(by_id.iter().any(|record| record.name == "alpha"));
     }
 
     #[test]

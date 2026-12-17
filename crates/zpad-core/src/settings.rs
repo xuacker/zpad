@@ -22,6 +22,7 @@ pub const MIN_WINDOW_HEIGHT: f32 = 520.0;
 pub const MAX_RECENT_FILES: usize = 20;
 pub const MAX_SEARCH_HISTORY: usize = 20;
 pub const MAX_REPLACE_HISTORY: usize = 20;
+pub const MAX_RECENT_COMMANDS: usize = 12;
 
 /// Files at or above this size open in the read-only mmap view. It is
 /// aligned with the legacy read-only threshold: a file that cannot be edited
@@ -206,6 +207,9 @@ pub struct Settings {
     /// Recently used replacement strings, newest first.
     #[serde(default)]
     pub replace_history: Vec<String>,
+    /// Recently executed command ids, newest first, for command palette ranking.
+    #[serde(default)]
+    pub recent_commands: Vec<String>,
     #[serde(default = "default_true")]
     pub restore_session: bool,
     #[serde(default = "default_true")]
@@ -304,6 +308,7 @@ impl Default for Settings {
             recent_times: BTreeMap::new(),
             search_history: Vec::new(),
             replace_history: Vec::new(),
+            recent_commands: Vec::new(),
             restore_session: true,
             confirm_close: true,
             preview_tabs: true,
@@ -655,6 +660,7 @@ impl Settings {
             .retain(|path, _| self.recent_files.contains(path) || self.recent_dirs.contains(path));
         normalize_string_list(&mut self.search_history, MAX_SEARCH_HISTORY);
         normalize_string_list(&mut self.replace_history, MAX_REPLACE_HISTORY);
+        normalize_string_list(&mut self.recent_commands, MAX_RECENT_COMMANDS);
     }
 
     fn now_unix_secs() -> u64 {
@@ -721,6 +727,18 @@ impl Settings {
         self.replace_history.retain(|item| item != replacement);
         self.replace_history.insert(0, replacement.to_string());
         self.replace_history.truncate(MAX_REPLACE_HISTORY);
+    }
+
+    /// Moves a command id to the front of the command palette recents.
+    /// Returns whether the list changed, so callers avoid a redundant write.
+    pub fn record_command(&mut self, id: &str) -> bool {
+        if id.is_empty() || self.recent_commands.first().is_some_and(|item| item == id) {
+            return false;
+        }
+        self.recent_commands.retain(|item| item != id);
+        self.recent_commands.insert(0, id.to_string());
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
+        true
     }
 
     pub fn language_override(&self, id: Option<&str>) -> Option<&LanguageOverride> {
@@ -895,6 +913,14 @@ mod tests {
         settings.record_search("   ");
         assert_eq!(settings.search_history.len(), MAX_SEARCH_HISTORY);
         assert_eq!(settings.search_history.first().unwrap(), "query 0");
+
+        for index in 0..(MAX_RECENT_COMMANDS + 3) {
+            assert!(settings.record_command(&format!("command-{index}")));
+        }
+        assert!(!settings.record_command(&format!("command-{}", MAX_RECENT_COMMANDS + 2)));
+        assert!(settings.record_command("command-0"));
+        assert_eq!(settings.recent_commands.len(), MAX_RECENT_COMMANDS);
+        assert_eq!(settings.recent_commands.first().unwrap(), "command-0");
     }
 
     #[test]

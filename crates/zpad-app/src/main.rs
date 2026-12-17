@@ -1457,6 +1457,68 @@ impl QuickFileEntry {
 }
 
 #[derive(Clone, Debug)]
+enum GotoAction {
+    File {
+        path: PathBuf,
+        /// Zero-based target line/column when the query had `file:line[:col]`.
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+    Line {
+        line: u32,
+        column: u32,
+    },
+    Symbol {
+        path: PathBuf,
+        line: u32,
+        column: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct GotoAnythingItem {
+    glyph: &'static str,
+    title: String,
+    detail: String,
+    action: GotoAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GotoQuery {
+    Files {
+        query: String,
+        target: Option<(u32, u32)>,
+    },
+    Line {
+        target: Option<(u32, u32)>,
+    },
+    CurrentSymbol(String),
+    WorkspaceSymbol(String),
+    FileSymbol {
+        file_query: String,
+        symbol_query: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct DefinitionCandidate {
+    path: PathBuf,
+    /// Zero-based line and UTF-16 column of the definition name.
+    line: u32,
+    column: u32,
+    kind: String,
+    /// 1-based line number and source line around the definition.
+    preview: Vec<(u32, String)>,
+}
+
+#[derive(Clone)]
+struct DefinitionPeekState {
+    symbol: String,
+    candidates: Vec<DefinitionCandidate>,
+    selected: usize,
+}
+
+#[derive(Clone, Debug)]
 struct WorkspaceSymbolItem {
     name: String,
     name_lower: String,
@@ -2139,7 +2201,20 @@ enum CommandId {
     ToggleMinimap,
     ToggleStickyScroll,
     SelectNextOccurrence,
+    SelectPreviousOccurrence,
     SelectAllOccurrences,
+    SkipNextOccurrence,
+    ExpandSelection,
+    ExpandLineSelection,
+    SelectToBracket,
+    JumpToBracket,
+    DuplicateSelection,
+    Transpose,
+    TransposeLetters,
+    ToggleFold,
+    FoldRecursively,
+    FoldAll,
+    UnfoldAll,
     AddCursorAbove,
     AddCursorBelow,
     AddCursorsToLineEnds,
@@ -2156,6 +2231,9 @@ enum CommandId {
     SearchReplace,
     SearchHistory,
     GoToLine,
+    GoToDefinition,
+    PeekDefinition,
+    FindAllMatches,
     ToggleSidebar,
     Fullscreen,
     ToggleDistractionFree,
@@ -2214,7 +2292,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 110] = [
+    const ALL: [CommandId; 126] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -2253,7 +2331,20 @@ impl CommandId {
         CommandId::ToggleMinimap,
         CommandId::ToggleStickyScroll,
         CommandId::SelectNextOccurrence,
+        CommandId::SelectPreviousOccurrence,
         CommandId::SelectAllOccurrences,
+        CommandId::SkipNextOccurrence,
+        CommandId::ExpandSelection,
+        CommandId::ExpandLineSelection,
+        CommandId::SelectToBracket,
+        CommandId::JumpToBracket,
+        CommandId::DuplicateSelection,
+        CommandId::Transpose,
+        CommandId::TransposeLetters,
+        CommandId::ToggleFold,
+        CommandId::FoldRecursively,
+        CommandId::FoldAll,
+        CommandId::UnfoldAll,
         CommandId::AddCursorAbove,
         CommandId::AddCursorBelow,
         CommandId::AddCursorsToLineEnds,
@@ -2270,6 +2361,9 @@ impl CommandId {
         CommandId::SearchReplace,
         CommandId::SearchHistory,
         CommandId::GoToLine,
+        CommandId::GoToDefinition,
+        CommandId::PeekDefinition,
+        CommandId::FindAllMatches,
         CommandId::ToggleSidebar,
         CommandId::Fullscreen,
         CommandId::ToggleDistractionFree,
@@ -2356,7 +2450,7 @@ impl CommandId {
             CommandId::DuplicateTab => "File: Duplicate Tab",
             CommandId::TogglePinTab => "File: Toggle Pinned Tab",
             CommandId::FilterWorkspace => "Workspace: Filter Files…",
-            CommandId::QuickOpen => "File: Quick Open…",
+            CommandId::QuickOpen => "Go to Anything…",
             CommandId::SplitRight => "View: Split Right",
             CommandId::SplitDown => "View: Split Down",
             CommandId::CloseSplit => "View: Close Split",
@@ -2367,10 +2461,23 @@ impl CommandId {
             CommandId::ToggleMinimap => "View: Toggle Minimap",
             CommandId::ToggleStickyScroll => "View: Toggle Sticky Scroll",
             CommandId::SelectNextOccurrence => "Edit: Select Next Occurrence",
+            CommandId::SelectPreviousOccurrence => "Edit: Select Previous Occurrence",
             CommandId::SelectAllOccurrences => "Edit: Select All Occurrences",
+            CommandId::SkipNextOccurrence => "Edit: Skip Next Occurrence",
+            CommandId::ExpandSelection => "Edit: Expand Selection",
+            CommandId::ExpandLineSelection => "Edit: Expand Line Selection",
+            CommandId::SelectToBracket => "Edit: Select to Bracket",
+            CommandId::JumpToBracket => "Edit: Go to Bracket",
+            CommandId::DuplicateSelection => "Edit: Duplicate Selection",
+            CommandId::Transpose => "Edit: Transpose Characters",
+            CommandId::TransposeLetters => "Edit: Transpose Letters",
+            CommandId::ToggleFold => "View: Toggle Fold",
+            CommandId::FoldRecursively => "View: Fold Recursively",
+            CommandId::FoldAll => "View: Fold All",
+            CommandId::UnfoldAll => "View: Unfold All",
             CommandId::AddCursorAbove => "Edit: Add Cursor Above",
             CommandId::AddCursorBelow => "Edit: Add Cursor Below",
-            CommandId::AddCursorsToLineEnds => "Edit: Add Cursors to Line Ends",
+            CommandId::AddCursorsToLineEnds => "Edit: Split Selection into Lines",
             CommandId::ToggleLineComment => "Edit: Toggle Line Comment",
             CommandId::ToggleBlockComment => "Edit: Toggle Block Comment",
             CommandId::IndentLines => "Edit: Indent Lines",
@@ -2384,6 +2491,9 @@ impl CommandId {
             CommandId::SearchReplace => "Search: Replace in Workspace…",
             CommandId::SearchHistory => "Search: Show History",
             CommandId::GoToLine => "Go to Line…",
+            CommandId::GoToDefinition => "Go to Definition",
+            CommandId::PeekDefinition => "Peek Definition",
+            CommandId::FindAllMatches => "Search: Find All Matches",
             CommandId::ToggleSidebar => "View: Toggle Sidebar",
             CommandId::Fullscreen => "View: Toggle Fullscreen",
             CommandId::ToggleDistractionFree => "View: Toggle Distraction-Free Mode",
@@ -2482,7 +2592,20 @@ impl CommandId {
             CommandId::ToggleMinimap => "toggle-minimap",
             CommandId::ToggleStickyScroll => "toggle-sticky-scroll",
             CommandId::SelectNextOccurrence => "select-next-occurrence",
+            CommandId::SelectPreviousOccurrence => "select-previous-occurrence",
             CommandId::SelectAllOccurrences => "select-all-occurrences",
+            CommandId::SkipNextOccurrence => "skip-next-occurrence",
+            CommandId::ExpandSelection => "expand-selection",
+            CommandId::ExpandLineSelection => "expand-line-selection",
+            CommandId::SelectToBracket => "select-to-bracket",
+            CommandId::JumpToBracket => "jump-to-bracket",
+            CommandId::DuplicateSelection => "duplicate-selection",
+            CommandId::Transpose => "transpose",
+            CommandId::TransposeLetters => "transpose-letters",
+            CommandId::ToggleFold => "toggle-fold",
+            CommandId::FoldRecursively => "fold-recursively",
+            CommandId::FoldAll => "fold-all",
+            CommandId::UnfoldAll => "unfold-all",
             CommandId::AddCursorAbove => "add-cursor-above",
             CommandId::AddCursorBelow => "add-cursor-below",
             CommandId::AddCursorsToLineEnds => "add-cursors-to-line-ends",
@@ -2499,6 +2622,9 @@ impl CommandId {
             CommandId::SearchReplace => "search-replace",
             CommandId::SearchHistory => "search-history",
             CommandId::GoToLine => "goto-line",
+            CommandId::GoToDefinition => "goto-definition",
+            CommandId::PeekDefinition => "peek-definition",
+            CommandId::FindAllMatches => "find-all-matches",
             CommandId::ToggleSidebar => "toggle-sidebar",
             CommandId::Fullscreen => "fullscreen",
             CommandId::ToggleDistractionFree => "toggle-distraction-free",
@@ -2591,7 +2717,20 @@ impl CommandId {
             CommandId::ToggleIndentGuides => "ctrl-alt-i",
             CommandId::ToggleCodeOutline => "ctrl-alt-o",
             CommandId::SelectNextOccurrence => "secondary-d",
+            CommandId::SelectPreviousOccurrence => "ctrl-alt-shift-up",
             CommandId::SelectAllOccurrences => "secondary-shift-l",
+            CommandId::SkipNextOccurrence => "ctrl-alt-shift-d",
+            CommandId::ExpandSelection => "shift-alt-right",
+            CommandId::ExpandLineSelection => "ctrl-l",
+            CommandId::SelectToBracket => "ctrl-alt-shift-b",
+            CommandId::JumpToBracket => "ctrl-alt-b",
+            CommandId::DuplicateSelection => "ctrl-alt-shift-down",
+            CommandId::Transpose => "ctrl-alt-shift-t",
+            CommandId::TransposeLetters => "ctrl-t",
+            CommandId::ToggleFold => "ctrl-alt-l",
+            CommandId::FoldRecursively => "ctrl-alt-shift-l",
+            CommandId::FoldAll => "ctrl-alt-[",
+            CommandId::UnfoldAll => "ctrl-alt-]",
             CommandId::AddCursorAbove => "ctrl-alt-up",
             CommandId::AddCursorBelow => "ctrl-alt-down",
             CommandId::AddCursorsToLineEnds => "shift-alt-i",
@@ -2605,6 +2744,8 @@ impl CommandId {
             CommandId::Settings => "secondary-,",
             CommandId::CommandPalette => "secondary-shift-p",
             CommandId::GoToLine => "ctrl-g",
+            CommandId::GoToDefinition => "f12",
+            CommandId::PeekDefinition => "alt-f12",
             CommandId::JoinLines => "ctrl-j",
             CommandId::DeleteLine => "secondary-shift-k",
             CommandId::CopyLineUp => "shift-alt-up",
@@ -2665,7 +2806,20 @@ impl CommandId {
             CommandId::ToggleIndentGuides => "Ctrl+Alt+I",
             CommandId::ToggleCodeOutline => "Ctrl+Alt+O",
             CommandId::SelectNextOccurrence => "Ctrl+D",
+            CommandId::SelectPreviousOccurrence => "Ctrl+Alt+Shift+↑",
             CommandId::SelectAllOccurrences => "Ctrl+Shift+L",
+            CommandId::SkipNextOccurrence => "Ctrl+Alt+Shift+D",
+            CommandId::ExpandSelection => "Shift+Alt+→",
+            CommandId::ExpandLineSelection => "Ctrl+L",
+            CommandId::SelectToBracket => "Ctrl+Alt+Shift+B",
+            CommandId::JumpToBracket => "Ctrl+Alt+B",
+            CommandId::DuplicateSelection => "Ctrl+Alt+Shift+↓",
+            CommandId::Transpose => "Ctrl+Alt+Shift+T",
+            CommandId::TransposeLetters => "Ctrl+T",
+            CommandId::ToggleFold => "Ctrl+Alt+L",
+            CommandId::FoldRecursively => "Ctrl+Alt+Shift+L",
+            CommandId::FoldAll => "Ctrl+Alt+[",
+            CommandId::UnfoldAll => "Ctrl+Alt+]",
             CommandId::AddCursorAbove => "Ctrl+Alt+↑",
             CommandId::AddCursorBelow => "Ctrl+Alt+↓",
             CommandId::AddCursorsToLineEnds => "Shift+Alt+I",
@@ -2676,6 +2830,8 @@ impl CommandId {
             CommandId::InsertSnippet => "Ctrl+Alt+K",
             CommandId::FindOpenFiles => "Ctrl+Shift+F",
             CommandId::GoToLine => "Ctrl+G",
+            CommandId::GoToDefinition => "F12",
+            CommandId::PeekDefinition => "Alt+F12",
             CommandId::ToggleSidebar => "Ctrl+B",
             CommandId::Settings => "Ctrl+,",
             CommandId::SearchWorkspace => "",
@@ -2725,7 +2881,22 @@ impl CommandId {
             CommandId::LowerCase => Some("editor.action.transformToLowercase"),
             CommandId::TitleCase => Some("editor.action.transformToTitlecase"),
             CommandId::SelectNextOccurrence => Some("editor.action.addSelectionToNextFindMatch"),
+            CommandId::SelectPreviousOccurrence => {
+                Some("editor.action.addSelectionToPreviousFindMatch")
+            }
             CommandId::SelectAllOccurrences => Some("editor.action.selectHighlights"),
+            CommandId::SkipNextOccurrence => Some("editor.action.moveSelectionToNextFindMatch"),
+            CommandId::ExpandSelection => Some("editor.action.smartSelect.expand"),
+            CommandId::ExpandLineSelection => Some("expandLineSelection"),
+            CommandId::SelectToBracket => Some("editor.action.selectToBracket"),
+            CommandId::JumpToBracket => Some("editor.action.jumpToBracket"),
+            CommandId::DuplicateSelection => Some("editor.action.duplicateSelection"),
+            CommandId::Transpose => Some("editor.action.transpose"),
+            CommandId::TransposeLetters => Some("editor.action.transposeLetters"),
+            CommandId::ToggleFold => Some("editor.toggleFold"),
+            CommandId::FoldRecursively => Some("editor.foldRecursively"),
+            CommandId::FoldAll => Some("editor.foldAll"),
+            CommandId::UnfoldAll => Some("editor.unfoldAll"),
             CommandId::AddCursorAbove => Some("editor.action.insertCursorAbove"),
             CommandId::AddCursorBelow => Some("editor.action.insertCursorBelow"),
             CommandId::AddCursorsToLineEnds => {
@@ -3169,6 +3340,151 @@ struct CachedCommandList {
     shortcuts: Rc<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CommandContext {
+    has_document: bool,
+    editable_text: bool,
+    has_workspace: bool,
+    multi_pane: bool,
+}
+
+fn command_context_boost(command: CommandId, context: CommandContext) -> i32 {
+    let mut boost = 0;
+    let edit_command = command.label().starts_with("Edit:")
+        || matches!(
+            command,
+            CommandId::GoToLine
+                | CommandId::GoToDefinition
+                | CommandId::PeekDefinition
+                | CommandId::FindOpenFiles
+                | CommandId::FormatDocument
+                | CommandId::FormatSelection
+        );
+    if context.has_document {
+        if edit_command {
+            boost += 12;
+        }
+        if matches!(
+            command,
+            CommandId::QuickOpen
+                | CommandId::GoToLine
+                | CommandId::FindOpenFiles
+                | CommandId::FormatDocument
+                | CommandId::ToggleFunctionList
+                | CommandId::ToggleCodeOutline
+                | CommandId::CommandPalette
+        ) {
+            boost += 8;
+        }
+    } else if matches!(
+        command,
+        CommandId::NewFile
+            | CommandId::OpenFile
+            | CommandId::OpenFolder
+            | CommandId::RecentFiles
+            | CommandId::CommandPalette
+    ) {
+        boost += 30;
+    }
+    if context.editable_text && edit_command {
+        boost += 6;
+    }
+    if context.has_workspace
+        && matches!(
+            command,
+            CommandId::FilterWorkspace
+                | CommandId::SearchWorkspace
+                | CommandId::SearchReplace
+                | CommandId::WorkspaceSymbols
+                | CommandId::FindReferences
+                | CommandId::UndoWorkspaceReplace
+                | CommandId::ShowReplaceTransaction
+                | CommandId::FindAllMatches
+        )
+    {
+        boost += 16;
+    }
+    if context.multi_pane
+        && matches!(
+            command,
+            CommandId::ToggleSplit
+                | CommandId::CloseSplit
+                | CommandId::ClosePane
+                | CommandId::SplitRight
+                | CommandId::SplitDown
+                | CommandId::NextTab
+                | CommandId::PrevTab
+        )
+    {
+        boost += 10;
+    }
+    boost
+}
+
+fn command_search_score(needle: &str, command: CommandId) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let label = command.label().to_lowercase();
+    let id = command.id();
+    let mut score: Option<i32> = None;
+    if let Some(position) = label.find(needle) {
+        let value = 220 - (position as i32).min(40) - (label.len() as i32 / 4);
+        score = Some(score.map_or(value, |current: i32| current.max(value)));
+    }
+    if let Some(fuzzy) = fuzzy_name_score_lower(needle, &label) {
+        let value = fuzzy.min(160);
+        score = Some(score.map_or(value, |current: i32| current.max(value)));
+    }
+    if let Some(fuzzy) = fuzzy_name_score_lower(needle, id) {
+        let value = fuzzy.min(120);
+        score = Some(score.map_or(value, |current: i32| current.max(value)));
+    }
+    score
+}
+
+/// Ranks commands for the palette. With an empty query recent commands lead,
+/// then context-relevant commands, then the stable default order. With a
+/// query, match quality dominates, with recents and context breaking ties.
+fn rank_commands(
+    query: &str,
+    recent_commands: &[String],
+    context: CommandContext,
+) -> Vec<CommandId> {
+    let needle = query.trim().to_lowercase();
+    let recent_rank = |command: CommandId| {
+        recent_commands
+            .iter()
+            .position(|id| id == command.id())
+            .unwrap_or(usize::MAX)
+    };
+    let mut ranked: Vec<(CommandId, i32, usize, i32, usize)> = CommandId::ALL
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            let score = command_search_score(&needle, command)?;
+            Some((
+                command,
+                score,
+                recent_rank(command),
+                command_context_boost(command, context),
+                index,
+            ))
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    ranked
+        .into_iter()
+        .map(|(command, _, _, _, _)| command)
+        .collect()
+}
+
 struct ShortcutRowData {
     command_index: usize,
     command: CommandId,
@@ -3180,6 +3496,8 @@ struct ShortcutRowData {
 struct CommandCache {
     query: String,
     shortcuts_key: std::collections::BTreeMap<String, String>,
+    recent_key: Vec<String>,
+    context: CommandContext,
     list: CachedCommandList,
 }
 
@@ -3642,13 +3960,13 @@ fn editor_scroll_metrics(editor: &Entity<CodeEditor>, cx: &App) -> Option<(f32, 
 
 #[derive(Clone)]
 struct QuickOpenProps {
-    paths: Arc<Vec<PathBuf>>,
-    workspace: Option<PathBuf>,
+    items: Arc<Vec<GotoAnythingItem>>,
     query: String,
     selected: usize,
     scanning: bool,
     filtering: bool,
     truncated: bool,
+    empty_message: String,
     scroll: UniformListScrollHandle,
     surface: u32,
     border: u32,
@@ -3660,13 +3978,13 @@ struct QuickOpenProps {
 
 impl QuickOpenProps {
     fn same_as(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.paths, &other.paths)
-            && self.workspace == other.workspace
+        Arc::ptr_eq(&self.items, &other.items)
             && self.query == other.query
             && self.selected == other.selected
             && self.scanning == other.scanning
             && self.filtering == other.filtering
             && self.truncated == other.truncated
+            && self.empty_message == other.empty_message
             && Rc::ptr_eq(&self.scroll.0, &other.scroll.0)
             && self.surface == other.surface
             && self.border == other.border
@@ -3775,13 +4093,13 @@ impl Render for OverlayHostView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match &self.overlay {
             Some(PickerOverlay::Quick(p)) => quick_open_overlay(
-                p.paths.clone(),
-                p.workspace.clone(),
+                p.items.clone(),
                 &p.query,
                 p.selected,
                 p.scanning,
                 p.filtering,
                 p.truncated,
+                &p.empty_message,
                 p.scroll.clone(),
                 p.surface,
                 p.border,
@@ -4440,6 +4758,7 @@ struct StatusBarProps {
     status: String,
     active_cursor: Option<(u32, u32)>,
     active_path: Option<String>,
+    symbol_context: Option<String>,
     counts: Option<(usize, usize)>,
     saved_flash: bool,
     font_size: f32,
@@ -4502,6 +4821,17 @@ impl Render for StatusBarView {
                     cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
                     this.status = format!("Copied path: {full_path}");
                 },
+            ));
+        }
+        if let Some(symbol) = p.symbol_context.clone() {
+            left = left.child(status_button_weak(
+                "status-symbol",
+                clip_text(&symbol, 48),
+                p.hover,
+                p.muted,
+                p.text,
+                view.clone(),
+                |this, cx| this.toggle_function_list(cx),
             ));
         }
         if let Some((words, chars)) = p.counts {
@@ -5024,8 +5354,13 @@ struct ZPad {
     quick_query: String,
     quick_sel: usize,
     quick_files: Arc<Vec<QuickFileEntry>>,
-    quick_results: Arc<Vec<PathBuf>>,
+    quick_results: Arc<Vec<GotoAnythingItem>>,
+    quick_current_symbols: Arc<Vec<WorkspaceSymbolItem>>,
+    quick_current_symbols_key: Option<(u64, usize, Option<PathBuf>, Option<String>)>,
+    quick_current_symbols_generation: u64,
+    quick_current_symbols_loading: bool,
     quick_scanning: bool,
+    quick_empty_message: String,
     quick_scan_root: Option<PathBuf>,
     quick_generation: u64,
     quick_cancel: Option<Arc<AtomicBool>>,
@@ -5103,6 +5438,7 @@ struct ZPad {
     search_include_filter: String,
     search_exclude_filter: String,
     search_generation: u64,
+    search_live_generation: u64,
     search_cancel: Option<Arc<AtomicBool>>,
     replace_preview: Option<ReplacePreview>,
     replace_checked: HashSet<PathBuf>,
@@ -5201,6 +5537,9 @@ struct ZPad {
     git_hunk_preview: Option<GitHunkPreview>,
     nav_back: Vec<NavEntry>,
     nav_forward: Vec<NavEntry>,
+    definition_generation: u64,
+    definition_cancel: Option<Arc<AtomicBool>>,
+    definition_peek: Option<DefinitionPeekState>,
     /// Set while applying a history entry so it is not recorded again.
     nav_suppress: bool,
     /// Line/column requests from the command line, applied when their files
@@ -5479,6 +5818,11 @@ impl ZPad {
             quick_sel: 0,
             quick_files: Arc::new(Vec::new()),
             quick_results: Arc::new(Vec::new()),
+            quick_current_symbols: Arc::new(Vec::new()),
+            quick_current_symbols_key: None,
+            quick_current_symbols_generation: 0,
+            quick_current_symbols_loading: false,
+            quick_empty_message: String::new(),
             quick_scanning: false,
             quick_scan_root: None,
             quick_generation: 0,
@@ -5555,6 +5899,7 @@ impl ZPad {
             search_include_filter: String::new(),
             search_exclude_filter: String::new(),
             search_generation: 0,
+            search_live_generation: 0,
             search_cancel: None,
             replace_preview: None,
             replace_checked: HashSet::new(),
@@ -5642,6 +5987,9 @@ impl ZPad {
             git_hunk_preview: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
+            definition_generation: 0,
+            definition_cancel: None,
+            definition_peek: None,
             nav_suppress: false,
             cli_goto: Vec::new(),
             pending_compare: None,
@@ -7772,11 +8120,20 @@ impl ZPad {
                     // now that the tree-sitter grammars are installed.
                     this.function_list_loaded = None;
                     this.function_list_loading = None;
+                    this.quick_current_symbols_key = None;
+                    this.quick_current_symbols_loading = false;
+                    this.workspace_symbol_cache.clear();
+                    if let Some(root) = this.workspace_symbol_root.clone() {
+                        this.start_workspace_symbol_scan(root, cx);
+                    }
                     if let Some(index) = this.focused_index() {
                         let doc_index = this.tabs[index].doc;
                         if this.tabs[index].show_code_outline {
                             this.schedule_code_outline_refresh(doc_index, cx);
                         }
+                    }
+                    if this.quick_open {
+                        this.schedule_quick_filter(cx);
                     }
                     trim_allocator();
                     cx.notify();
@@ -11927,10 +12284,12 @@ impl ZPad {
         let recent = std::mem::take(&mut self.settings.recent_files);
         let history = std::mem::take(&mut self.settings.search_history);
         let replace_history = std::mem::take(&mut self.settings.replace_history);
+        let recent_commands = std::mem::take(&mut self.settings.recent_commands);
         self.settings = Settings::default();
         self.settings.recent_files = recent;
         self.settings.search_history = history;
         self.settings.replace_history = replace_history;
+        self.settings.recent_commands = recent_commands;
         self.sidebar_open = self.settings.sidebar_open;
         self.sidebar_width = self.settings.sidebar_width;
         let theme = self.settings.theme.clone();
@@ -12314,16 +12673,21 @@ impl ZPad {
         self.quick_sel = 0;
         self.quick_open_scroll = UniformListScrollHandle::new();
         self.quick_results = Arc::new(Vec::new());
+        self.quick_empty_message.clear();
+        self.definition_peek = None;
         self.show_command_palette = false;
         self.show_app_menu = false;
         self.show_recent = false;
         self.search_open = false;
         self.context_menu = None;
         self.show_tools = false;
-        self.context_menu = None;
         self.tab_context = None;
         self.schedule_quick_filter(cx);
-        let root = self.workspace.clone();
+        let root = self.workspace.clone().or_else(|| {
+            self.active_doc()
+                .and_then(|doc| doc.path.as_ref())
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        });
         let needs_scan =
             root.is_some() && (self.quick_scan_root != root || self.quick_files.is_empty());
         if needs_scan {
@@ -12406,6 +12770,116 @@ impl ZPad {
         (open, recent)
     }
 
+    fn quick_symbol_key(&self, cx: &App) -> Option<(u64, usize, Option<PathBuf>, Option<String>)> {
+        let doc_index = self.active_tab()?.doc;
+        let doc = self.docs.get(doc_index)?;
+        let model = doc.model()?;
+        let model = model.read(cx);
+        Some((
+            doc.id,
+            model.version(),
+            doc.path.clone(),
+            model.language_id().map(|id| id.to_string()),
+        ))
+    }
+
+    /// Loads the active document's tree-sitter symbols for `@` queries. The
+    /// parse runs off the UI thread; the result is cached by document id,
+    /// model version, path and language until the document changes or Quick
+    /// Open requests another document.
+    fn ensure_quick_current_symbols(&mut self, cx: &mut Context<Self>) {
+        let key = self.quick_symbol_key(cx);
+        if key == self.quick_current_symbols_key {
+            return;
+        }
+        self.quick_current_symbols_key = key.clone();
+        self.quick_current_symbols_generation =
+            self.quick_current_symbols_generation.wrapping_add(1);
+        let generation = self.quick_current_symbols_generation;
+        let Some(key) = key else {
+            self.quick_current_symbols_loading = false;
+            self.quick_current_symbols = Arc::new(Vec::new());
+            return;
+        };
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.quick_current_symbols_loading = false;
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.quick_current_symbols_loading = false;
+            self.quick_current_symbols = Arc::new(Vec::new());
+            return;
+        };
+        let text = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            if rope.len() > 2 << 20 {
+                String::new()
+            } else {
+                rope.text_for_range(0..rope.len())
+            }
+        };
+        let doc_name = self.doc_name(&self.docs[doc_index]);
+        let registry = gpui_monaco::language_registry(cx);
+        self.quick_current_symbols_loading = true;
+        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+            let records = if text.is_empty() {
+                Vec::new()
+            } else if let Some(path) = key.2.as_deref() {
+                languages::workspace_symbols_for_text_with_registry(path, &text, &registry)
+            } else if let Some(language) = key.3.as_deref() {
+                languages::workspace_symbols_for_language_id(language, &text, &registry)
+            } else {
+                Vec::new()
+            };
+            let path = key.2.clone().unwrap_or_default();
+            let path_lower = path.to_string_lossy().to_lowercase();
+            let relative_lower = doc_name.to_lowercase();
+            let items: Vec<WorkspaceSymbolItem> = records
+                .into_iter()
+                .map(|record| WorkspaceSymbolItem {
+                    name: record.name,
+                    name_lower: String::new(),
+                    glyph: workspace_symbol_glyph(&record.kind),
+                    kind: record.kind,
+                    path: path.clone(),
+                    path_lower: path_lower.clone(),
+                    relative: doc_name.clone(),
+                    relative_lower: relative_lower.clone(),
+                    line: record.line,
+                    column: record.column,
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|mut item| {
+                    item.name_lower = item.name.to_lowercase();
+                    item
+                })
+                .collect();
+            items
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(items) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.quick_current_symbols_generation != generation {
+                    return;
+                }
+                this.quick_current_symbols_loading = false;
+                this.quick_current_symbols = Arc::new(items);
+                if this.quick_open {
+                    let parsed = parse_goto_query(&this.quick_query);
+                    if matches!(parsed, GotoQuery::CurrentSymbol(_)) {
+                        this.schedule_quick_filter(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn schedule_quick_filter(&mut self, cx: &mut Context<Self>) {
         self.quick_filter_generation = self.quick_filter_generation.wrapping_add(1);
         let generation = self.quick_filter_generation;
@@ -12414,42 +12888,348 @@ impl ZPad {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.quick_filter_cancel = Some(cancel.clone());
-        self.quick_filtering = true;
-        let files = self.quick_files.clone();
-        let (open, recent) = self.quick_candidate_inputs();
-        let query = self.quick_query.trim().to_string();
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let results = filter_quick_candidates(
-                &files,
-                &open,
-                &recent,
-                &query,
-                QUICK_OPEN_RESULT_LIMIT,
-                &cancel,
-            );
-            let cancelled = cancel.load(Ordering::Relaxed);
-            (results, cancelled)
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((results, cancelled)) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.quick_filter_generation != generation {
+        let raw = self.quick_query.trim().to_string();
+        let parsed = parse_goto_query(&raw);
+        match parsed {
+            GotoQuery::Line { target } => {
+                self.quick_filter_cancel = None;
+                self.quick_filtering = false;
+                let doc_index = self.active_tab().map(|tab| tab.doc);
+                let mut items = Vec::new();
+                let mut message = String::new();
+                match (doc_index, target) {
+                    (_, None) => {
+                        message = "Type a line or line:column, e.g. :42 or :42:8".into();
+                    }
+                    (None, Some(_)) => {
+                        message = "Open a document first".into();
+                    }
+                    (Some(doc_index), Some((line, requested_col))) => {
+                        let doc = &self.docs[doc_index];
+                        let doc_name = self.doc_name(doc);
+                        if let Some(model) = doc.model() {
+                            let model = model.read(cx);
+                            let line_count = model.buffer().rope().line_count();
+                            if line >= line_count {
+                                message = format!(
+                                    "Line {} is beyond the end of the file ({} lines)",
+                                    line + 1,
+                                    line_count
+                                );
+                            } else {
+                                let column = requested_col.min(model.line_len_utf16(line));
+                                let preview =
+                                    clip_text(model.buffer().rope().line(line).trim(), 72);
+                                let detail = if preview.is_empty() {
+                                    doc_name
+                                } else {
+                                    format!("{doc_name} · {preview}")
+                                };
+                                items.push(GotoAnythingItem {
+                                    glyph: "↦",
+                                    title: format!("Ln {}, Col {}", line + 1, column + 1),
+                                    detail,
+                                    action: GotoAction::Line { line, column },
+                                });
+                            }
+                        } else if let Some(large) = doc.large() {
+                            let line_count = large.source.known_line_count();
+                            if line_count.is_some_and(|count| u64::from(line) >= count) {
+                                message = format!(
+                                    "Line {} is beyond the end of the file ({} lines)",
+                                    line + 1,
+                                    line_count.unwrap_or(0)
+                                );
+                            } else {
+                                items.push(GotoAnythingItem {
+                                    glyph: "↦",
+                                    title: format!("Ln {}", line + 1),
+                                    detail: doc_name,
+                                    action: GotoAction::Line { line, column: 0 },
+                                });
+                            }
+                        } else if let Some(qem) = doc.qem() {
+                            let rows = qem.borrow().row_count();
+                            if line as usize >= rows {
+                                message = format!(
+                                    "Line {} is beyond the end of the file ({} lines)",
+                                    line + 1,
+                                    rows
+                                );
+                            } else {
+                                items.push(GotoAnythingItem {
+                                    glyph: "↦",
+                                    title: format!("Ln {}", line + 1),
+                                    detail: doc_name,
+                                    action: GotoAction::Line {
+                                        line,
+                                        column: requested_col,
+                                    },
+                                });
+                            }
+                        } else if doc.is_hex() {
+                            message = "Line jumps are unavailable in the hex view".into();
+                        } else {
+                            message = "This document cannot be navigated by line".into();
+                        }
+                    }
+                }
+                self.quick_results = Arc::new(items);
+                self.quick_sel = 0;
+                self.quick_empty_message = message;
+                cx.notify();
+            }
+            GotoQuery::CurrentSymbol(symbol_query) => {
+                self.ensure_quick_current_symbols(cx);
+                if self.quick_current_symbols_loading {
+                    self.quick_filter_cancel = None;
+                    self.quick_filtering = false;
+                    self.quick_results = Arc::new(Vec::new());
+                    self.quick_empty_message = "Loading symbols…".into();
+                    cx.notify();
                     return;
                 }
-                this.quick_filtering = false;
-                this.quick_filter_cancel = None;
-                if !cancelled {
-                    this.quick_results = Arc::new(results);
-                    this.quick_sel = this
-                        .quick_sel
-                        .min(this.quick_results.len().saturating_sub(1));
+                let available = self.active_doc().and_then(DocumentState::model).is_some();
+                let symbols = self.quick_current_symbols.clone();
+                if !available || symbols.is_empty() {
+                    self.quick_filter_cancel = None;
+                    self.quick_filtering = false;
+                    self.quick_results = Arc::new(Vec::new());
+                    self.quick_empty_message = if available {
+                        "No symbols in this document".into()
+                    } else {
+                        "Symbols are unavailable for this document".into()
+                    };
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                self.quick_empty_message.clear();
+                self.quick_filtering = true;
+                let query_for_worker = symbol_query.clone();
+                let cancel_for_worker = cancel.clone();
+                let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+                    let results = filter_goto_symbols(
+                        &symbols,
+                        &query_for_worker,
+                        true,
+                        QUICK_OPEN_RESULT_LIMIT,
+                        &cancel_for_worker,
+                    );
+                    let cancelled = cancel_for_worker.load(Ordering::Relaxed);
+                    (results, cancelled)
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok((results, cancelled)) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.quick_filter_generation != generation {
+                            return;
+                        }
+                        this.quick_filtering = false;
+                        this.quick_filter_cancel = None;
+                        if !cancelled {
+                            this.quick_results = Arc::new(results);
+                            this.quick_sel = this
+                                .quick_sel
+                                .min(this.quick_results.len().saturating_sub(1));
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            GotoQuery::WorkspaceSymbol(symbol_query) => {
+                let Some(root) = self.workspace_symbol_root() else {
+                    self.quick_filter_cancel = None;
+                    self.quick_filtering = false;
+                    self.quick_results = Arc::new(Vec::new());
+                    self.quick_empty_message = "Open a folder or file first".into();
+                    cx.notify();
+                    return;
+                };
+                if self.workspace_symbol_root.as_ref() != Some(&root) {
+                    self.quick_filter_cancel = None;
+                    self.quick_filtering = false;
+                    self.quick_results = Arc::new(Vec::new());
+                    self.quick_empty_message = "Scanning workspace symbols…".into();
+                    self.start_workspace_symbol_scan(root, cx);
+                    cx.notify();
+                    return;
+                }
+                if self.workspace_symbol_scanning {
+                    self.quick_filter_cancel = None;
+                    self.quick_filtering = false;
+                    self.quick_results = Arc::new(Vec::new());
+                    self.quick_empty_message = "Scanning workspace symbols…".into();
+                    cx.notify();
+                    return;
+                }
+                let symbols = self.workspace_symbols.clone();
+                self.quick_empty_message.clear();
+                self.quick_filtering = true;
+                let query_for_worker = symbol_query.clone();
+                let cancel_for_worker = cancel.clone();
+                let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+                    let results = filter_goto_symbols(
+                        &symbols,
+                        &query_for_worker,
+                        false,
+                        QUICK_OPEN_RESULT_LIMIT,
+                        &cancel_for_worker,
+                    );
+                    let cancelled = cancel_for_worker.load(Ordering::Relaxed);
+                    (results, cancelled)
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok((results, cancelled)) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.quick_filter_generation != generation {
+                            return;
+                        }
+                        this.quick_filtering = false;
+                        this.quick_filter_cancel = None;
+                        if !cancelled {
+                            this.quick_results = Arc::new(results);
+                            this.quick_sel = this
+                                .quick_sel
+                                .min(this.quick_results.len().saturating_sub(1));
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            GotoQuery::FileSymbol {
+                file_query,
+                symbol_query,
+            } => {
+                self.quick_empty_message.clear();
+                self.quick_filtering = true;
+                let files = self.quick_files.clone();
+                let (open, recent) = self.quick_candidate_inputs();
+                let workspace = self.workspace.clone();
+                let registry = gpui_monaco::language_registry(cx);
+                let cancel_for_worker = cancel.clone();
+                let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+                    let results = filter_goto_file_symbols(
+                        &files,
+                        &open,
+                        &recent,
+                        workspace.as_deref(),
+                        &file_query,
+                        &symbol_query,
+                        &registry,
+                        QUICK_OPEN_RESULT_LIMIT,
+                        &cancel_for_worker,
+                    );
+                    let cancelled = cancel_for_worker.load(Ordering::Relaxed);
+                    (results, cancelled)
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok((results, cancelled)) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.quick_filter_generation != generation {
+                            return;
+                        }
+                        this.quick_filtering = false;
+                        this.quick_filter_cancel = None;
+                        if !cancelled {
+                            this.quick_results = Arc::new(results);
+                            this.quick_sel = 0;
+                        }
+                        if this.quick_empty_message.is_empty() && this.quick_results.is_empty() {
+                            this.quick_empty_message = "No matching symbols".into();
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            GotoQuery::Files { query, target } => {
+                self.quick_empty_message.clear();
+                self.quick_filtering = true;
+                let files = self.quick_files.clone();
+                let (open, recent) = self.quick_candidate_inputs();
+                let workspace = self.workspace.clone();
+                let cancel_for_worker = cancel.clone();
+                let query_for_worker = query.clone();
+                let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+                    let paths = filter_quick_candidates(
+                        &files,
+                        &open,
+                        &recent,
+                        &query_for_worker,
+                        QUICK_OPEN_RESULT_LIMIT,
+                        &cancel_for_worker,
+                    );
+                    let mut items = Vec::with_capacity(paths.len());
+                    for (index, path) in paths.into_iter().enumerate() {
+                        if cancel_for_worker.load(Ordering::Relaxed) {
+                            return (Vec::new(), true);
+                        }
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let relative = workspace
+                            .as_deref()
+                            .and_then(|root| path.strip_prefix(root).ok())
+                            .unwrap_or(path.as_path());
+                        let mut detail = relative.display().to_string();
+                        if let Some((line, column)) = target {
+                            detail = format!("{} · Ln {}, Col {}", detail, line + 1, column + 1);
+                            if index < 8
+                                && let Ok(meta) = std::fs::metadata(&path)
+                                && meta.is_file()
+                                && meta.len() <= 2 << 20
+                                && let Ok(text) = std::fs::read_to_string(&path)
+                            {
+                                let preview = source_line_preview(&text, line);
+                                if !preview.is_empty() {
+                                    detail.push_str(" · ");
+                                    detail.push_str(&preview);
+                                }
+                            }
+                        }
+                        items.push(GotoAnythingItem {
+                            glyph: if target.is_some() { "↦" } else { "·" },
+                            title: name,
+                            detail,
+                            action: GotoAction::File {
+                                path,
+                                line: target.map(|(line, _)| line),
+                                column: target.map(|(_, column)| column),
+                            },
+                        });
+                    }
+                    let cancelled = cancel_for_worker.load(Ordering::Relaxed);
+                    (items, cancelled)
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok((results, cancelled)) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.quick_filter_generation != generation {
+                            return;
+                        }
+                        this.quick_filtering = false;
+                        this.quick_filter_cancel = None;
+                        if !cancelled {
+                            this.quick_results = Arc::new(results);
+                            this.quick_sel = 0;
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn close_quick_open(&mut self, cx: &mut Context<Self>) {
@@ -12457,9 +13237,95 @@ impl ZPad {
         self.quick_query.clear();
         self.quick_sel = 0;
         self.quick_filtering = false;
+        self.quick_empty_message.clear();
         self.quick_filter_generation = self.quick_filter_generation.wrapping_add(1);
         if let Some(cancel) = self.quick_filter_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    fn goto_active_line(
+        &mut self,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a document first".into();
+            cx.notify();
+            return;
+        };
+        if let Some(shared) = self.docs[doc_index].qem().cloned() {
+            let mut qem = shared.borrow_mut();
+            let row = (line as usize).min(qem.row_count().saturating_sub(1));
+            qem.set_cursor(qem_engine::QemPosition::new(row, column as usize), false);
+            qem.scroll_to_line(row);
+            drop(qem);
+            self.docs[doc_index].line_count = shared.borrow().row_count();
+            self.status = format!("Line {}, Col {}", row + 1, column as usize + 1);
+            cx.notify();
+            return;
+        }
+        if let Some(large) = self.docs[doc_index].large() {
+            large.scroll_to_line(line as u64);
+            Self::schedule_large_repaint(cx);
+            self.status = format!("Line {}", line + 1);
+            cx.notify();
+            return;
+        }
+        if self.docs[doc_index].is_hex() {
+            self.status = "Line jumps are unavailable in the hex view".into();
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.active_editor() else {
+            self.status = "This tab has no text editor".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "This document cannot be navigated by line".into();
+            cx.notify();
+            return;
+        };
+        let (row, column) = {
+            let model = model.read(cx);
+            let row = line.min(model.buffer().rope().line_count().saturating_sub(1));
+            let column = column.min(model.line_len_utf16(row));
+            (row, column)
+        };
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(&[Selection::collapsed(PointUtf16::new(row, column))], cx);
+            editor.reveal_position_in_center(PointUtf16::new(row, column), cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        self.status = format!("Line {}, Col {}", row + 1, column + 1);
+        cx.notify();
+    }
+
+    fn activate_goto_action(
+        &mut self,
+        action: GotoAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_navigation(cx);
+        match action {
+            GotoAction::File { path, line, column } => {
+                if let Some(line) = line {
+                    self.jump_to_file_location(path, line, column.unwrap_or(0), window, cx);
+                } else {
+                    self.open_path(path, window, cx);
+                }
+            }
+            GotoAction::Line { line, column } => {
+                self.goto_active_line(line, column, window, cx);
+            }
+            GotoAction::Symbol { path, line, column } => {
+                self.jump_to_file_location(path, line, column, window, cx);
+            }
         }
         cx.notify();
     }
@@ -12480,10 +13346,11 @@ impl ZPad {
             }
             "enter" => {
                 if !self.quick_filtering
-                    && let Some(path) = self.quick_results.get(self.quick_sel).cloned()
+                    && let Some(item) = self.quick_results.get(self.quick_sel).cloned()
                 {
+                    let action = item.action.clone();
                     self.close_quick_open(cx);
-                    self.open_path(path, window, cx);
+                    self.activate_goto_action(action, window, cx);
                 }
                 return true;
             }
@@ -12526,6 +13393,271 @@ impl ZPad {
                 .scroll_to_item(0, ScrollStrategy::Top);
             self.schedule_quick_filter(cx);
             cx.notify();
+        }
+        true
+    }
+
+    fn active_identifier(&self, cx: &App) -> Option<(String, u32, usize)> {
+        let tab = self.active_tab()?;
+        let doc = self.docs.get(tab.doc)?;
+        let editor = tab.editor.as_ref()?;
+        let model = doc.model()?;
+        let head = editor.read(cx).selections().first()?.head;
+        let model = model.read(cx);
+        let rope = model.buffer().rope();
+        if head.row >= rope.line_count() {
+            return None;
+        }
+        let line = rope.line(head.row);
+        let (word, _) = identifier_at_utf16_column(&line, head.column)?;
+        Some((word, head.row, tab.doc))
+    }
+
+    fn goto_definition_target(
+        &mut self,
+        candidate: DefinitionCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if candidate.path.as_os_str().is_empty() {
+            self.goto_active_line(candidate.line, candidate.column, window, cx);
+        } else {
+            self.jump_to_file_location(
+                candidate.path,
+                candidate.line,
+                candidate.column,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// F12 jumps to the definition of the identifier under the cursor and
+    /// Alt+F12 opens a peek overlay first. Resolution is intentionally
+    /// lightweight: the current file's tree-sitter tags first, then other
+    /// open documents, then a bounded workspace tags scan. Every jump goes
+    /// through the normal navigation history (Back returns with Alt+Left).
+    fn go_to_definition(&mut self, peek: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.definition_generation = self.definition_generation.wrapping_add(1);
+        let generation = self.definition_generation;
+        if let Some(cancel) = self.definition_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.definition_peek = None;
+        let Some((word, cursor_row, doc_index)) = self.active_identifier(cx) else {
+            self.status = "Place the cursor on a symbol to go to its definition".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Definition lookup needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let (text, path, language_id) = {
+            let model = model.read(cx);
+            let rope = model.buffer().rope();
+            let text = if rope.len() <= 2 << 20 {
+                rope.text_for_range(0..rope.len())
+            } else {
+                String::new()
+            };
+            (
+                text,
+                self.docs[doc_index].path.clone(),
+                model.language_id().map(|id| id.to_string()),
+            )
+        };
+        let registry = gpui_monaco::language_registry(cx);
+        let local = if let Some(path) = path.as_deref() {
+            find_definition_in_text(path, &text, &word, Some(cursor_row), &registry, 8)
+        } else {
+            find_definition_in_language(&text, &word, language_id.as_deref(), &registry, 8)
+        };
+        if !local.is_empty() {
+            if peek {
+                self.definition_peek = Some(DefinitionPeekState {
+                    symbol: word,
+                    candidates: local,
+                    selected: 0,
+                });
+                self.status = "Peek definition · Enter jump · Esc close".into();
+                cx.notify();
+            } else {
+                self.record_navigation(cx);
+                self.goto_definition_target(local[0].clone(), window, cx);
+            }
+            return;
+        }
+        if text.is_empty() && path.is_some() {
+            self.status = "Definition lookup is limited to files under 2 MB".into();
+            cx.notify();
+            return;
+        }
+        let mut open_texts: Vec<(PathBuf, String)> = Vec::new();
+        for doc in &self.docs {
+            if doc.id == self.docs[doc_index].id {
+                continue;
+            }
+            let Some(path) = doc.path.clone() else {
+                continue;
+            };
+            let Some(model) = doc.model() else {
+                continue;
+            };
+            let text = {
+                let model = model.read(cx);
+                let rope = model.buffer().rope();
+                if rope.len() > 2 << 20 {
+                    continue;
+                }
+                rope.text_for_range(0..rope.len())
+            };
+            open_texts.push((path, text));
+            if open_texts.len() >= 8 {
+                break;
+            }
+        }
+        let root = self.workspace_symbol_root();
+        let show_hidden = self.settings.show_hidden;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.definition_cancel = Some(cancel.clone());
+        self.status = format!("Searching for definition of {word}…");
+        cx.notify();
+        let active_path = path.clone();
+        let word_for_scan = word.clone();
+        let word_for_ui = word.clone();
+        let registry_worker = registry.clone();
+        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+            for (open_path, open_text) in open_texts {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if active_path.as_ref() == Some(&open_path) {
+                    continue;
+                }
+                let found = find_definition_in_text(
+                    &open_path,
+                    &open_text,
+                    &word_for_scan,
+                    None,
+                    &registry_worker,
+                    8,
+                );
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            let Some(root) = root else {
+                return Vec::new();
+            };
+            let mut files = Vec::new();
+            collect_search_files_limited(
+                &root,
+                show_hidden,
+                &cancel,
+                WORKSPACE_SYMBOL_FILE_LIMIT.saturating_mul(4).max(1),
+                &mut files,
+            );
+            let mut found = Vec::new();
+            for file in files {
+                if cancel.load(Ordering::Relaxed) || found.len() >= 8 {
+                    break;
+                }
+                if active_path.as_ref() == Some(&file)
+                    || !languages::path_has_workspace_symbols(&file, &registry_worker)
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&file) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > 2 << 20 {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let mut matches = find_definition_in_text(
+                    &file,
+                    &text,
+                    &word_for_scan,
+                    None,
+                    &registry_worker,
+                    8 - found.len(),
+                );
+                found.append(&mut matches);
+            }
+            found
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(candidates) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.definition_generation != generation {
+                    return;
+                }
+                this.definition_cancel = None;
+                if candidates.is_empty() {
+                    this.status = format!("No definition found for {word_for_ui}");
+                    cx.notify();
+                    return;
+                }
+                if peek {
+                    this.definition_peek = Some(DefinitionPeekState {
+                        symbol: word_for_ui,
+                        candidates,
+                        selected: 0,
+                    });
+                    this.status = "Peek definition · Enter jump · Esc close".into();
+                } else {
+                    this.record_navigation(cx);
+                    this.goto_definition_target(candidates[0].clone(), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn definition_peek_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.definition_peek.is_none() {
+            return false;
+        }
+        match key.key.as_str() {
+            "escape" => {
+                self.definition_peek = None;
+                self.status.clear();
+                cx.notify();
+            }
+            "enter" => {
+                if let Some(state) = self.definition_peek.take()
+                    && let Some(candidate) = state.candidates.get(state.selected).cloned()
+                {
+                    self.record_navigation(cx);
+                    self.goto_definition_target(candidate, window, cx);
+                }
+                cx.notify();
+            }
+            "up" => {
+                if let Some(state) = self.definition_peek.as_mut() {
+                    state.selected = state.selected.saturating_sub(1);
+                }
+                cx.notify();
+            }
+            "down" => {
+                if let Some(state) = self.definition_peek.as_mut() {
+                    state.selected = (state.selected + 1).min(state.candidates.len() - 1);
+                }
+                cx.notify();
+            }
+            _ => {}
         }
         true
     }
@@ -12583,6 +13715,7 @@ impl ZPad {
     }
 
     fn start_workspace_symbol_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.ensure_bundled_languages(cx);
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
         let generation = self.workspace_symbol_generation;
         if let Some(cancel) = self.workspace_symbol_cancel.take() {
@@ -12606,6 +13739,7 @@ impl ZPad {
         self.workspace_symbol_root = Some(root.clone());
         self.status = "Scanning workspace symbols…".into();
         cx.notify();
+        let registry = gpui_monaco::language_registry(cx);
         let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
             let mut files = Vec::new();
             let walk_truncated = collect_search_files_limited(
@@ -12617,7 +13751,7 @@ impl ZPad {
             );
             let mut supported: Vec<PathBuf> = files
                 .into_iter()
-                .filter(|path| languages::workspace_language_for_path(path).is_some())
+                .filter(|path| languages::path_has_workspace_symbols(path, &registry))
                 .collect();
             let mut truncated = walk_truncated || supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT;
             if supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT {
@@ -12651,7 +13785,7 @@ impl ZPad {
                     symbols.extend(old.symbols.iter().cloned());
                     continue;
                 }
-                if len > 1 << 20 {
+                if len > 2 << 20 {
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(&path) else {
@@ -12660,7 +13794,8 @@ impl ZPad {
                 let Ok(text) = std::str::from_utf8(&bytes) else {
                     continue;
                 };
-                let records = languages::workspace_symbols_for_text(&path, text);
+                let records =
+                    languages::workspace_symbols_for_text_with_registry(&path, text, &registry);
                 let relative = path
                     .strip_prefix(&root)
                     .unwrap_or(&path)
@@ -12738,7 +13873,11 @@ impl ZPad {
                         .as_ref()
                         .is_some_and(|root| path.starts_with(root))
                 });
-                this.schedule_workspace_symbol_filter(cx);
+                if this.workspace_symbol_open {
+                    this.schedule_workspace_symbol_filter(cx);
+                } else if this.quick_open && this.quick_query.trim_start().starts_with('#') {
+                    this.schedule_quick_filter(cx);
+                }
                 this.status = format!(
                     "{} symbols in {} files{}{}",
                     this.workspace_symbols.len(),
@@ -13966,22 +15105,42 @@ impl ZPad {
             .unwrap_or_else(|| Rc::new(Vec::new()))
     }
 
+    fn command_context(&self) -> CommandContext {
+        let has_document = self.active_doc().is_some();
+        let editable_text = self
+            .active_tab()
+            .and_then(|tab| self.docs.get(tab.doc))
+            .is_some_and(|doc| {
+                doc.model().is_some()
+                    && !doc.is_large()
+                    && !doc.is_qem()
+                    && !doc.is_hex()
+                    && !doc.read_only
+            });
+        CommandContext {
+            has_document,
+            editable_text,
+            has_workspace: self.workspace.is_some(),
+            multi_pane: self.layout.leaf_panes().len() > 1,
+        }
+    }
+
     fn cached_commands(&mut self) -> CachedCommandList {
         let query = self.command_query.trim().to_lowercase();
+        let context = self.command_context();
         if let Some(cache) = self.command_cache.as_ref()
             && cache.query == query
             && cache.shortcuts_key == self.settings.shortcuts
+            && cache.recent_key == self.settings.recent_commands
+            && cache.context == context
         {
             return cache.list.clone();
         }
-        let mut commands = Vec::new();
-        let mut shortcuts = Vec::new();
-        for command in CommandId::ALL.iter().copied() {
-            if query.is_empty() || command.label().to_lowercase().contains(query.as_str()) {
-                commands.push(command);
-                shortcuts.push(command_shortcut_label(&self.settings, command));
-            }
-        }
+        let commands = rank_commands(&query, &self.settings.recent_commands, context);
+        let shortcuts: Vec<String> = commands
+            .iter()
+            .map(|command| command_shortcut_label(&self.settings, *command))
+            .collect();
         let list = CachedCommandList {
             commands: Rc::new(commands),
             shortcuts: Rc::new(shortcuts),
@@ -13989,6 +15148,8 @@ impl ZPad {
         self.command_cache = Some(CommandCache {
             query,
             shortcuts_key: self.settings.shortcuts.clone(),
+            recent_key: self.settings.recent_commands.clone(),
+            context,
             list: list.clone(),
         });
         list
@@ -14092,6 +15253,9 @@ impl ZPad {
 
     fn run_command(&mut self, command: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_focused_pane(window, cx);
+        if command != CommandId::CommandPalette && self.settings.record_command(command.id()) {
+            self.persist.settings(&self.settings);
+        }
         self.show_command_palette = false;
         self.show_app_menu = false;
         self.show_recent = false;
@@ -14181,6 +15345,9 @@ impl ZPad {
             CommandId::GoToLine => {
                 self.begin_prompt(PromptKind::GotoLine, String::new(), cx);
             }
+            CommandId::GoToDefinition => self.go_to_definition(false, window, cx),
+            CommandId::PeekDefinition => self.go_to_definition(true, window, cx),
+            CommandId::FindAllMatches => self.find_all_matches_command(window, cx),
             CommandId::ToggleSidebar => self.toggle_sidebar(cx),
             CommandId::Fullscreen => window.toggle_fullscreen(),
             CommandId::ToggleDistractionFree => {
@@ -16149,6 +17316,94 @@ impl ZPad {
         cx.notify();
     }
 
+    /// Turns every search hit in the active document into a multi-cursor
+    /// selection (Sublime's Find All). Works for both current-file and
+    /// selection results because both store document byte offsets.
+    fn select_all_search_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_busy {
+            self.status = "Wait for the search to finish before Find All".into();
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            self.status = "Open a file first".into();
+            cx.notify();
+            return;
+        };
+        let doc_index = tab.doc;
+        let Some(editor) = tab.editor.clone() else {
+            self.status = "Find All needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model().cloned() else {
+            self.status = "Find All needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let active_path = self.docs[doc_index].path.clone();
+        let mut hits: Vec<(usize, usize)> = self
+            .search_rows
+            .iter()
+            .filter_map(|row| {
+                let hit = row.hit.as_ref()?;
+                let same = match &row.target {
+                    SearchTarget::Doc(doc) => *doc == doc_index,
+                    SearchTarget::Path(path) => active_path.as_ref() == Some(path),
+                };
+                same.then_some((hit.start, hit.end))
+            })
+            .collect();
+        hits.sort_unstable();
+        hits.dedup();
+        if hits.is_empty() {
+            self.status = "No search matches in the active file".into();
+            cx.notify();
+            return;
+        }
+        let rope = model.read(cx).buffer().rope().clone();
+        let selections: Vec<Selection> = hits
+            .into_iter()
+            .filter_map(|(start, end)| {
+                if start > rope.len() {
+                    return None;
+                }
+                let end = end.min(rope.len()).max(start);
+                Some(Selection::new(
+                    rope.offset_to_point_utf16(start),
+                    rope.offset_to_point_utf16(end),
+                ))
+            })
+            .collect();
+        if selections.is_empty() {
+            self.status = "No search matches in the active file".into();
+            cx.notify();
+            return;
+        }
+        let first = selections[0].start();
+        let count = selections.len();
+        self.stop_search();
+        self.search_busy = false;
+        self.record_navigation(cx);
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(&selections, cx);
+            editor.reveal_position_in_center(first, cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        self.close_search_panel(cx);
+        self.status = format!("Selected {count} matches");
+        cx.notify();
+    }
+
+    fn find_all_matches_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_rows.is_empty() {
+            self.status = "Run a search, then choose Find All Matches".into();
+            cx.notify();
+            return;
+        }
+        self.select_all_search_matches(window, cx);
+    }
+
     fn set_editors_block_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let editors: Vec<_> = self
             .tabs
@@ -16317,10 +17572,11 @@ impl ZPad {
         };
         let (target, line, column) = self.cli_goto.remove(position);
         let row = line.saturating_sub(1);
+        let column0 = column.saturating_sub(1);
         if let Some(shared) = self.docs[doc_index].qem().cloned() {
             let mut qem = shared.borrow_mut();
             qem.set_cursor(
-                qem_engine::QemPosition::new(row as usize, column as usize),
+                qem_engine::QemPosition::new(row as usize, column0 as usize),
                 false,
             );
             qem.scroll_to_line(row as usize);
@@ -16350,7 +17606,7 @@ impl ZPad {
         let (row, column) = {
             let model = model.read(cx);
             let row = row.min(model.line_count().saturating_sub(1));
-            (row, column.min(model.line_len_utf16(row)))
+            (row, column0.min(model.line_len_utf16(row)))
         };
         editor.update(cx, |editor, cx| {
             editor.set_selections(&[Selection::collapsed(PointUtf16::new(row, column))], cx);
@@ -21382,6 +22638,7 @@ impl ZPad {
 
     fn close_search_panel(&mut self, cx: &mut Context<Self>) {
         self.search_open = false;
+        self.search_live_generation = self.search_live_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -21613,6 +22870,9 @@ impl ZPad {
 
     /// Typing or changing a toggle invalidates the rows: they no longer
     /// stand for what the panel shows, and a scan on its way is dropped.
+    /// Current-file and selection searches then run live after a short
+    /// debounce, so match counts and highlights appear without pressing
+    /// Enter; workspace/open-file scans stay explicitly triggered.
     fn search_input_changed(&mut self, cx: &mut Context<Self>) {
         self.stop_search();
         self.search_busy = false;
@@ -21621,7 +22881,45 @@ impl ZPad {
         self.search_collapsed.clear();
         self.search_file_filter = None;
         self.status.clear();
+        self.schedule_live_search(cx);
         cx.notify();
+    }
+
+    fn schedule_live_search(&mut self, cx: &mut Context<Self>) {
+        self.search_live_generation = self.search_live_generation.wrapping_add(1);
+        let generation = self.search_live_generation;
+        if !self.search_open
+            || self.search_query.is_empty()
+            || !matches!(
+                self.search_scope,
+                SearchScope::CurrentFile | SearchScope::Selection
+            )
+        {
+            return;
+        }
+        let query = self.search_query.clone();
+        let scope = self.search_scope;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_live_generation != generation
+                    || !this.search_open
+                    || this.search_busy
+                {
+                    return;
+                }
+                if this.search_query != query
+                    || this.search_scope != scope
+                    || !this.search_rows.is_empty()
+                {
+                    return;
+                }
+                this.run_search_with_history(false, cx);
+            });
+        })
+        .detach();
     }
 
     fn use_search_history(&mut self, query: String, cx: &mut Context<Self>) {
@@ -21667,7 +22965,7 @@ impl ZPad {
     /// Current-file search handles its four storage backends directly. Text
     /// and large documents reuse the normal scan worker; Qem and Hex return
     /// their results synchronously because their engines are single-owner.
-    fn run_current_search(&mut self, cx: &mut Context<Self>) -> bool {
+    fn run_current_search(&mut self, record_history: bool, cx: &mut Context<Self>) -> bool {
         if self.search_scope != SearchScope::CurrentFile {
             return false;
         }
@@ -21678,8 +22976,10 @@ impl ZPad {
             return true;
         };
         let query = self.search_query.clone();
-        self.settings.record_search(&query);
-        self.persist.settings(&self.settings);
+        if record_history {
+            self.settings.record_search(&query);
+            self.persist.settings(&self.settings);
+        }
         if self.search_hex && !self.docs[doc_index].is_hex() {
             self.search_busy = false;
             self.search_error = "Hex search is available for binary documents".into();
@@ -21867,7 +23167,7 @@ impl ZPad {
     /// Searches inside the current editor selection. The text is bounded by
     /// the selection, so this can stay synchronous and reuse the same result
     /// rows as the other scopes.
-    fn run_selection_search(&mut self, cx: &mut Context<Self>) -> bool {
+    fn run_selection_search(&mut self, record_history: bool, cx: &mut Context<Self>) -> bool {
         if self.search_scope != SearchScope::Selection {
             return false;
         }
@@ -21921,8 +23221,10 @@ impl ZPad {
             (selection.head, selection.anchor)
         };
         let query = self.search_query.clone();
-        self.settings.record_search(&query);
-        self.persist.settings(&self.settings);
+        if record_history {
+            self.settings.record_search(&query);
+            self.persist.settings(&self.settings);
+        }
         let searcher = match search::Searcher::new(&query, self.search_options()) {
             Ok(searcher) => searcher,
             Err(err) => {
@@ -21987,6 +23289,10 @@ impl ZPad {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.run_search_with_history(true, cx);
+    }
+
+    fn run_search_with_history(&mut self, record_history: bool, cx: &mut Context<Self>) {
         self.stop_search();
         self.reset_search_results();
         self.search_error.clear();
@@ -21996,10 +23302,10 @@ impl ZPad {
             cx.notify();
             return;
         }
-        if self.run_selection_search(cx) {
+        if self.run_selection_search(record_history, cx) {
             return;
         }
-        if self.run_current_search(cx) {
+        if self.run_current_search(record_history, cx) {
             return;
         }
         if self.search_scope != SearchScope::CurrentFile && self.search_hex {
@@ -22057,8 +23363,10 @@ impl ZPad {
         let path_filter =
             SearchPathFilter::new(&self.search_include_filter, &self.search_exclude_filter);
         let query = self.search_query.clone();
-        self.settings.record_search(&query);
-        self.persist.settings(&self.settings);
+        if record_history {
+            self.settings.record_search(&query);
+            self.persist.settings(&self.settings);
+        }
         let options = self.search_options();
         let cancel = Arc::new(AtomicBool::new(false));
         let generation = self.search_generation;
@@ -22603,6 +23911,10 @@ impl ZPad {
                 self.stop_search();
                 self.search_busy = false;
                 self.close_search_panel(cx);
+                return true;
+            }
+            "enter" if key.modifiers.alt => {
+                self.select_all_search_matches(window, cx);
                 return true;
             }
             "enter" if key.modifiers.control || key.modifiers.platform => {
@@ -24182,6 +25494,7 @@ impl Render for ZPad {
         } else {
             Arc::new(Vec::new())
         };
+        let quick_empty_message = self.quick_empty_message.clone();
         let quick_scanning = self.quick_scanning;
         let quick_filtering = self.quick_filtering;
         let quick_files_truncated = self.quick_files_truncated;
@@ -24336,13 +25649,13 @@ impl Render for ZPad {
         {
             let overlay = if self.quick_open {
                 Some(PickerOverlay::Quick(QuickOpenProps {
-                    paths: quick_results.clone(),
-                    workspace: self.workspace.clone(),
+                    items: quick_results.clone(),
                     query: self.quick_query.clone(),
                     selected: self.quick_sel,
                     scanning: quick_scanning,
                     filtering: quick_filtering,
                     truncated: quick_files_truncated,
+                    empty_message: quick_empty_message.clone(),
                     scroll: self.quick_open_scroll.clone(),
                     surface: t.surface,
                     border: t.border,
@@ -24507,6 +25820,10 @@ impl Render for ZPad {
                     format!("Git: {branch} · {status_text}")
                 }
             });
+            let symbol_context = self.active_editor().and_then(|editor| {
+                let parts = editor.read(cx).current_symbol_context(cx);
+                (!parts.is_empty()).then(|| parts.join(" › "))
+            });
             let props = StatusBarProps {
                 surface: t.surface,
                 border: t.border,
@@ -24517,6 +25834,7 @@ impl Render for ZPad {
                 status: status.clone(),
                 active_cursor,
                 active_path,
+                symbol_context,
                 counts: active_counts,
                 saved_flash,
                 font_size: self.settings.font_size,
@@ -25196,6 +26514,11 @@ impl Render for ZPad {
             .when_some(snippet_group_form.as_ref(), |el, form| {
                 el.child(snippet_group_form_overlay(
                     form, t.surface, t.border, t.text, t.muted, t.accent, cx,
+                ))
+            })
+            .when_some(self.definition_peek.clone(), |el, peek| {
+                el.child(definition_peek_overlay(
+                    &peek, t.surface, t.border, t.text, t.muted, t.accent, cx,
                 ))
             })
             .child(self.overlay_host_view.clone());
@@ -28484,6 +29807,357 @@ fn filter_quick_candidates(
         .collect()
 }
 
+/// Parses `line` or `line:column` (both 1-based) into a zero-based target.
+fn parse_goto_line_spec(spec: &str) -> Option<(u32, u32)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let mut parts = spec.split(':');
+    let line: u32 = parts.next()?.parse().ok()?;
+    if line == 0 {
+        return None;
+    }
+    let column = match parts.next() {
+        Some(value) => {
+            let column: u32 = value.parse().ok()?;
+            if column == 0 {
+                return None;
+            }
+            column - 1
+        }
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((line - 1, column))
+}
+
+/// Splits a Goto Anything query into its Sublime-style prefix modes:
+/// `:line[:col]`, `@symbol` (current file), `#symbol` (workspace),
+/// `file:line[:col]`, `file@symbol`, or a plain fuzzy file query.
+fn parse_goto_query(raw: &str) -> GotoQuery {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix(':') {
+        return GotoQuery::Line {
+            target: parse_goto_line_spec(rest),
+        };
+    }
+    if let Some(rest) = raw.strip_prefix('@') {
+        return GotoQuery::CurrentSymbol(rest.trim().to_string());
+    }
+    if let Some(rest) = raw.strip_prefix('#') {
+        return GotoQuery::WorkspaceSymbol(rest.trim().to_string());
+    }
+    if let Some((file_part, symbol_part)) = raw.rsplit_once('@') {
+        let file_query = file_part.trim();
+        if file_query.is_empty() {
+            return GotoQuery::CurrentSymbol(symbol_part.trim().to_string());
+        }
+        return GotoQuery::FileSymbol {
+            file_query: file_query.to_string(),
+            symbol_query: symbol_part.trim().to_string(),
+        };
+    }
+    if let Some((file_part, last)) = raw.rsplit_once(':') {
+        let file_query = file_part.trim();
+        if !file_query.is_empty()
+            && let Ok(last_value) = last.parse::<u32>()
+            && last_value > 0
+        {
+            if let Some((path_part, line_part)) = file_part.rsplit_once(':')
+                && !path_part.trim().is_empty()
+                && let Ok(line_value) = line_part.parse::<u32>()
+                && line_value > 0
+            {
+                return GotoQuery::Files {
+                    query: path_part.trim().to_string(),
+                    target: Some((line_value - 1, last_value - 1)),
+                };
+            }
+            return GotoQuery::Files {
+                query: file_query.to_string(),
+                target: Some((last_value - 1, 0)),
+            };
+        }
+    }
+    GotoQuery::Files {
+        query: raw.to_string(),
+        target: None,
+    }
+}
+
+fn source_line_preview(text: &str, line0: u32) -> String {
+    text.lines()
+        .nth(line0 as usize)
+        .map(|line| clip_text(line.trim(), 72))
+        .unwrap_or_default()
+}
+
+fn goto_symbol_item(item: &WorkspaceSymbolItem, current: bool) -> GotoAnythingItem {
+    let detail = if current {
+        format!("{} · Ln {}", item.kind, item.line + 1)
+    } else {
+        format!("{} · {}:{}", item.kind, item.relative, item.line + 1)
+    };
+    GotoAnythingItem {
+        glyph: item.glyph,
+        title: item.name.clone(),
+        detail,
+        action: GotoAction::Symbol {
+            path: item.path.clone(),
+            line: item.line,
+            column: item.column,
+        },
+    }
+}
+
+fn filter_goto_symbols(
+    symbols: &[WorkspaceSymbolItem],
+    query: &str,
+    current: bool,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<GotoAnythingItem> {
+    filter_workspace_symbols(symbols, query, limit, cancel)
+        .iter()
+        .map(|item| goto_symbol_item(item, current))
+        .collect()
+}
+
+/// Resolves `file@symbol`: the file part fuzzy-matches the workspace file
+/// list first, then the best matching files are parsed with the registry's
+/// tags query and their symbols filtered by the symbol part. File reads stay
+/// bounded to a handful of candidates and 2 MiB per file.
+#[allow(clippy::too_many_arguments)]
+fn filter_goto_file_symbols(
+    files: &[QuickFileEntry],
+    open_paths: &[PathBuf],
+    recent_paths: &[PathBuf],
+    workspace: Option<&Path>,
+    file_query: &str,
+    symbol_query: &str,
+    registry: &gpui_monaco::syntax::LanguageRegistry,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<GotoAnythingItem> {
+    if limit == 0 || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let candidates =
+        filter_quick_candidates(files, open_paths, recent_paths, file_query, 8, cancel);
+    let needle = symbol_query.trim().to_lowercase();
+    let mut scored: Vec<(i32, usize, u32, GotoAnythingItem)> = Vec::new();
+    let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
+    'files: for (file_rank, path) in candidates.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) || scored.len() >= limit {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 2 << 20 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let symbols = languages::workspace_symbols_for_text_with_registry(&path, &text, registry);
+        let relative = workspace
+            .filter(|root| path.starts_with(root))
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path.as_path())
+            .display()
+            .to_string();
+        let mut local: Vec<(i32, languages::WorkspaceSymbolRecord)> = symbols
+            .into_iter()
+            .filter_map(|record| {
+                if record.name.eq_ignore_ascii_case(symbol_query.trim()) {
+                    return Some((1000i32, record));
+                }
+                if needle.is_empty() {
+                    return Some((0, record));
+                }
+                let score = fuzzy_name_score_lower(&needle, &record.name.to_lowercase())?;
+                Some((score, record))
+            })
+            .collect();
+        local.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.line.cmp(&b.1.line))
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        });
+        for (score, record) in local {
+            if scored.len() >= limit {
+                break 'files;
+            }
+            if !seen.insert((path.clone(), record.line, record.column)) {
+                continue;
+            }
+            let preview = source_line_preview(&text, record.line);
+            let detail = if preview.is_empty() {
+                format!("{} · {}:{}", record.kind, relative, record.line + 1)
+            } else {
+                format!(
+                    "{} · {}:{} · {}",
+                    record.kind,
+                    relative,
+                    record.line + 1,
+                    preview
+                )
+            };
+            scored.push((
+                score,
+                file_rank,
+                record.line,
+                GotoAnythingItem {
+                    glyph: workspace_symbol_glyph(&record.kind),
+                    title: record.name,
+                    detail,
+                    action: GotoAction::Symbol {
+                        path: path.clone(),
+                        line: record.line,
+                        column: record.column,
+                    },
+                },
+            ));
+        }
+    }
+    scored.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, item)| item)
+        .collect()
+}
+
+fn utf16_column_to_byte(line: &str, column: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in line.char_indices() {
+        if units >= column {
+            return index;
+        }
+        units += ch.len_utf16() as u32;
+        if units > column {
+            return index;
+        }
+    }
+    line.len()
+}
+
+/// Extracts the ASCII identifier at a UTF-16 column on `line`, returning the
+/// word and its starting UTF-16 column. A cursor just past a word selects
+/// that word, matching Go to Definition from the end of an identifier.
+fn identifier_at_utf16_column(line: &str, column: u32) -> Option<(String, u32)> {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = line.as_bytes();
+    let mut offset = utf16_column_to_byte(line, column).min(bytes.len());
+    if offset == bytes.len() || !is_word(bytes[offset]) {
+        if offset == 0 || !is_word(bytes[offset - 1]) {
+            return None;
+        }
+        offset -= 1;
+    }
+    let mut start = offset;
+    while start > 0 && is_word(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset + 1;
+    while end < bytes.len() && is_word(bytes[end]) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    let word = std::str::from_utf8(&bytes[start..end]).ok()?.to_string();
+    let start_column = line[..start].encode_utf16().count() as u32;
+    Some((word, start_column))
+}
+
+fn definition_preview_lines(text: &str, line0: u32) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let center = (line0 as usize).min(lines.len() - 1);
+    let start = center.saturating_sub(2);
+    let end = (center + 12).min(lines.len());
+    (start..end)
+        .map(|index| (index as u32 + 1, clip_text(lines[index], 160)))
+        .collect()
+}
+
+fn definition_candidates_from_records(
+    path: &Path,
+    text: &str,
+    records: Vec<languages::WorkspaceSymbolRecord>,
+    name: &str,
+    cursor_line: Option<u32>,
+    limit: usize,
+) -> Vec<DefinitionCandidate> {
+    let mut matching: Vec<languages::WorkspaceSymbolRecord> = records
+        .into_iter()
+        .filter(|record| record.name == name)
+        .collect();
+    matching.sort_unstable_by(|a, b| {
+        let distance = |record: &languages::WorkspaceSymbolRecord| {
+            cursor_line.map_or(0, |line| line.abs_diff(record.line))
+        };
+        distance(a)
+            .cmp(&distance(b))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    matching
+        .into_iter()
+        .take(limit)
+        .map(|record| DefinitionCandidate {
+            path: path.to_path_buf(),
+            line: record.line,
+            column: record.column,
+            kind: record.kind,
+            preview: definition_preview_lines(text, record.line),
+        })
+        .collect()
+}
+
+fn find_definition_in_text(
+    path: &Path,
+    text: &str,
+    name: &str,
+    cursor_line: Option<u32>,
+    registry: &gpui_monaco::syntax::LanguageRegistry,
+    limit: usize,
+) -> Vec<DefinitionCandidate> {
+    if text.len() > 2 << 20 {
+        return Vec::new();
+    }
+    let records = languages::workspace_symbols_for_text_with_registry(path, text, registry);
+    definition_candidates_from_records(path, text, records, name, cursor_line, limit)
+}
+
+fn find_definition_in_language(
+    text: &str,
+    name: &str,
+    language_id: Option<&str>,
+    registry: &gpui_monaco::syntax::LanguageRegistry,
+    limit: usize,
+) -> Vec<DefinitionCandidate> {
+    if text.len() > 2 << 20 {
+        return Vec::new();
+    }
+    let Some(language_id) = language_id else {
+        return Vec::new();
+    };
+    let records = languages::workspace_symbols_for_language_id(language_id, text, registry);
+    definition_candidates_from_records(Path::new(""), text, records, name, None, limit)
+}
+
 fn filter_workspace_symbols(
     symbols: &[WorkspaceSymbolItem],
     query: &str,
@@ -28831,7 +30505,17 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
         };
     let matches = rows.iter().filter(|row| !row.header).count();
     let files = rows.iter().filter(|row| row.header).count();
-    let status = if !error.is_empty() {
+    let match_position = if selected < rows.len() && !rows[selected].header {
+        let ordinal = rows
+            .iter()
+            .take(selected + 1)
+            .filter(|row| !row.header)
+            .count();
+        Some((ordinal, matches))
+    } else {
+        None
+    };
+    let mut status = if !error.is_empty() {
         error.to_string()
     } else if busy {
         format!("Searching… {scanned_files} files · {found_matches} matches")
@@ -28847,12 +30531,16 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
         }
         status
     };
+    if let Some((ordinal, total)) = match_position {
+        status = format!("Match {ordinal} of {total} · {status}");
+    }
     let close_view = view.clone();
     let filter_clear_view = view.clone();
     let collapse_view = view.clone();
     let expand_view = view.clone();
     let replace_view = view.clone();
     let mark_view = view.clone();
+    let find_all_view = view.clone();
     let cancel_view = view.clone();
     div()
         .absolute()
@@ -29062,6 +30750,32 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
                                 )
                             },
                         )
+                        .when(
+                            matches!(scope, SearchScope::CurrentFile | SearchScope::Selection)
+                                && !rows.is_empty()
+                                && !busy,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("search-find-all")
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .bg(rgba(border))
+                                        .hover(move |style| style.bg(rgba(hover)))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = find_all_view.update(cx, |this, cx| {
+                                                this.select_all_search_matches(window, cx);
+                                            });
+                                        })
+                                        .child("Find All"),
+                                )
+                            },
+                        )
                         .when(!rows.is_empty(), |el| {
                             el.child(
                                 div()
@@ -29117,7 +30831,7 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
                             div()
                                 .text_size(px(10.))
                                 .text_color(rgba(muted))
-                                .child("Enter search/open · ↑↓ select · Esc close"),
+                                .child("Enter open · Alt+Enter Find All · ↑↓ select · Esc close"),
                         ),
                 )
                 .when(scope == SearchScope::Workspace, |el| {
@@ -32132,14 +33846,166 @@ fn workspace_symbol_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn definition_peek_overlay(
+    state: &DefinitionPeekState,
+    surface: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+) -> AnyElement {
+    let Some(candidate) = state.candidates.get(state.selected).cloned() else {
+        return div().into_any_element();
+    };
+    let target_line = candidate.line + 1;
+    let target_label = format!(
+        "{}:{}:{}",
+        clip_text(&candidate.path.display().to_string(), 64),
+        target_line,
+        candidate.column + 1
+    );
+    let count = state.candidates.len();
+    let position = format!(
+        "{}/{}{}",
+        state.selected + 1,
+        count,
+        if count > 1 { " · ↑↓ switch" } else { "" }
+    );
+    let mut code = div()
+        .id("definition-peek-code")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(rgba(border))
+        .overflow_hidden();
+    if candidate.preview.is_empty() {
+        code = code.child(
+            div()
+                .p(px(6.))
+                .text_size(px(11.))
+                .text_color(rgba(muted))
+                .child("No source preview"),
+        );
+    }
+    for (line_no, line) in candidate.preview.iter().cloned() {
+        let is_target = line_no == target_line;
+        code = code.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(5.))
+                .rounded(px(3.))
+                .when(is_target, |el| el.bg(rgba(accent)))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(rgba(if is_target { text } else { muted }))
+                        .child(format!("{line_no:>4}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font_family(DEFAULT_EDITOR_FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgba(text))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(line),
+                ),
+        );
+    }
+    let close_view = cx.entity().downgrade();
+    let close_backdrop = cx.entity().downgrade();
+    div()
+        .id("definition-peek-backdrop")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .justify_center()
+        .bg(gpui::rgba(0x00000033))
+        .occlude()
+        .on_click(move |_, _, cx| {
+            let _ = close_backdrop.update(cx, |this, cx| {
+                this.definition_peek = None;
+                this.status.clear();
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .id("definition-peek")
+                .absolute()
+                .top(px(96.))
+                .w(px(720.))
+                .on_click(move |_, _, cx| {
+                    let _ = close_view.update(cx, |_, cx| cx.stop_propagation());
+                })
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(text))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(format!(
+                                    "Definition · {} · {}",
+                                    state.symbol, candidate.kind
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child(target_label),
+                        ),
+                )
+                .child(code)
+                .child(
+                    div()
+                        .px(px(4.))
+                        .flex()
+                        .justify_between()
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(format!("Enter jump · Esc close · {position}"))
+                        .child("Alt+F12 peek · F12 jump"),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn quick_open_overlay(
-    paths: Arc<Vec<PathBuf>>,
-    workspace: Option<PathBuf>,
+    items: Arc<Vec<GotoAnythingItem>>,
     query: &str,
     selected: usize,
     scanning: bool,
     filtering: bool,
     truncated: bool,
+    empty_message: &str,
     scroll: UniformListScrollHandle,
     surface: u32,
     border: u32,
@@ -32149,46 +34015,38 @@ fn quick_open_overlay(
     accent: u32,
     view: WeakEntity<ZPad>,
 ) -> impl IntoElement {
-    let count = paths.len();
-    let list: AnyElement = if paths.is_empty() {
+    let count = items.len();
+    let list: AnyElement = if items.is_empty() {
+        let message = if !empty_message.is_empty() {
+            empty_message.to_string()
+        } else if scanning {
+            "Scanning workspace…".to_string()
+        } else if filtering {
+            "Filtering…".to_string()
+        } else {
+            "No matches".to_string()
+        };
         div()
             .id("quick-open-list")
             .p(px(12.))
             .text_size(px(11.))
             .text_color(rgba(muted))
-            .child(if scanning {
-                "Scanning workspace…"
-            } else if filtering {
-                "Filtering files…"
-            } else {
-                "No matching files"
-            })
+            .child(message)
             .into_any_element()
     } else {
-        let rows = paths.clone();
-        let workspace = workspace.clone();
+        let rows = items.clone();
         let list_view = view.clone();
         let visible = count.min(12);
         let list = uniform_list("quick-open-list", count, move |range, _window, _cx| {
             let mut items = Vec::with_capacity(range.len());
             for index in range {
-                let Some(path) = rows.get(index) else {
+                let Some(item) = rows.get(index) else {
                     continue;
                 };
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let relative = workspace
-                    .as_deref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .unwrap_or(path.as_path());
-                let parent = relative
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(|parent| parent.display().to_string())
-                    .unwrap_or_else(|| "Workspace".into());
-                let path = path.clone();
+                let glyph = item.glyph;
+                let title = item.title.clone();
+                let detail = item.detail.clone();
+                let action = item.action.clone();
                 let click_view = list_view.clone();
                 items.push(
                     div()
@@ -32203,12 +34061,20 @@ fn quick_open_overlay(
                         .when(index == selected, |el| el.bg(rgba(accent)))
                         .hover(move |style| style.bg(rgba(hover)))
                         .on_click(move |_, window, cx| {
-                            let path = path.clone();
+                            let action = action.clone();
                             let _ = click_view.update(cx, |this, cx| {
                                 this.close_quick_open(cx);
-                                this.open_path(path.clone(), window, cx);
+                                this.activate_goto_action(action, window, cx);
                             });
                         })
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child(glyph.to_string()),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -32222,15 +34088,19 @@ fn quick_open_overlay(
                                         .text_color(rgba(text))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(name),
+                                        .child(title),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgba(muted))
+                                        .text_color(rgba(if index == selected {
+                                            text
+                                        } else {
+                                            muted
+                                        }))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(parent),
+                                        .child(detail),
                                 ),
                         )
                         .child(div().text_size(px(9.)).text_color(rgba(muted)).child("↵")),
@@ -32294,7 +34164,7 @@ fn quick_open_overlay(
                         .text_size(px(13.))
                         .text_color(rgba(if query.is_empty() { muted } else { text }))
                         .child(if query.is_empty() {
-                            "Type a file name…".to_string()
+                            "Go to file, :line, @symbol, #symbol, file@symbol…".to_string()
                         } else {
                             query.to_string()
                         }),
@@ -32308,19 +34178,12 @@ fn quick_open_overlay(
                         .text_size(px(10.))
                         .text_color(rgba(muted))
                         .child(format!(
-                            "{} file{}{}{}",
+                            "{} result{}{}",
                             count,
                             if count == 1 { "" } else { "s" },
-                            if scanning {
-                                " · scanning…"
-                            } else if filtering {
-                                " · filtering…"
-                            } else {
-                                ""
-                            },
                             if truncated { " · capped" } else { "" }
                         ))
-                        .child("Enter open · ↑↓ select · Esc close"),
+                        .child("Enter go · ↑↓ select · Esc close"),
                 ),
         )
 }
@@ -32974,6 +34837,9 @@ fn app_menu_overlay(
                 CommandId::SearchHistory,
                 CommandId::WorkspaceSymbols,
                 CommandId::FindReferences,
+                CommandId::GoToDefinition,
+                CommandId::PeekDefinition,
+                CommandId::FindAllMatches,
                 CommandId::MarkSearchResults,
             ][..],
         ),
@@ -32987,6 +34853,14 @@ fn app_menu_overlay(
                 CommandId::ShowReplaceTransaction,
                 CommandId::InsertSnippet,
                 CommandId::GoToLine,
+                CommandId::ExpandSelection,
+                CommandId::ExpandLineSelection,
+                CommandId::SelectToBracket,
+                CommandId::JumpToBracket,
+                CommandId::SelectPreviousOccurrence,
+                CommandId::SkipNextOccurrence,
+                CommandId::DuplicateSelection,
+                CommandId::TransposeLetters,
                 CommandId::InsertSequence,
                 CommandId::ToggleBlockSelection,
                 CommandId::BlockInsertLeft,
@@ -33033,6 +34907,9 @@ fn app_menu_overlay(
                 CommandId::ToggleFunctionList,
                 CommandId::ToggleMinimap,
                 CommandId::ToggleIndentGuides,
+                CommandId::ToggleFold,
+                CommandId::FoldAll,
+                CommandId::UnfoldAll,
                 CommandId::CompareOpenTabs,
                 CommandId::CompareWithFile,
                 CommandId::CompareWithRecent,
@@ -37290,6 +39167,12 @@ fn main() {
                     cx.stop_propagation();
                     return;
                 }
+                if keys.update(cx, |this, cx| {
+                    this.definition_peek_key(&event.keystroke, window, cx)
+                }) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if keys.update(cx, |this, cx| this.snippet_form_key(&event.keystroke, cx)) {
                     cx.stop_propagation();
                     return;
@@ -39724,5 +41607,188 @@ mod tests {
         assert_eq!(targets[1].goto, Some((4, 2)));
         assert_eq!(targets[2].path, PathBuf::from("/tmp/space name.md"));
         assert_eq!(targets[3].path, PathBuf::from("/tmp/folder"));
+    }
+
+    fn test_language_registry() -> Arc<gpui_monaco::syntax::LanguageRegistry> {
+        static REGISTRY: OnceLock<Arc<gpui_monaco::syntax::LanguageRegistry>> = OnceLock::new();
+        REGISTRY.get_or_init(languages::registry).clone()
+    }
+
+    #[test]
+    fn goto_query_parses_prefixes_and_targets() {
+        assert_eq!(
+            parse_goto_query("main"),
+            GotoQuery::Files {
+                query: "main".into(),
+                target: None
+            }
+        );
+        assert_eq!(
+            parse_goto_query("src/main.rs:12:4"),
+            GotoQuery::Files {
+                query: "src/main.rs".into(),
+                target: Some((11, 3))
+            }
+        );
+        assert_eq!(
+            parse_goto_query(":42:8"),
+            GotoQuery::Line {
+                target: Some((41, 7))
+            }
+        );
+        assert_eq!(parse_goto_query(":0"), GotoQuery::Line { target: None });
+        assert_eq!(
+            parse_goto_query("@render"),
+            GotoQuery::CurrentSymbol("render".into())
+        );
+        assert_eq!(
+            parse_goto_query("#Store"),
+            GotoQuery::WorkspaceSymbol("Store".into())
+        );
+        assert_eq!(
+            parse_goto_query("main.rs@main"),
+            GotoQuery::FileSymbol {
+                file_query: "main.rs".into(),
+                symbol_query: "main".into()
+            }
+        );
+        assert_eq!(
+            parse_goto_query("weird:path"),
+            GotoQuery::Files {
+                query: "weird:path".into(),
+                target: None
+            }
+        );
+    }
+
+    #[test]
+    fn identifier_and_definition_candidates_use_utf16_and_exact_names() {
+        assert_eq!(
+            identifier_at_utf16_column("alpha beta", 5),
+            Some(("alpha".into(), 0))
+        );
+        assert_eq!(
+            identifier_at_utf16_column("alpha beta", 2),
+            Some(("alpha".into(), 0))
+        );
+        assert_eq!(
+            identifier_at_utf16_column("alpha beta", 6),
+            Some(("beta".into(), 6))
+        );
+        assert_eq!(identifier_at_utf16_column("alpha  ", 6), None);
+        let line = "let 中文 = alpha;";
+        let start = line[..line.find("alpha").unwrap()].encode_utf16().count() as u32;
+        assert_eq!(
+            identifier_at_utf16_column(line, start + 2),
+            Some(("alpha".into(), start))
+        );
+
+        let text = "fn one() {}\n\nfn target() {\n    call();\n}\n";
+        let record = |name: &str, line: u32, column: u32| languages::WorkspaceSymbolRecord {
+            name: name.into(),
+            kind: "function".into(),
+            line,
+            column,
+        };
+        let candidates = definition_candidates_from_records(
+            Path::new("/work/src/a.rs"),
+            text,
+            vec![record("one", 0, 3), record("target", 2, 3)],
+            "target",
+            Some(2),
+            8,
+        );
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!((candidate.line, candidate.column), (2, 3));
+        assert_eq!(candidate.kind, "function");
+        assert!(
+            candidate
+                .preview
+                .iter()
+                .any(|(line, source)| *line == 3 && source.contains("fn target"))
+        );
+    }
+
+    #[test]
+    fn goto_file_symbols_and_definitions_use_registry_tags() {
+        let root = scratch_dir("goto-symbols");
+        let path = root.join("src").join("demo.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "fn alpha() {}\nstruct Beta;\nfn alphanumeric() {}\n";
+        std::fs::write(&path, text).unwrap();
+        let registry = test_language_registry();
+        let files = vec![QuickFileEntry::new(path.clone())];
+        let items = filter_goto_file_symbols(
+            &files,
+            &[],
+            &[],
+            Some(root.as_path()),
+            "demo",
+            "alpha",
+            &registry,
+            10,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(items.first().map(|item| item.title.as_str()), Some("alpha"));
+        assert!(items[0].detail.contains("demo.rs:1"));
+        assert!(matches!(
+            &items[0].action,
+            GotoAction::Symbol {
+                line: 0,
+                column: 3,
+                ..
+            }
+        ));
+        assert!(items.iter().any(|item| item.title == "alphanumeric"));
+
+        let found = find_definition_in_text(
+            &path,
+            "fn helper() {}\nfn call() { helper(); }\n",
+            "helper",
+            Some(1),
+            &registry,
+            8,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line, 0);
+        assert_eq!(found[0].path, path);
+        assert!(
+            found[0]
+                .preview
+                .iter()
+                .any(|(_, line)| line.contains("fn helper"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn command_ranking_uses_recents_context_and_query() {
+        let context = CommandContext {
+            has_document: true,
+            editable_text: true,
+            has_workspace: true,
+            multi_pane: false,
+        };
+        let ranked = rank_commands("", &["toggle-sidebar".to_string()], context);
+        assert_eq!(ranked.first(), Some(&CommandId::ToggleSidebar));
+        let with_workspace = rank_commands("", &[], context);
+        let without_workspace = rank_commands(
+            "",
+            &[],
+            CommandContext {
+                has_workspace: false,
+                ..context
+            },
+        );
+        let pos = |commands: &[CommandId], command: CommandId| {
+            commands.iter().position(|item| *item == command).unwrap()
+        };
+        assert!(
+            pos(&with_workspace, CommandId::SearchWorkspace)
+                < pos(&without_workspace, CommandId::SearchWorkspace)
+        );
+        let by_query = rank_commands("format document", &[], context);
+        assert_eq!(by_query.first(), Some(&CommandId::FormatDocument));
     }
 }
