@@ -334,6 +334,13 @@ checks with mtime/OID caches; Quick Open and Workspace Symbol filter on
 background workers with pre-computed lowercase keys and result limits;
 Settings resolves `.editorconfig` asynchronously and caches the effective
 view; Workspace tree, Function List and History sidebars are virtualized.
+Markdown parsing and image localization run off-thread with virtualized
+visible-block rendering; Diff hunks, History previews, Quick Open, Workspace
+Symbols, Command Palette, Code Outline and Settings shortcuts are
+virtualized; Git marker decorations are built off-thread with a bounded
+count; interactive and blocking work use separate task lanes; toolbar,
+sidebar, status bar and picker overlays are cached GPUI child views; small
+initial files load before the first frame.
 Each install logs `opened … document` with `elapsed_ms`
 (Time-To-Fully-Ready), `first present` follows the first painted frame, and
 render p50/p95/max is logged periodically. See

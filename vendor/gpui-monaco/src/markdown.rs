@@ -1656,11 +1656,107 @@ impl MarkdownAst {
             && self.theme_icons == markdown.support_theme_icons
             && self.source == markdown.value.as_ref()
     }
+
+    /// Number of top-level blocks in this AST.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Headings in document order as `(level, title, top_level_block_index)`.
+    /// Empty headings are skipped, matching the heading anchors collected
+    /// during rendering.
+    pub fn headings_with_blocks(&self) -> Vec<(u8, String, usize)> {
+        fn collect(blocks: &[Block], top: usize, out: &mut Vec<(u8, String, usize)>) {
+            for block in blocks {
+                match block {
+                    Block::Heading(level, inline) => {
+                        let title = inline.text.trim();
+                        if !title.is_empty() {
+                            out.push((*level, title.to_string(), top));
+                        }
+                    }
+                    Block::Quote(inner) => collect(inner, top, out),
+                    Block::List { items, .. } => {
+                        for item in items {
+                            collect(item, top, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            collect(std::slice::from_ref(block), index, &mut out);
+        }
+        out
+    }
+
+    /// Renders one top-level block with the same style as the full renderer.
+    /// Used by virtualized previews that only build visible blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_block_with_selection(
+        &self,
+        block_index: usize,
+        markdown: &MarkdownString,
+        style: &MarkdownStyle,
+        theme: &Theme,
+        on_link: Option<LinkHandler>,
+        code_block_renderer: Option<CodeBlockRenderer>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let block = self.blocks.get(block_index)?.clone();
+        let blocks = crate::selectable_text::Blocks::default();
+        let registry = crate::model::language_registry(cx);
+        let mut renderer = Renderer {
+            style,
+            theme,
+            registry: &registry,
+            trusted: markdown.is_trusted,
+            icons_available: self.icons_available,
+            next_id: block_index.saturating_mul(1 << 12),
+            on_link,
+            code_block_renderer: code_block_renderer.as_ref(),
+            blocks: blocks.clone(),
+            scroll: None,
+            anchors: Vec::new(),
+            headings: Vec::new(),
+        };
+        let child = renderer.block(block, 0);
+        let column = div()
+            .flex()
+            .flex_col()
+            .text_color(style.foreground)
+            .text_size(style.font_size)
+            .line_height(relative(style.line_height))
+            .child(child)
+            .into_any_element();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash as _, Hasher as _};
+        markdown.value.as_ref().hash(&mut hasher);
+        block_index.hash(&mut hasher);
+        let id = gpui::ElementId::NamedInteger("markdown-block-selection".into(), hasher.finish());
+        Some(
+            crate::selectable_text::SelectionRoot::new(
+                id,
+                column,
+                blocks,
+                theme.colors.selection_background,
+            )
+            .into_any_element(),
+        )
+    }
 }
 
-/// Parses `markdown` once for [`render_markdown_ast_with_outline_and_code`].
-pub fn parse_markdown(markdown: &MarkdownString, cx: &App) -> MarkdownAst {
-    let icons_available = codicons::codicons_available(cx);
+/// Whether codicons are available in this application. Callers parsing
+/// Markdown off-thread capture this on the UI thread and pass it to
+/// [`parse_markdown_detached`].
+pub fn markdown_icons_available(cx: &App) -> bool {
+    codicons::codicons_available(cx)
+}
+
+/// Parses `markdown` without an `App` reference, for background parsing.
+pub fn parse_markdown_detached(markdown: &MarkdownString, icons_available: bool) -> MarkdownAst {
     MarkdownAst {
         blocks: parse(markdown, icons_available),
         source: markdown.value.to_string(),
@@ -1668,6 +1764,12 @@ pub fn parse_markdown(markdown: &MarkdownString, cx: &App) -> MarkdownAst {
         theme_icons: markdown.support_theme_icons,
         icons_available,
     }
+}
+
+/// Parses `markdown` once for [`render_markdown_ast_with_outline_and_code`].
+pub fn parse_markdown(markdown: &MarkdownString, cx: &App) -> MarkdownAst {
+    let icons_available = codicons::codicons_available(cx);
+    parse_markdown_detached(markdown, icons_available)
 }
 
 /// Renders a pre-parsed AST as

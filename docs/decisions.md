@@ -948,6 +948,41 @@ static id key for every row, restoring all On/Off and cycle settings pills
   visible workspace paths are rebuilt only when the cached row `Rc` changes,
   and hidden Settings rows/sections are skipped.
 
+## Responsiveness phases 1-3 (2026-12-17)
+
+- **Render-time work removed.** Status-bar size/line counts come from rope
+  summaries instead of materializing the document text. Markdown preview
+  text extraction, local/remote image localization, pulldown-cmark parsing
+  and remote URL discovery run on a background worker keyed by document
+  version and image revision; stale previews stay visible until the new AST
+  arrives. Large previews (>48 top-level blocks without Mermaid) use a
+  variable-height GPUI `list` and render only visible blocks; Outline jumps
+  via block indices, and scroll ratios mirror into the split editor.
+- **Virtualized lists and shared row caches.** Diff hunk sidebars and
+  History hunk lists use GPUI `list`; History preview lines, Quick Open,
+  Workspace Symbol, Command Palette, Code Outline and Settings shortcuts use
+  `uniform_list` with explicit selection scroll handles. Workspace,
+  History and outline rows hold `Rc`/`SharedString` data and command
+  metadata/shortcut labels are cached against the settings shortcut map.
+- **Graded background tasks and Git decorations.** `tasks.rs` adds a
+  bounded four-thread interactive pool and dedicated blocking threads for
+  Git/formatter/open/network/Mermaid work. Quick Open, Workspace Symbols,
+  History, Diff, Settings `EditorConfig`, Markdown, search, replace, stats,
+  outline and external-change checks use the interactive lane. Git marker
+  ranges/options are computed from the rope snapshot on the blocking worker
+  (version-checked, capped at 4000 markers); the UI only applies
+  `delta_decorations`.
+- **GPUI child views and startup.** Toolbar, Sidebar, Status Bar and the
+  picker Overlay Host are independent `Entity` views with prop comparison,
+  so unrelated root notifications reuse cached subtrees. Quick Open now
+  occludes its backdrop so row clicks cannot pass through. Tiny initial
+  files (≤256 KiB, at most two) decode before the window's first frame;
+  larger files remain on the open worker.
+- **Vendored Markdown API.** `gpui-monaco::markdown` exposes detached
+  parsing (`parse_markdown_detached`), heading-to-block mapping and
+  per-block rendering with selection roots, allowing ZPad to parse off the
+  UI thread and build only visible Markdown blocks.
+
 ## Decision
 
 Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
