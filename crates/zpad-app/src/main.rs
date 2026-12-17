@@ -31594,6 +31594,7 @@ fn app_menu_overlay(
     div()
         .absolute()
         .inset(px(0.))
+        .occlude()
         .child(
             div()
                 .id("app-menu-backdrop")
@@ -34156,6 +34157,7 @@ fn settings_overlay(
     div()
         .absolute()
         .inset(px(0.))
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -36032,25 +36034,68 @@ fn main() {
                     && !mods.shift
                     && !mods.platform
                 {
-                    cx.stop_propagation();
-                    keys.update(cx, |this, cx| {
+                    let handled = keys.update(cx, |this, cx| {
+                        let mut handled = false;
                         if this.tabs.get(this.active).is_some_and(|tab| tab.preview) {
                             this.tabs[this.active].preview = false;
+                            handled = true;
                         }
-                        this.show_settings = false;
-                        this.recording_shortcut = None;
-                        this.show_recent = false;
-                        this.show_recovery = false;
-                        this.show_app_menu = false;
-                        this.show_command_palette = false;
-                        this.show_tools = false;
-                        this.show_snippets = false;
-                        this.context_menu = None;
-                        this.tab_context = None;
-                        this.close_diff(cx);
-                        this.workspace_symbol_open = false;
-                        cx.notify();
+                        if this.show_settings {
+                            this.show_settings = false;
+                            handled = true;
+                        }
+                        if this.recording_shortcut.take().is_some() {
+                            handled = true;
+                        }
+                        if this.show_recent {
+                            this.show_recent = false;
+                            handled = true;
+                        }
+                        if this.show_recovery {
+                            this.show_recovery = false;
+                            handled = true;
+                        }
+                        if this.show_app_menu {
+                            this.show_app_menu = false;
+                            handled = true;
+                        }
+                        if this.show_command_palette {
+                            this.show_command_palette = false;
+                            handled = true;
+                        }
+                        if this.show_tools {
+                            this.show_tools = false;
+                            handled = true;
+                        }
+                        if this.show_snippets {
+                            this.show_snippets = false;
+                            handled = true;
+                        }
+                        if this.context_menu.take().is_some() {
+                            handled = true;
+                        }
+                        if this.tab_context.take().is_some() {
+                            handled = true;
+                        }
+                        if this.show_diff {
+                            this.close_diff(cx);
+                            handled = true;
+                        }
+                        if this.workspace_symbol_open {
+                            this.workspace_symbol_open = false;
+                            handled = true;
+                        }
+                        if handled {
+                            cx.notify();
+                        }
+                        handled
                     });
+                    if !handled {
+                        // Let the focused editor handle Escape (close the
+                        // context menu, quick input, suggest widget, ...).
+                        return;
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 if !primary || mods.alt || mods.shift {

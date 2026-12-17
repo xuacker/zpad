@@ -53,6 +53,38 @@ fn shift_f10_shows_the_default_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn command_palette_from_context_menu_keeps_focus_and_escape_closes(
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = setup("foo bar", cx);
+    cx.simulate_keystrokes("shift-f10");
+    // The default menu's last item is the Command Palette; Up with no
+    // active row selects it.
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |e, _| e.is_quick_access_open()));
+    let input = editor
+        .read_with(cx, |e, cx| e.quick_access_input_for_tests(cx))
+        .expect("the quick input");
+    let input_focus = input.read_with(cx, |input, cx| input.focus_handle(cx));
+    cx.update(|window, _| assert!(input_focus.is_focused(window)));
+    cx.simulate_input("format");
+    assert_eq!(
+        input.read_with(cx, |input, cx| input.model().read(cx).text()),
+        ">format"
+    );
+    assert_eq!(
+        editor.read_with(cx, |e, cx| e.model().read(cx).text()),
+        "foo bar"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(!editor.read_with(cx, |e, _| e.is_quick_access_open()));
+}
+
+#[gpui::test]
 fn escape_and_options(cx: &mut TestAppContext) {
     let (editor, cx) = setup("foo", cx);
     cx.simulate_keystrokes("shift-f10");

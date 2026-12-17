@@ -398,6 +398,11 @@ impl ContextMenu {
         window.defer(cx, move |window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.hide_context_menu(cx);
+                // Focus is restored explicitly below. Clearing the
+                // deferred refocus flag keeps the next frame from stealing
+                // focus back from a widget an item opens (for example the
+                // quick input opened by "Command Palette").
+                editor.refocus = false;
                 window.focus(&editor.focus_handle, cx);
                 match run {
                     Run::Action(name) => {
