@@ -288,7 +288,11 @@ The current shell has:
 - Tabs support a scrunched preview slot (single-click in the workspace),
   double-click pinning, middle-click close, drag reorder and horizontal
   overflow scrolling. Tabs can also be pinned; Close All keeps them and the
-  pin state survives session restore. `F11` toggles fullscreen.
+  pin state survives session restore. The tab context menu offers Save and
+  Save As… for the right-clicked tab: Save writes its edits to the current
+  path, while Save As saves under the chosen name and rebinds that tab in
+  place (same order/position and active pane) so the label updates and
+  later saves target the new file. `F11` toggles fullscreen.
 - Split view right/down with independent tab sets. Splitting duplicates the
   active tab into the new pane (sharing its document/model but owning its
   editor view); afterwards each pane opens, closes, reorders and restores

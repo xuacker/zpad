@@ -9581,6 +9581,12 @@ impl ZPad {
                 let modified = std::fs::metadata(&path)
                     .and_then(|meta| meta.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
+                if self.docs[doc_index].path.as_ref() != Some(&path) {
+                    self.docs[doc_index].display_name = None;
+                    self.docs[doc_index].language_path = None;
+                    self.docs[doc_index].history_entry_id = None;
+                    self.refresh_docs_watch(cx);
+                }
                 let doc = &mut self.docs[doc_index];
                 doc.path = Some(path.clone());
                 doc.size = size;
@@ -9611,6 +9617,24 @@ impl ZPad {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
             return;
         };
+        self.save_doc(doc_index, window, cx);
+    }
+
+    fn save_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let Some(doc_index) = self.tabs.get(tab_index).map(|tab| tab.doc) else {
+            return;
+        };
+        self.save_doc(doc_index, window, cx);
+    }
+
+    /// Saves the document behind `doc_index` to its existing path (or asks
+    /// for one for untitled/virtual documents). Shared by the File menu and
+    /// the tab context menu so a right-clicked tab can be saved without
+    /// changing tab order or the active tab.
+    fn save_doc(&mut self, doc_index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.docs[doc_index].is_pending() || self.docs[doc_index].is_deferred() {
             self.status = "The file is still opening".into();
             cx.notify();
@@ -9664,18 +9688,17 @@ impl ZPad {
         let path = match path {
             Some(path) if !self.docs[doc_index].read_only => path,
             _ => {
-                let default_name = self.docs[doc_index]
+                let source_path = self.docs[doc_index]
                     .path
+                    .clone()
+                    .or_else(|| self.docs[doc_index].language_path.clone());
+                let default_name = source_path
                     .as_ref()
                     .and_then(|path| path.file_name())
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("untitled-{}.txt", self.docs[doc_index].id));
                 let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
-                if let Some(parent) = self.docs[doc_index]
-                    .path
-                    .as_ref()
-                    .and_then(|path| path.parent())
-                {
+                if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
                     dialog = dialog.set_directory(parent);
                 }
                 let Some(picked) = dialog.save_file() else {
@@ -9692,7 +9715,27 @@ impl ZPad {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
             return;
         };
-        if self.docs[doc_index].is_pending() || self.docs[doc_index].is_deferred() {
+        self.save_doc_as(doc_index, window, cx);
+    }
+
+    fn save_tab_as(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let Some(doc_index) = self.tabs.get(tab_index).map(|tab| tab.doc) else {
+            return;
+        };
+        self.save_doc_as(doc_index, window, cx);
+    }
+
+    /// Saves the document behind `doc_index` under a new path. Used by both
+    /// the File menu's Save As and the tab context menu's Save As, so the
+    /// selected tab can be rebound in place without changing tab order.
+    fn save_doc_as(&mut self, doc_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(doc_index) else {
+            return;
+        };
+        if doc.is_pending() || doc.is_deferred() {
             self.status = "The file is still opening".into();
             cx.notify();
             return;
@@ -9742,18 +9785,17 @@ impl ZPad {
             self.save_large_copy(doc_index, cx);
             return;
         }
-        let default_name = self.docs[doc_index]
+        let source_path = self.docs[doc_index]
             .path
+            .clone()
+            .or_else(|| self.docs[doc_index].language_path.clone());
+        let default_name = source_path
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("untitled-{}.txt", self.docs[doc_index].id));
         let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
-        if let Some(parent) = self.docs[doc_index]
-            .path
-            .as_ref()
-            .and_then(|path| path.parent())
-        {
+        if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);
         }
         let Some(path) = dialog.save_file() else {
@@ -10166,10 +10208,18 @@ impl ZPad {
                 }
                 let was_read_only = self.docs[doc_index].read_only;
                 let old_path = self.docs[doc_index].path.replace(path.clone());
-                if old_path.as_ref() != Some(&path)
-                    && let Some(old) = old_path
-                {
-                    self.draft_by_path.remove(&old.display().to_string());
+                if old_path.as_ref() != Some(&path) {
+                    if let Some(old) = old_path {
+                        self.draft_by_path.remove(&old.display().to_string());
+                    }
+                    // Save As rebinds this document to a real file: drop a
+                    // virtual history label/URI hint so the tab title follows
+                    // the new file name immediately.
+                    let doc = &mut self.docs[doc_index];
+                    doc.display_name = None;
+                    doc.language_path = None;
+                    doc.history_entry_id = None;
+                    self.refresh_docs_watch(cx);
                 }
                 let language = gpui_monaco::language_registry(cx)
                     .language_for_path(&path)
@@ -15881,23 +15931,6 @@ impl ZPad {
         self.docs.iter().position(|doc| doc.id == doc_id)
     }
 
-    fn activate_doc_tab(&mut self, doc_index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.doc == doc_index && tab.pane == self.focused_pane)
-            .or_else(|| self.tabs.iter().position(|tab| tab.doc == doc_index))
-        else {
-            return;
-        };
-        let pane = self.tabs[index].pane;
-        self.focused_pane = pane;
-        self.set_pane_active(pane, index);
-        self.ensure_document_loaded(doc_index, window, cx);
-        self.focus_tab(index, window, cx);
-        cx.notify();
-    }
-
     /// Handles one button of the in-app decision dialog. Button indices are
     /// the order in `DecisionDialog::buttons`; the last button is always the
     /// cancel/discard path.
@@ -15958,8 +15991,7 @@ impl ZPad {
                 if choice == 0
                     && let Some(index) = self.doc_index_by_id(doc_id)
                 {
-                    self.activate_doc_tab(index, window, cx);
-                    self.save_active_as(window, cx);
+                    self.save_doc_as(index, window, cx);
                 } else {
                     self.status = error;
                 }
@@ -15968,8 +16000,7 @@ impl ZPad {
                 if choice == 0
                     && let Some(index) = self.doc_index_by_id(doc_id)
                 {
-                    self.activate_doc_tab(index, window, cx);
-                    self.save_active_as(window, cx);
+                    self.save_doc_as(index, window, cx);
                 }
             }
             DialogKind::ExternalChange {
@@ -19528,6 +19559,12 @@ impl ZPad {
                 let modified = std::fs::metadata(&path)
                     .and_then(|meta| meta.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
+                if self.docs[doc_index].path.as_ref() != Some(&path) {
+                    self.docs[doc_index].display_name = None;
+                    self.docs[doc_index].language_path = None;
+                    self.docs[doc_index].history_entry_id = None;
+                    self.refresh_docs_watch(cx);
+                }
                 self.docs[doc_index].path = Some(path.clone());
                 self.docs[doc_index].size = size;
                 self.docs[doc_index].modified = modified;
@@ -36278,6 +36315,22 @@ fn tab_context_overlay(
                     move |this, window, cx| this.close_tabs_to_right(tab_id, window, cx),
                 ))
                 .child(menu_separator(border))
+                .child(tab_context_action_row(
+                    "tab-menu-save",
+                    "Save".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| this.save_tab(tab_id, window, cx),
+                ))
+                .child(tab_context_action_row(
+                    "tab-menu-save-as",
+                    "Save As…".into(),
+                    text,
+                    hover,
+                    cx,
+                    move |this, window, cx| this.save_tab_as(tab_id, window, cx),
+                ))
                 .child(tab_context_action_row(
                     "tab-menu-copy-path",
                     "Copy File Path".into(),
