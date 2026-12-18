@@ -229,17 +229,21 @@ The current shell has:
   copying a folder into itself. Context menus close on outside click or Esc.
 - External-change reload/keep, window drag-and-drop, Linux single-instance
   forwarding, and workspace right-click New File/New Folder/Rename/Delete.
-- Text tools: JSON format/minify, INI formatting, XML pretty-printing, HTML
-  format/minify, YAML/TOML formatting, YAML/TOML to JSON, recursive JSON key
-  sorting, URL encode/decode, Unicode escape/unescape, Unix timestamp
-  conversion, Base64, hex encode/decode, MD5 (32/16 lower and upper) and
-  numbered lines, grouped as Format/Convert in the Tools panel.
-  JSON/INI/XML/YAML/TOML format the whole document when no text is selected
-  and the language or extension matches; cursors and selections are mapped
-  through the replacement. Document Statistics reports
-  lines/words/characters/non-whitespace/bytes and the current selection;
-  the Character Panel inserts common symbols or any Unicode code point at
-  every cursor.
+- **Tools workbench (`Ctrl+T`).** A standard scratch-pad modal with a
+  scrollable tool list on the left and side-by-side **Input** and **Output**
+  panes on the right: JSON format/minify, INI/XML/YAML/TOML/HTML formatting,
+  HTML minification, YAML/TOML to JSON, recursive JSON key sorting, URL
+  encode/decode, Unicode escape/unescape, Unix timestamp conversion,
+  Base64, hex encode/decode, MD5 (32/16 lower and upper) and numbered lines.
+  Selecting a tool runs it immediately and every input edit re-runs it live;
+  errors appear in the Output pane. The input supports multi-line editing,
+  selection, cut/copy/paste and word/line navigation; **From Editor**
+  loads the selection (or the whole document), **Copy Output** copies the
+  result, and **Apply to Editor** replaces the selection (or the whole
+  document) as one undoable edit. Input/output are limited to 8 MB. Document
+  Statistics reports lines/words/characters/non-whitespace/bytes and the
+  current selection; the Character Panel inserts common symbols or any
+  Unicode code point at every cursor.
 - Markdown preview with GFM rendering, local/remote/data images, local
   links and `#heading` anchors (including GitHub-style `-1`/`-2` fragments
   for duplicate headings), plus an outline that opens on hover (250 ms

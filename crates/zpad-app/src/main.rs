@@ -1866,7 +1866,7 @@ impl SnippetGroupForm {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tool {
     FormatJson,
     MinifyJson,
@@ -1893,6 +1893,404 @@ enum Tool {
     Md5Upper32,
     Md5Upper16,
     NumberLines,
+}
+
+const TOOL_SECTIONS: &[(&str, &[Tool])] = &[
+    (
+        "Format",
+        &[
+            Tool::FormatJson,
+            Tool::MinifyJson,
+            Tool::FormatYaml,
+            Tool::FormatToml,
+            Tool::FormatIni,
+            Tool::FormatXml,
+            Tool::FormatHtml,
+            Tool::MinifyHtml,
+        ],
+    ),
+    (
+        "Convert",
+        &[
+            Tool::YamlToJson,
+            Tool::TomlToJson,
+            Tool::JsonSortKeys,
+            Tool::UrlEncode,
+            Tool::UrlDecode,
+            Tool::UnicodeEscape,
+            Tool::UnicodeUnescape,
+            Tool::Timestamp,
+            Tool::HexEncode,
+            Tool::HexDecode,
+        ],
+    ),
+    (
+        "Text",
+        &[
+            Tool::Base64Encode,
+            Tool::Base64Decode,
+            Tool::Md5Lower32,
+            Tool::Md5Lower16,
+            Tool::Md5Upper32,
+            Tool::Md5Upper16,
+            Tool::NumberLines,
+        ],
+    ),
+];
+
+impl Tool {
+    #[cfg(test)]
+    const ALL: [Tool; 25] = [
+        Tool::FormatJson,
+        Tool::MinifyJson,
+        Tool::FormatIni,
+        Tool::FormatXml,
+        Tool::FormatYaml,
+        Tool::FormatToml,
+        Tool::FormatHtml,
+        Tool::MinifyHtml,
+        Tool::YamlToJson,
+        Tool::TomlToJson,
+        Tool::JsonSortKeys,
+        Tool::UrlEncode,
+        Tool::UrlDecode,
+        Tool::UnicodeEscape,
+        Tool::UnicodeUnescape,
+        Tool::Timestamp,
+        Tool::HexEncode,
+        Tool::HexDecode,
+        Tool::Base64Encode,
+        Tool::Base64Decode,
+        Tool::Md5Lower32,
+        Tool::Md5Lower16,
+        Tool::Md5Upper32,
+        Tool::Md5Upper16,
+        Tool::NumberLines,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tool::FormatJson => "Format JSON",
+            Tool::MinifyJson => "Minify JSON",
+            Tool::FormatIni => "Format INI",
+            Tool::FormatXml => "Format XML",
+            Tool::FormatYaml => "Format YAML",
+            Tool::FormatToml => "Format TOML",
+            Tool::FormatHtml => "Format HTML",
+            Tool::MinifyHtml => "Minify HTML",
+            Tool::YamlToJson => "YAML to JSON",
+            Tool::TomlToJson => "TOML to JSON",
+            Tool::JsonSortKeys => "Sort JSON Keys",
+            Tool::UrlEncode => "URL Encode",
+            Tool::UrlDecode => "URL Decode",
+            Tool::UnicodeEscape => "Unicode Escape",
+            Tool::UnicodeUnescape => "Unicode Unescape",
+            Tool::Timestamp => "Timestamp",
+            Tool::HexEncode => "Hex Encode",
+            Tool::HexDecode => "Hex Decode",
+            Tool::Base64Encode => "Base64 Encode",
+            Tool::Base64Decode => "Base64 Decode",
+            Tool::Md5Lower32 => "MD5 (32 lower)",
+            Tool::Md5Lower16 => "MD5 (16 lower)",
+            Tool::Md5Upper32 => "MD5 (32 upper)",
+            Tool::Md5Upper16 => "MD5 (16 upper)",
+            Tool::NumberLines => "Number Lines",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Tool::FormatJson => "Pretty-print JSON with two-space indentation",
+            Tool::MinifyJson => "Remove whitespace from JSON",
+            Tool::FormatIni => "Normalize INI sections and key/value spacing",
+            Tool::FormatXml => "Pretty-print XML and validate tag balance",
+            Tool::FormatYaml => "Re-serialize YAML in canonical form",
+            Tool::FormatToml => "Pretty-print TOML",
+            Tool::FormatHtml => "Indent HTML tags and text",
+            Tool::MinifyHtml => "Collapse whitespace between HTML tags",
+            Tool::YamlToJson => "Convert YAML to pretty JSON",
+            Tool::TomlToJson => "Convert TOML to pretty JSON",
+            Tool::JsonSortKeys => "Recursively sort JSON object keys",
+            Tool::UrlEncode => "Percent-encode text for URLs",
+            Tool::UrlDecode => "Decode percent-encoded URL text",
+            Tool::UnicodeEscape => "Escape non-ASCII and control characters",
+            Tool::UnicodeUnescape => "Decode \\uXXXX escapes to Unicode",
+            Tool::Timestamp => "Convert Unix seconds and RFC 3339 timestamps",
+            Tool::HexEncode => "Encode UTF-8 bytes as spaced hex",
+            Tool::HexDecode => "Decode spaced hex bytes to UTF-8 text",
+            Tool::Base64Encode => "Encode UTF-8 text as standard Base64",
+            Tool::Base64Decode => "Decode Base64 to UTF-8 text",
+            Tool::Md5Lower32 => "MD5 digest, 32 hex characters, lowercase",
+            Tool::Md5Lower16 => "MD5 digest, middle 16 hex characters, lowercase",
+            Tool::Md5Upper32 => "MD5 digest, 32 hex characters, uppercase",
+            Tool::Md5Upper16 => "MD5 digest, middle 16 hex characters, uppercase",
+            Tool::NumberLines => "Prefix each line with a padded line number",
+        }
+    }
+}
+
+/// Runs one text tool on a single string. `line_number` carries the next
+/// numbering value across multiple editor selections; the workbench starts
+/// it at 1.
+fn execute_text_tool(tool: Tool, text: &str, line_number: &mut usize) -> Result<String, String> {
+    let result = match tool {
+        Tool::FormatJson => texttools::format_json(text),
+        Tool::MinifyJson => texttools::minify_json(text),
+        Tool::FormatIni => texttools::format_ini(text),
+        Tool::FormatXml => texttools::format_xml(text),
+        Tool::FormatYaml => texttools::format_yaml(text),
+        Tool::FormatToml => texttools::format_toml(text),
+        Tool::FormatHtml => texttools::format_html(text),
+        Tool::MinifyHtml => texttools::minify_html(text),
+        Tool::YamlToJson => texttools::yaml_to_json(text),
+        Tool::TomlToJson => texttools::toml_to_json(text),
+        Tool::JsonSortKeys => texttools::sort_json_keys(text),
+        Tool::UrlEncode => Ok(texttools::encode_url(text)),
+        Tool::UrlDecode => texttools::decode_url(text),
+        Tool::UnicodeEscape => Ok(texttools::unicode_escape(text)),
+        Tool::UnicodeUnescape => texttools::unicode_unescape(text),
+        Tool::Timestamp => texttools::convert_timestamp(text),
+        Tool::HexEncode => Ok(texttools::hex_encode(text)),
+        Tool::HexDecode => texttools::hex_decode(text),
+        Tool::Base64Encode => Ok(texttools::encode_base64(text)),
+        Tool::Base64Decode => texttools::decode_base64(text),
+        Tool::Md5Lower32 => Ok(texttools::md5(text, texttools::Md5Mode::Hex32Lower)),
+        Tool::Md5Lower16 => Ok(texttools::md5(text, texttools::Md5Mode::Hex16Lower)),
+        Tool::Md5Upper32 => Ok(texttools::md5(text, texttools::Md5Mode::Hex32Upper)),
+        Tool::Md5Upper16 => Ok(texttools::md5(text, texttools::Md5Mode::Hex16Upper)),
+        Tool::NumberLines => {
+            let lines = texttools::count_lines(text);
+            let out = texttools::number_lines(text, ". ", *line_number, 2);
+            *line_number += lines;
+            Ok(out)
+        }
+    };
+    result.map_err(|err| err.to_string())
+}
+
+const TOOL_INPUT_LIMIT: usize = 8 << 20;
+
+/// State for the Tools workbench: a scratch input buffer, the latest
+/// transformed output, and the selected operation. Kept apart from the open
+/// document so running a tool never edits the file until "Apply to Editor".
+struct ToolsWorkbench {
+    input: String,
+    /// Byte offset into `input`, always on a UTF-8 boundary.
+    cursor: usize,
+    /// Non-shifting moves collapse this anchor.
+    anchor: Option<usize>,
+    output: String,
+    error: Option<String>,
+    selected: Option<Tool>,
+    notice: String,
+    input_scroll: gpui::ScrollHandle,
+    output_scroll: gpui::ScrollHandle,
+}
+
+impl ToolsWorkbench {
+    fn new() -> Self {
+        Self {
+            input: String::new(),
+            cursor: 0,
+            anchor: None,
+            output: String::new(),
+            error: None,
+            selected: None,
+            notice: String::new(),
+            input_scroll: gpui::ScrollHandle::new(),
+            output_scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
+    fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let start = anchor.min(self.cursor);
+        let end = anchor.max(self.cursor);
+        (start < end).then_some((start, end))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolLineSpan {
+    text: String,
+    selected: bool,
+    cursor_before: bool,
+}
+
+/// Splits one line of the scratch input into text runs for rendering, with
+/// selection highlighting and the caret position. A caret at the newline
+/// belongs to the end of the current line; `trailing_cursor` marks a caret
+/// after the last run.
+fn tool_line_spans(
+    line: &str,
+    line_start: usize,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+) -> (Vec<ToolLineSpan>, bool) {
+    let line_end = line_start + line.len();
+    let cursor_local = (cursor >= line_start && cursor <= line_end)
+        .then(|| cursor.saturating_sub(line_start).min(line.len()));
+    let selection_local = selection.and_then(|(start, end)| {
+        if start >= line_end || end <= line_start || start == end {
+            return None;
+        }
+        let start = start.saturating_sub(line_start).min(line.len());
+        let end = end.saturating_sub(line_start).min(line.len());
+        (start < end).then_some((start, end))
+    });
+    let mut bounds = vec![0usize, line.len()];
+    if let Some(cursor) = cursor_local {
+        bounds.push(cursor);
+    }
+    if let Some((start, end)) = selection_local {
+        bounds.push(start);
+        bounds.push(end);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut spans = Vec::new();
+    for pair in bounds.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start == end {
+            continue;
+        }
+        let selected = selection_local
+            .is_some_and(|(sel_start, sel_end)| start >= sel_start && end <= sel_end);
+        let cursor_before = cursor_local == Some(start) && start < line.len();
+        spans.push(ToolLineSpan {
+            text: line[start..end].to_string(),
+            selected,
+            cursor_before,
+        });
+    }
+    let trailing_cursor = cursor_local
+        .is_some_and(|cursor| cursor == line.len() && !spans.iter().any(|span| span.cursor_before));
+    (spans, trailing_cursor)
+}
+
+/// Splits one logical line into soft-wrapped byte ranges of at most
+/// `max_cols` characters. Empty lines yield one empty range.
+fn tool_wrap_ranges(line: &str, max_cols: usize) -> Vec<std::ops::Range<usize>> {
+    let max_cols = max_cols.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (index, _) in line.char_indices() {
+        if count == max_cols {
+            ranges.push(start..index);
+            start = index;
+            count = 0;
+        }
+        count += 1;
+    }
+    ranges.push(start..line.len());
+    ranges
+}
+
+fn clamp_tool_cursor(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn tool_prev_boundary(text: &str, index: usize) -> usize {
+    let index = clamp_tool_cursor(text, index);
+    text[..index]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(at, _)| at)
+}
+
+fn tool_next_boundary(text: &str, index: usize) -> usize {
+    let index = clamp_tool_cursor(text, index);
+    text[index..]
+        .chars()
+        .next()
+        .map_or(text.len(), |ch| index + ch.len_utf8())
+}
+
+fn tool_line_bounds(text: &str, cursor: usize) -> (usize, usize) {
+    let cursor = clamp_tool_cursor(text, cursor);
+    let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[cursor..]
+        .find('\n')
+        .map_or(text.len(), |at| cursor + at);
+    (start, end)
+}
+
+fn tool_column_at_char(line: &str, chars: usize) -> usize {
+    line.char_indices()
+        .nth(chars)
+        .map_or(line.len(), |(at, _)| at)
+}
+
+fn tool_move_vertical(text: &str, cursor: usize, delta: isize) -> usize {
+    let cursor = clamp_tool_cursor(text, cursor);
+    let (line_start, line_end) = tool_line_bounds(text, cursor);
+    let column = text[line_start..cursor].chars().count();
+    if delta < 0 {
+        if line_start == 0 {
+            return 0;
+        }
+        let previous_end = line_start - 1;
+        let previous_start = text[..previous_end].rfind('\n').map_or(0, |at| at + 1);
+        previous_start + tool_column_at_char(&text[previous_start..previous_end], column)
+    } else {
+        if line_end >= text.len() {
+            return text.len();
+        }
+        let next_start = line_end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map_or(text.len(), |at| next_start + at);
+        next_start + tool_column_at_char(&text[next_start..next_end], column)
+    }
+}
+
+fn tool_prev_word(text: &str, index: usize) -> usize {
+    let mut index = clamp_tool_cursor(text, index);
+    let mut chars = text[..index].chars().rev().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            index -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while let Some(&ch) = chars.peek() {
+        if !ch.is_whitespace() {
+            chars.next();
+            index -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn tool_next_word(text: &str, index: usize) -> usize {
+    let mut index = clamp_tool_cursor(text, index);
+    let mut chars = text[index..].chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while let Some(&ch) = chars.peek() {
+        if !ch.is_whitespace() {
+            chars.next();
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    index
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2726,7 +3124,7 @@ impl CommandId {
             CommandId::JumpToBracket => "ctrl-alt-b",
             CommandId::DuplicateSelection => "ctrl-alt-shift-down",
             CommandId::Transpose => "ctrl-alt-shift-t",
-            CommandId::TransposeLetters => "ctrl-t",
+            CommandId::TransposeLetters => "shift-alt-t",
             CommandId::ToggleFold => "ctrl-alt-l",
             CommandId::FoldRecursively => "ctrl-alt-shift-l",
             CommandId::FoldAll => "ctrl-alt-[",
@@ -2815,7 +3213,7 @@ impl CommandId {
             CommandId::JumpToBracket => "Ctrl+Alt+B",
             CommandId::DuplicateSelection => "Ctrl+Alt+Shift+↓",
             CommandId::Transpose => "Ctrl+Alt+Shift+T",
-            CommandId::TransposeLetters => "Ctrl+T",
+            CommandId::TransposeLetters => "Shift+Alt+T",
             CommandId::ToggleFold => "Ctrl+Alt+L",
             CommandId::FoldRecursively => "Ctrl+Alt+Shift+L",
             CommandId::FoldAll => "Ctrl+Alt+[",
@@ -4603,8 +5001,7 @@ impl Render for ToolbarView {
                     let view = view.clone();
                     move |_, _window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.show_tools = !this.show_tools;
-                            cx.notify();
+                            this.toggle_tools(cx);
                         });
                     }
                 },
@@ -5410,6 +5807,7 @@ struct ZPad {
     /// change; render starts them with the open executor.
     pending_reloads: Vec<(u64, PathBuf)>,
     show_tools: bool,
+    tools: ToolsWorkbench,
     show_statistics: bool,
     show_characters: bool,
     search_open: bool,
@@ -5871,6 +6269,7 @@ impl ZPad {
             dialog: None,
             pending_reloads: Vec::new(),
             show_tools: false,
+            tools: ToolsWorkbench::new(),
             show_statistics: false,
             show_characters: false,
             search_open: false,
@@ -6753,7 +7152,16 @@ impl ZPad {
                     if suppressed || this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
                         this.schedule_git_marker_refresh(cx);
                     }
-                    this.status.clear();
+                    // Editing the buffer from a tool/command (no editor
+                    // source) sets its own status message after the edit.
+                    // Clear only for user/editor edits.
+                    let event_source = match event {
+                        TextModelEvent::Edited { source, .. } => *source,
+                        _ => None,
+                    };
+                    if event_source.is_some() {
+                        this.status.clear();
+                    }
                     this.session_notice = None;
                     if !suppressed {
                         // The editor repaints itself; rebuild the shell
@@ -11535,7 +11943,13 @@ impl ZPad {
                             this.schedule_autosave(index, cx);
                         }
                     }
-                    this.status.clear();
+                    let event_source = match event {
+                        TextModelEvent::Edited { source, .. } => *source,
+                        _ => None,
+                    };
+                    if event_source.is_some() {
+                        this.status.clear();
+                    }
                 }
                 cx.notify();
             },
@@ -11930,15 +12344,21 @@ impl ZPad {
             cx.notify();
             return;
         };
-        if self.docs[tab.doc].is_large()
-            || self.docs[tab.doc].is_hex()
-            || self.docs[tab.doc].read_only
-        {
-            self.status = "This view is read-only".into();
+        let editable = self.docs.get(tab.doc).is_some_and(|doc| {
+            doc.model.is_some()
+                && !doc.is_large()
+                && !doc.is_qem()
+                && !doc.is_hex()
+                && !doc.read_only
+        });
+        if !editable {
+            self.status = "Character insertion needs an editable text document".into();
             cx.notify();
             return;
         }
         let Some(editor) = tab.editor.clone() else {
+            self.status = "Character insertion needs an editable text document".into();
+            cx.notify();
             return;
         };
         let text = ch.to_string();
@@ -24085,166 +24505,481 @@ impl ZPad {
         cx.notify();
     }
 
-    fn apply_text_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        self.show_tools = false;
-        let Some(tab) = self.active_tab() else {
-            self.status = "Open a file first".into();
-            cx.notify();
-            return;
-        };
-        let doc_index = tab.doc;
-        if self.docs[doc_index].is_large() {
-            self.status = "Text tools need an editable document".into();
-            cx.notify();
-            return;
+    fn open_tools(&mut self, cx: &mut Context<Self>) {
+        self.show_tools = true;
+        self.show_settings = false;
+        self.show_app_menu = false;
+        self.show_recent = false;
+        self.context_menu = None;
+        self.tab_context = None;
+        self.show_command_palette = false;
+        self.definition_peek = None;
+        if self.tools.input.is_empty() && self.tools.output.is_empty() {
+            // Convenience for the common "select text, open Tools" flow:
+            // pre-fill a selection, but never surprise the user with the
+            // whole document when there is no selection.
+            if let Ok((text, from_selection)) = self.tools_editor_text(true, cx)
+                && from_selection
+                && !text.is_empty()
+                && text.len() <= TOOL_INPUT_LIMIT
+            {
+                self.tools.input = text;
+                self.tools.cursor = self.tools.input.len();
+                self.tools.anchor = None;
+                self.tools.input_scroll = gpui::ScrollHandle::new();
+                self.tools.output_scroll = gpui::ScrollHandle::new();
+                self.tools.notice = "Loaded the editor selection".into();
+                self.tools_run();
+            }
         }
-        let Some(editor) = tab.editor.clone() else {
-            return;
+        cx.notify();
+    }
+
+    fn toggle_tools(&mut self, cx: &mut Context<Self>) {
+        if self.show_tools {
+            self.show_tools = false;
+            cx.notify();
+        } else {
+            self.open_tools(cx);
+        }
+    }
+
+    /// Reads the active editor selection (or the whole document) as tool
+    /// input. `selection_only` returns `Ok(("", false))` when nothing is
+    /// selected so opening Tools does not pull in a large document.
+    fn tools_editor_text(&self, selection_only: bool, cx: &App) -> Result<(String, bool), String> {
+        let Some(tab) = self.active_tab() else {
+            return Err("Open a document first".into());
         };
-        let Some(model) = self.docs[doc_index].model.clone() else {
-            return;
+        let Some(doc) = self.docs.get(tab.doc) else {
+            return Err("Open a document first".into());
         };
-        let selections = editor.read(cx).selections();
+        let Some(model) = doc.model() else {
+            return Err("Tools need an editable text document".into());
+        };
+        let Some(editor) = tab.editor.as_ref() else {
+            return Err("Tools need an editable text document".into());
+        };
         let rope = model.read(cx).buffer().rope().clone();
-        let language_id = model
+        let selections: Vec<(usize, usize)> = editor
             .read(cx)
-            .language_id()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        let extension = self.docs[doc_index]
-            .path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let whole_doc = match tool {
-            Tool::FormatJson | Tool::MinifyJson => language_id == "json" || extension == "json",
-            Tool::FormatIni => language_id == "ini" || extension == "ini",
-            Tool::FormatXml => language_id == "xml" || extension == "xml",
-            Tool::FormatYaml => {
-                language_id == "yaml" || matches!(extension.as_str(), "yaml" | "yml")
-            }
-            Tool::FormatToml => language_id == "toml" || extension == "toml",
-            Tool::FormatHtml | Tool::MinifyHtml => {
-                language_id == "html" || matches!(extension.as_str(), "html" | "htm")
-            }
-            _ => false,
-        };
-        let mut ranges: Vec<std::ops::Range<usize>> = selections
+            .selections()
             .iter()
             .filter(|selection| !selection.is_empty())
             .map(|selection| {
                 let start = rope.point_utf16_to_offset(selection.start());
                 let end = rope.point_utf16_to_offset(selection.end());
-                start.min(end)..start.max(end)
+                (start.min(end), start.max(end))
             })
             .collect();
-        if ranges.is_empty() && whole_doc {
-            ranges.push(0..rope.len());
+        if !selections.is_empty() {
+            let mut text = String::new();
+            for (index, (start, end)) in selections.into_iter().enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&rope.slice(start..end).to_string());
+            }
+            if text.len() > TOOL_INPUT_LIMIT {
+                return Err("The selection is too large for Tools (8 MB max)".into());
+            }
+            return Ok((text, true));
         }
-        if ranges.is_empty() {
-            self.status = "Select the text to process first".into();
-            cx.notify();
+        if selection_only {
+            return Ok((String::new(), false));
+        }
+        if rope.len() > TOOL_INPUT_LIMIT {
+            return Err("The document is too large for Tools (8 MB max)".into());
+        }
+        Ok((rope.text_for_range(0..rope.len()), false))
+    }
+
+    fn tools_run(&mut self) {
+        self.tools.notice.clear();
+        self.tools.output.clear();
+        self.tools.error = None;
+        self.tools.output_scroll = gpui::ScrollHandle::new();
+        let Some(tool) = self.tools.selected else {
             return;
-        }
-        let total: usize = ranges.iter().map(|range| range.len()).sum();
-        let limit = if whole_doc {
-            8 << 20
-        } else {
-            texttools::MAX_INPUT
         };
-        if total > limit {
-            self.status = "The selection is too large".into();
-            cx.notify();
+        if self.tools.input.is_empty() {
             return;
         }
-        let mut edits = Vec::new();
         let mut line_number = 1usize;
-        for range in ranges {
-            let text = rope.slice(range.clone()).to_string();
-            let result = match tool {
-                Tool::FormatJson => texttools::format_json(&text).map_err(|err| err.to_string()),
-                Tool::MinifyJson => texttools::minify_json(&text).map_err(|err| err.to_string()),
-                Tool::FormatIni => texttools::format_ini(&text).map_err(|err| err.to_string()),
-                Tool::FormatXml => texttools::format_xml(&text).map_err(|err| err.to_string()),
-                Tool::FormatYaml => texttools::format_yaml(&text).map_err(|err| err.to_string()),
-                Tool::FormatToml => texttools::format_toml(&text).map_err(|err| err.to_string()),
-                Tool::FormatHtml => texttools::format_html(&text).map_err(|err| err.to_string()),
-                Tool::MinifyHtml => texttools::minify_html(&text).map_err(|err| err.to_string()),
-                Tool::YamlToJson => texttools::yaml_to_json(&text).map_err(|err| err.to_string()),
-                Tool::TomlToJson => texttools::toml_to_json(&text).map_err(|err| err.to_string()),
-                Tool::JsonSortKeys => {
-                    texttools::sort_json_keys(&text).map_err(|err| err.to_string())
-                }
-                Tool::UrlEncode => Ok(texttools::encode_url(&text)),
-                Tool::UrlDecode => texttools::decode_url(&text).map_err(|err| err.to_string()),
-                Tool::UnicodeEscape => Ok(texttools::unicode_escape(&text)),
-                Tool::UnicodeUnescape => {
-                    texttools::unicode_unescape(&text).map_err(|err| err.to_string())
-                }
-                Tool::Timestamp => {
-                    texttools::convert_timestamp(&text).map_err(|err| err.to_string())
-                }
-                Tool::HexEncode => Ok(texttools::hex_encode(&text)),
-                Tool::HexDecode => texttools::hex_decode(&text).map_err(|err| err.to_string()),
-                Tool::Base64Encode => Ok(texttools::encode_base64(&text)),
-                Tool::Base64Decode => {
-                    texttools::decode_base64(&text).map_err(|err| err.to_string())
-                }
-                Tool::Md5Lower32 => Ok(texttools::md5(&text, texttools::Md5Mode::Hex32Lower)),
-                Tool::Md5Lower16 => Ok(texttools::md5(&text, texttools::Md5Mode::Hex16Lower)),
-                Tool::Md5Upper32 => Ok(texttools::md5(&text, texttools::Md5Mode::Hex32Upper)),
-                Tool::Md5Upper16 => Ok(texttools::md5(&text, texttools::Md5Mode::Hex16Upper)),
-                Tool::NumberLines => {
-                    let lines = texttools::count_lines(&text);
-                    let out = texttools::number_lines(&text, ". ", line_number, 2);
-                    line_number += lines;
-                    Ok(out)
-                }
-            };
-            match result {
-                Ok(out) => edits.push((range, out)),
-                Err(err) => {
-                    self.status = err;
-                    cx.notify();
-                    return;
-                }
-            }
+        match execute_text_tool(tool, &self.tools.input, &mut line_number) {
+            Ok(output) => self.tools.output = output,
+            Err(err) => self.tools.error = Some(err),
         }
-        let mut edit_map: Vec<(std::ops::Range<usize>, usize)> = edits
-            .iter()
-            .map(|(range, out)| (range.clone(), out.len()))
-            .collect();
-        edit_map.sort_by_key(|(range, _)| range.start);
-        let model_for_edit = model.clone();
-        match model_for_edit.update(cx, |model, cx| model.edit(edits, cx)) {
-            Ok(_) => {
-                // Put cursors and selections back on the transformed text.
-                let new_rope = model.read(cx).buffer().rope().clone();
-                let mapped = selections
-                    .iter()
-                    .map(|selection| {
-                        let anchor = map_text_offset(
-                            rope.point_utf16_to_offset(selection.anchor),
-                            &edit_map,
-                        )
-                        .min(new_rope.len());
-                        let head =
-                            map_text_offset(rope.point_utf16_to_offset(selection.head), &edit_map)
-                                .min(new_rope.len());
-                        Selection::new(
-                            new_rope.offset_to_point_utf16(anchor),
-                            new_rope.offset_to_point_utf16(head),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                editor.update(cx, |editor, cx| editor.set_selections(&mapped, cx));
-                self.status = "Text tool applied".into();
-                self.save_session(cx);
-            }
-            Err(err) => self.status = err.to_string(),
+    }
+
+    fn tools_select(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        self.tools.selected = Some(tool);
+        self.tools.notice.clear();
+        self.tools_run();
+        cx.notify();
+    }
+
+    fn tools_clear_input(&mut self, cx: &mut Context<Self>) {
+        self.tools.input.clear();
+        self.tools.cursor = 0;
+        self.tools.anchor = None;
+        self.tools.output.clear();
+        self.tools.error = None;
+        self.tools.output_scroll = gpui::ScrollHandle::new();
+        self.tools.input_scroll = gpui::ScrollHandle::new();
+        self.tools.notice = "Cleared input".into();
+        cx.notify();
+    }
+
+    fn tools_copy_output(&mut self, cx: &mut Context<Self>) {
+        if self.tools.error.is_some() {
+            self.tools.notice = "Fix the tool error before copying output".into();
+        } else if self.tools.output.is_empty() {
+            self.tools.notice = "There is no output to copy".into();
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.tools.output.clone()));
+            self.tools.notice = "Copied output to clipboard".into();
         }
         cx.notify();
+    }
+
+    fn tools_load_from_editor(&mut self, cx: &mut Context<Self>) {
+        match self.tools_editor_text(false, cx) {
+            Ok((text, from_selection)) => {
+                if text.len() > TOOL_INPUT_LIMIT {
+                    self.tools.notice = "Editor content is limited to 8 MB".into();
+                } else {
+                    self.tools.input = text;
+                    self.tools.cursor = self.tools.input.len();
+                    self.tools.anchor = None;
+                    self.tools.input_scroll = gpui::ScrollHandle::new();
+                    self.tools.notice = if from_selection {
+                        "Loaded the editor selection".into()
+                    } else {
+                        "Loaded the whole document".into()
+                    };
+                    self.tools_run();
+                }
+            }
+            Err(err) => self.tools.notice = err,
+        }
+        cx.notify();
+    }
+
+    fn tools_apply_to_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.error.is_some() {
+            self.tools.notice = "Fix the tool error before applying output".into();
+            cx.notify();
+            return;
+        }
+        if self.tools.output.is_empty() {
+            self.tools.notice = "There is no output to apply".into();
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            self.tools.notice = "Open an editable document first".into();
+            cx.notify();
+            return;
+        };
+        let doc_index = tab.doc;
+        let editable = self.docs.get(doc_index).is_some_and(|doc| {
+            doc.model.is_some()
+                && !doc.is_large()
+                && !doc.is_qem()
+                && !doc.is_hex()
+                && !doc.read_only
+        });
+        if !editable {
+            self.tools.notice = "Applying output needs an editable text document".into();
+            cx.notify();
+            return;
+        }
+        let Some(editor) = tab.editor.clone() else {
+            self.tools.notice = "Applying output needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let Some(model) = self.docs[doc_index].model.clone() else {
+            self.tools.notice = "Applying output needs an editable text document".into();
+            cx.notify();
+            return;
+        };
+        let selections = editor.read(cx).selections();
+        let non_empty: Vec<Selection> = selections
+            .iter()
+            .copied()
+            .filter(|selection| !selection.is_empty())
+            .collect();
+        let rope = model.read(cx).buffer().rope().clone();
+        let range = if non_empty.len() == 1 {
+            let start = rope.point_utf16_to_offset(non_empty[0].start());
+            let end = rope.point_utf16_to_offset(non_empty[0].end());
+            start.min(end)..start.max(end)
+        } else if non_empty.is_empty() {
+            0..rope.len()
+        } else {
+            self.tools.notice =
+                "Apply supports one selection or a whole-document replacement".into();
+            cx.notify();
+            return;
+        };
+        let output = self.tools.output.clone();
+        let insert_start = range.start;
+        let inserted_len = output.len();
+        match model.update(cx, |model, cx| model.edit(vec![(range, output)], cx)) {
+            Ok(_) => {
+                let new_rope = model.read(cx).buffer().rope().clone();
+                let cursor = (insert_start + inserted_len).min(new_rope.len());
+                let point = new_rope.offset_to_point_utf16(cursor);
+                editor.update(cx, |editor, cx| {
+                    editor.set_selections(&[Selection::collapsed(point)], cx);
+                    editor.reveal_position_in_center(point, cx);
+                });
+                window.focus(&editor.focus_handle(cx), cx);
+                self.status = "Tools output applied to the editor".into();
+                self.show_tools = false;
+                self.save_session(cx);
+            }
+            Err(err) => self.tools.notice = err.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn tools_after_input_change(&mut self) {
+        self.tools.cursor = clamp_tool_cursor(&self.tools.input, self.tools.cursor);
+        if let Some(anchor) = self.tools.anchor {
+            self.tools.anchor = Some(clamp_tool_cursor(&self.tools.input, anchor));
+        }
+        if self.tools.cursor == self.tools.input.len() {
+            self.tools.input_scroll.scroll_to_bottom();
+        }
+        self.tools_run();
+    }
+
+    fn tools_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.tools.selection() else {
+            return false;
+        };
+        self.tools.input.replace_range(start..end, "");
+        self.tools.cursor = start;
+        self.tools.anchor = None;
+        true
+    }
+
+    fn tools_insert(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if text.is_empty() {
+            return;
+        }
+        let selected = self.tools.selection().map_or(0, |(start, end)| end - start);
+        if self
+            .tools
+            .input
+            .len()
+            .saturating_sub(selected)
+            .saturating_add(text.len())
+            > TOOL_INPUT_LIMIT
+        {
+            self.tools.notice = "Input is limited to 8 MB".into();
+            return;
+        }
+        self.tools_delete_selection();
+        let cursor = clamp_tool_cursor(&self.tools.input, self.tools.cursor);
+        self.tools.input.insert_str(cursor, &text);
+        self.tools.cursor = cursor + text.len();
+        self.tools.anchor = None;
+        self.tools_after_input_change();
+    }
+
+    fn tools_backspace(&mut self) {
+        if self.tools_delete_selection() {
+            self.tools_after_input_change();
+            return;
+        }
+        let cursor = clamp_tool_cursor(&self.tools.input, self.tools.cursor);
+        if cursor == 0 {
+            return;
+        }
+        let previous = tool_prev_boundary(&self.tools.input, cursor);
+        self.tools.input.replace_range(previous..cursor, "");
+        self.tools.cursor = previous;
+        self.tools.anchor = None;
+        self.tools_after_input_change();
+    }
+
+    fn tools_delete_forward(&mut self) {
+        if self.tools_delete_selection() {
+            self.tools_after_input_change();
+            return;
+        }
+        let cursor = clamp_tool_cursor(&self.tools.input, self.tools.cursor);
+        if cursor >= self.tools.input.len() {
+            return;
+        }
+        let next = tool_next_boundary(&self.tools.input, cursor);
+        self.tools.input.replace_range(cursor..next, "");
+        self.tools.anchor = None;
+        self.tools_after_input_change();
+    }
+
+    fn tools_move_cursor(&mut self, key: &str, shift: bool, control: bool) {
+        let old = clamp_tool_cursor(&self.tools.input, self.tools.cursor);
+        let len = self.tools.input.len();
+        let new = match key {
+            "left" => {
+                if control {
+                    tool_prev_word(&self.tools.input, old)
+                } else {
+                    tool_prev_boundary(&self.tools.input, old)
+                }
+            }
+            "right" => {
+                if control {
+                    tool_next_word(&self.tools.input, old)
+                } else {
+                    tool_next_boundary(&self.tools.input, old)
+                }
+            }
+            "up" => tool_move_vertical(&self.tools.input, old, -1),
+            "down" => tool_move_vertical(&self.tools.input, old, 1),
+            "pageup" => (0..10).fold(old, |at, _| tool_move_vertical(&self.tools.input, at, -1)),
+            "pagedown" => (0..10).fold(old, |at, _| tool_move_vertical(&self.tools.input, at, 1)),
+            "home" => {
+                if control {
+                    0
+                } else {
+                    tool_line_bounds(&self.tools.input, old).0
+                }
+            }
+            "end" => {
+                if control {
+                    len
+                } else {
+                    tool_line_bounds(&self.tools.input, old).1
+                }
+            }
+            _ => old,
+        };
+        if shift {
+            if self.tools.anchor.is_none() {
+                self.tools.anchor = Some(old);
+            }
+            if self.tools.anchor == Some(new) {
+                self.tools.anchor = None;
+            }
+        } else {
+            self.tools.anchor = None;
+        }
+        self.tools.cursor = new;
+        if new == len {
+            self.tools.input_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn tools_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.show_tools {
+            return false;
+        }
+        let primary = key.modifiers.control || key.modifiers.platform;
+        let shift = key.modifiers.shift;
+        let alt = key.modifiers.alt;
+        if key.key == "escape" {
+            self.show_tools = false;
+            cx.notify();
+            return true;
+        }
+        if primary && !alt && key.key == "enter" {
+            self.tools_apply_to_editor(window, cx);
+            return true;
+        }
+        if primary && shift && !alt && key.key == "c" {
+            self.tools_copy_output(cx);
+            return true;
+        }
+        if primary && !alt {
+            match key.key.as_str() {
+                "a" => {
+                    self.tools.anchor = Some(0);
+                    self.tools.cursor = self.tools.input.len();
+                    self.tools.notice.clear();
+                    cx.notify();
+                    return true;
+                }
+                "c" => {
+                    if let Some((start, end)) = self.tools.selection() {
+                        let text = self.tools.input[start..end].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.tools.notice = "Copied selection".into();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some((start, end)) = self.tools.selection() {
+                        let text = self.tools.input[start..end].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.tools_delete_selection();
+                        self.tools_after_input_change();
+                        self.tools.notice = "Cut selection".into();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.tools_insert(&text);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match key.key.as_str() {
+            "backspace" => {
+                self.tools_backspace();
+                cx.notify();
+                return true;
+            }
+            "delete" => {
+                self.tools_delete_forward();
+                cx.notify();
+                return true;
+            }
+            "enter" if !primary => {
+                self.tools_insert("\n");
+                cx.notify();
+                return true;
+            }
+            "tab" if !primary => {
+                self.tools_insert("  ");
+                cx.notify();
+                return true;
+            }
+            "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
+                if !primary || matches!(key.key.as_str(), "left" | "right" | "home" | "end") =>
+            {
+                self.tools_move_cursor(&key.key, shift, primary);
+                cx.notify();
+                return true;
+            }
+            _ => {}
+        }
+        if !primary
+            && !alt
+            && let Some(text) = &key.key_char
+            && !text.chars().any(|ch| ch.is_control())
+        {
+            self.tools_insert(text);
+            cx.notify();
+        }
+        true
     }
 
     /// Watches the parent directories of every open document with inotify and
@@ -26277,20 +27012,19 @@ impl Render for ZPad {
                 ))
             })
             .when(self.show_tools, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(300.))
-                        .top(px(60.))
-                        .size(px(40.))
-                        .bg(rgba(0xff0000ff)),
-                )
-                .child(tools_overlay(
+                let viewport = window.viewport_size();
+                let width = (f32::from(viewport.width) - 72.0).clamp(620., 1000.);
+                let height = (f32::from(viewport.height) - 108.0).clamp(300., 720.);
+                el.child(tools_overlay(
+                    &self.tools,
                     t.surface,
                     t.surface_hover,
                     t.border,
                     t.text,
                     t.muted,
+                    t.accent,
+                    width,
+                    height,
                     cx,
                 ))
             })
@@ -31779,27 +32513,213 @@ fn replace_transaction_overlay(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn tools_action_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    primary: bool,
+    hover: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    cx: &mut Context<ZPad>,
+    action: impl Fn(&mut ZPad, &mut Window, &mut Context<ZPad>) + 'static,
+) -> impl IntoElement {
+    let bg = if !enabled {
+        border
+    } else if primary {
+        accent
+    } else {
+        border
+    };
+    let fg = if enabled { text } else { muted };
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .bg(rgba(bg))
+        .border(px(1.))
+        .border_color(rgba(if primary && enabled { accent } else { border }))
+        .text_size(px(10.5))
+        .text_color(rgba(fg))
+        .when(enabled, |el| el.cursor_pointer())
+        .when(enabled, |el| el.hover(move |style| style.bg(rgba(hover))))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            if enabled {
+                action(this, window, cx);
+            }
+        }))
+        .child(label)
+}
+
+fn tool_cursor_bar(color: u32) -> impl IntoElement {
+    div().w(px(2.)).h(px(15.)).flex_shrink_0().bg(rgba(color))
+}
+
+fn tools_input_content(
+    tools: &ToolsWorkbench,
+    max_cols: usize,
+    text: u32,
+    muted: u32,
+    accent: u32,
+) -> AnyElement {
+    if tools.input.is_empty() {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(11.))
+            .text_color(rgba(muted))
+            .child("Type or paste text here…")
+            .child("Use “From Editor” to load a selection or the document.")
+            .into_any_element();
+    }
+    let selection = tools.selection();
+    let mut lines = div().flex().flex_col();
+    let mut line_start = 0usize;
+    loop {
+        let remaining = &tools.input[line_start..];
+        let (line, has_newline, next_start) = match remaining.find('\n') {
+            Some(at) => (&remaining[..at], true, line_start + at + 1),
+            None => (remaining, false, tools.input.len()),
+        };
+        let ranges = tool_wrap_ranges(line, max_cols);
+        let last_chunk = ranges.len().saturating_sub(1);
+        for (chunk_index, range) in ranges.iter().enumerate() {
+            let chunk_start = line_start + range.start;
+            let (spans, mut trailing_cursor) =
+                tool_line_spans(&line[range.clone()], chunk_start, tools.cursor, selection);
+            if chunk_index < last_chunk && tools.cursor == line_start + range.end {
+                trailing_cursor = false;
+            }
+            let mut row = div().flex().items_center().min_h(px(17.));
+            if spans.is_empty() {
+                if trailing_cursor {
+                    row = row.child(tool_cursor_bar(text));
+                }
+            } else {
+                for span in spans {
+                    if span.cursor_before {
+                        row = row.child(tool_cursor_bar(text));
+                    }
+                    let mut segment = div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(DEFAULT_EDITOR_FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgba(text));
+                    if span.selected {
+                        segment = segment.bg(rgba(accent));
+                    }
+                    row = row.child(segment.child(span.text));
+                }
+                if trailing_cursor {
+                    row = row.child(tool_cursor_bar(text));
+                }
+            }
+            lines = lines.child(row);
+        }
+        if !has_newline {
+            break;
+        }
+        line_start = next_start;
+    }
+    lines.into_any_element()
+}
+
+fn tools_output_content(
+    tools: &ToolsWorkbench,
+    max_cols: usize,
+    text: u32,
+    muted: u32,
+    accent: u32,
+) -> AnyElement {
+    if let Some(error) = &tools.error {
+        return div()
+            .whitespace_normal()
+            .font_family(DEFAULT_EDITOR_FONT)
+            .text_size(px(11.5))
+            .text_color(rgba(accent))
+            .child(error.clone())
+            .into_any_element();
+    }
+    if tools.output.is_empty() {
+        let message = if tools.selected.is_some() {
+            "Output appears here"
+        } else {
+            "Select a tool on the left to transform the input"
+        };
+        return div()
+            .text_size(px(11.))
+            .text_color(rgba(muted))
+            .child(message)
+            .into_any_element();
+    }
+    let mut lines = div().flex().flex_col();
+    for line in tools.output.split('\n') {
+        for range in tool_wrap_ranges(line, max_cols) {
+            lines = lines.child(
+                div().min_h(px(17.)).flex().items_center().child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(DEFAULT_EDITOR_FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgba(text))
+                        .child(line[range].to_string()),
+                ),
+            );
+        }
+    }
+    lines.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tools_overlay(
+    tools: &ToolsWorkbench,
     surface: u32,
     hover: u32,
     border: u32,
     text: u32,
-    _muted: u32,
+    muted: u32,
+    accent: u32,
+    width: f32,
+    height: f32,
     cx: &mut Context<ZPad>,
-) -> impl IntoElement {
-    let mut panel = div()
-        .w(px(320.))
+) -> AnyElement {
+    let input_chars = tools.input.chars().count();
+    let output_chars = tools.output.chars().count();
+    let right_width = (width - 24.0 - 190.0 - 12.0).max(240.0);
+    let box_width = ((right_width - 10.0) / 2.0).max(120.0);
+    let max_cols = (((box_width - 20.0) / 7.0).floor() as usize).max(16);
+    let can_copy = tools.error.is_none() && !tools.output.is_empty();
+    let can_apply = can_copy;
+    let selected = tools.selected;
+
+    let mut sidebar = div()
+        .id("tools-sidebar")
+        .w(px(190.))
+        .flex_shrink_0()
+        .h_full()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .p(px(12.))
-        .rounded(px(12.))
-        .bg(rgba(surface))
-        .border(px(1.))
-        .border_color(rgba(border))
-        .shadow_lg()
-        .child(div().text_size(px(14.)).pb(px(4.)).child("Tools"));
-    panel = panel
+        .gap(px(1.))
+        .pr(px(4.))
+        .child(
+            div()
+                .px(px(6.))
+                .pt(px(4.))
+                .pb(px(2.))
+                .text_size(px(9.))
+                .text_color(rgba(muted))
+                .child("Panels"),
+        )
         .child(menu_row(
             "tool-statistics",
             "Document Statistics",
@@ -31816,86 +32736,320 @@ fn tools_overlay(
             cx,
             |this, cx| this.open_character_panel(cx),
         ))
-        .child(div().my(px(3.)).h(px(1.)).bg(rgba(border)));
-    type ToolSection<'a> = (&'a str, &'a [(&'a str, &'a str, Tool)]);
-    let sections: &[ToolSection<'_>] = &[
-        (
-            "Format",
-            &[
-                ("tool-json-format", "Format JSON", Tool::FormatJson),
-                ("tool-json-minify", "Minify JSON", Tool::MinifyJson),
-                ("tool-yaml-format", "Format YAML", Tool::FormatYaml),
-                ("tool-toml-format", "Format TOML", Tool::FormatToml),
-                ("tool-ini-format", "Format INI", Tool::FormatIni),
-                ("tool-xml-format", "Format XML", Tool::FormatXml),
-                ("tool-html-format", "Format HTML", Tool::FormatHtml),
-                ("tool-html-minify", "Minify HTML", Tool::MinifyHtml),
-            ],
-        ),
-        (
-            "Convert",
-            &[
-                ("tool-yaml-json", "YAML to JSON", Tool::YamlToJson),
-                ("tool-toml-json", "TOML to JSON", Tool::TomlToJson),
-                ("tool-json-sort", "Sort JSON Keys", Tool::JsonSortKeys),
-                ("tool-url-encode", "URL Encode", Tool::UrlEncode),
-                ("tool-url-decode", "URL Decode", Tool::UrlDecode),
-                ("tool-unicode-escape", "Unicode Escape", Tool::UnicodeEscape),
-                (
-                    "tool-unicode-unescape",
-                    "Unicode Unescape",
-                    Tool::UnicodeUnescape,
-                ),
-                ("tool-timestamp", "Timestamp", Tool::Timestamp),
-                ("tool-hex-encode", "Hex Encode", Tool::HexEncode),
-                ("tool-hex-decode", "Hex Decode", Tool::HexDecode),
-            ],
-        ),
-        (
-            "Text",
-            &[
-                ("tool-base64-encode", "Base64 Encode", Tool::Base64Encode),
-                ("tool-base64-decode", "Base64 Decode", Tool::Base64Decode),
-                ("tool-md5-32", "MD5 (32 lower)", Tool::Md5Lower32),
-                ("tool-md5-16", "MD5 (16 lower)", Tool::Md5Lower16),
-                ("tool-md5-32-upper", "MD5 (32 upper)", Tool::Md5Upper32),
-                ("tool-md5-16-upper", "MD5 (16 upper)", Tool::Md5Upper16),
-                ("tool-number-lines", "Number Lines", Tool::NumberLines),
-            ],
-        ),
-    ];
-    for (title, items) in sections {
-        panel = panel.child(
+        .child(div().my(px(4.)).h(px(1.)).bg(rgba(border)));
+
+    let mut row_index = 0usize;
+    for (section, items) in TOOL_SECTIONS {
+        sidebar = sidebar.child(
             div()
                 .px(px(6.))
-                .pt(px(4.))
+                .pt(px(5.))
+                .pb(px(2.))
                 .text_size(px(9.))
-                .text_color(rgba(_muted))
-                .child(title.to_string()),
+                .text_color(rgba(muted))
+                .child((*section).to_string()),
         );
-        for &(id, label, tool) in *items {
-            panel = panel.child(menu_row(id, label, text, hover, cx, move |this, cx| {
-                this.apply_text_tool(tool, cx);
-            }));
+        for &tool in *items {
+            let index = row_index;
+            row_index += 1;
+            let is_selected = selected == Some(tool);
+            sidebar = sidebar.child(
+                div()
+                    .id(("tool-op", index))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(rgba(text))
+                    .when(is_selected, |el| el.bg(rgba(accent)))
+                    .hover(move |style| style.bg(rgba(hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.tools_select(tool, cx);
+                    }))
+                    .child(tool.label()),
+            );
         }
     }
+
+    let selected_hint = match selected {
+        Some(tool) => format!("{} — {}", tool.label(), tool.hint()),
+        None => "Select a tool, then type or paste input".to_string(),
+    };
+
+    let input_panel = div()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .bg(rgba(border))
+        .border(px(1.))
+        .border_color(rgba(border))
+        .overflow_hidden()
+        .child(
+            div()
+                .h(px(30.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_b(px(1.))
+                .border_color(rgba(border))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child("Input"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgba(muted))
+                        .child(format!("{input_chars} chars · {} bytes", tools.input.len())),
+                )
+                .child(div().flex_1())
+                .child(tools_action_button(
+                    "tools-clear",
+                    "Clear",
+                    !tools.input.is_empty(),
+                    false,
+                    hover,
+                    border,
+                    text,
+                    muted,
+                    accent,
+                    cx,
+                    |this, _window, cx| this.tools_clear_input(cx),
+                )),
+        )
+        .child(
+            div()
+                .id("tools-input-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_scroll()
+                .track_scroll(&tools.input_scroll)
+                .p(px(8.))
+                .child(tools_input_content(tools, max_cols, text, muted, accent)),
+        );
+
+    let output_panel = div()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .bg(rgba(border))
+        .border(px(1.))
+        .border_color(rgba(border))
+        .overflow_hidden()
+        .child(
+            div()
+                .h(px(30.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_b(px(1.))
+                .border_color(rgba(border))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .child("Output"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgba(muted))
+                        .child(format!(
+                            "{output_chars} chars · {} bytes",
+                            tools.output.len()
+                        )),
+                )
+                .child(div().flex_1())
+                .child(tools_action_button(
+                    "tools-copy-output",
+                    "Copy",
+                    can_copy,
+                    false,
+                    hover,
+                    border,
+                    text,
+                    muted,
+                    accent,
+                    cx,
+                    |this, _window, cx| this.tools_copy_output(cx),
+                )),
+        )
+        .child(
+            div()
+                .id("tools-output-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_scroll()
+                .track_scroll(&tools.output_scroll)
+                .p(px(8.))
+                .child(tools_output_content(tools, max_cols, text, muted, accent)),
+        );
+
+    let header = div()
+        .h(px(46.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .border_b(px(1.))
+        .border_color(rgba(border))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(rgba(text))
+                        .child("Tools"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgba(muted))
+                        .child("Transform text in a scratch pad, then copy or apply it"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(tools_action_button(
+                    "tools-from-editor",
+                    "From Editor",
+                    true,
+                    false,
+                    hover,
+                    border,
+                    text,
+                    muted,
+                    accent,
+                    cx,
+                    |this, _window, cx| this.tools_load_from_editor(cx),
+                ))
+                .child(tools_action_button(
+                    "tools-apply-editor",
+                    "Apply to Editor",
+                    can_apply,
+                    true,
+                    hover,
+                    border,
+                    text,
+                    muted,
+                    accent,
+                    cx,
+                    |this, window, cx| this.tools_apply_to_editor(window, cx),
+                ))
+                .child(tools_action_button(
+                    "tools-close",
+                    "Close",
+                    true,
+                    false,
+                    hover,
+                    border,
+                    text,
+                    muted,
+                    accent,
+                    cx,
+                    |this, _window, cx| {
+                        this.show_tools = false;
+                        cx.notify();
+                    },
+                )),
+        );
+
+    let footer = div()
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .border_t(px(1.))
+        .border_color(rgba(border))
+        .text_size(px(9.5))
+        .child(if !tools.notice.is_empty() {
+            div().text_color(rgba(accent)).child(tools.notice.clone())
+        } else {
+            div().text_color(rgba(muted)).child(selected_hint)
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgba(muted))
+                .child("Ctrl+Enter apply · Ctrl+Shift+C copy · Esc close"),
+        );
+
     div()
         .id("tools-backdrop")
         .absolute()
         .inset(px(0.))
-        .bg(gpui::rgba(0x00000044))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .occlude()
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_tools = false;
             cx.notify();
         }))
         .child(
-            panel
+            div()
                 .id("tools-panel")
-                .absolute()
-                .left(px(300.))
-                .top(px(60.))
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation())),
+                .w(px(width))
+                .h(px(height))
+                .flex()
+                .flex_col()
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .overflow_hidden()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .child(sidebar)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .gap(px(10.))
+                                .child(input_panel)
+                                .child(output_panel),
+                        ),
+                )
+                .child(footer),
         )
+        .into_any_element()
 }
 
 fn statistics_overlay(
@@ -31931,6 +33085,7 @@ fn statistics_overlay(
         .items_center()
         .justify_center()
         .bg(gpui::rgba(0x00000055))
+        .occlude()
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_statistics = false;
             cx.notify();
@@ -32137,6 +33292,7 @@ fn character_panel_overlay(
         .items_center()
         .justify_center()
         .bg(gpui::rgba(0x00000055))
+        .occlude()
         .on_click(cx.listener(|this, _, _, cx| {
             this.show_characters = false;
             cx.notify();
@@ -36848,6 +38004,7 @@ fn shortcut_setting_label(settings: &Settings, command: CommandId) -> String {
 /// Maps an offset through a set of non-overlapping replacements sorted by
 /// their old start. Offsets inside a replacement keep their relative
 /// position, clamped to the replacement's new length.
+#[allow(dead_code)]
 fn map_text_offset(offset: usize, edits: &[(std::ops::Range<usize>, usize)]) -> usize {
     let mut delta: isize = 0;
     for (range, new_len) in edits {
@@ -39155,6 +40312,10 @@ fn main() {
                     cx.stop_propagation();
                     return;
                 }
+                if keys.update(cx, |this, cx| this.tools_key(&event.keystroke, window, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if keys.update(cx, |this, cx| {
                     this.workspace_symbol_key(&event.keystroke, window, cx)
                 }) {
@@ -39500,10 +40661,7 @@ fn main() {
                 };
                 cx.stop_propagation();
                 keys.update(cx, |this, cx| match action {
-                    Keys::Tools => {
-                        this.show_tools = !this.show_tools;
-                        cx.notify();
-                    }
+                    Keys::Tools => this.toggle_tools(cx),
                     Keys::FontIncrease => this.change_font_size(1.0, cx),
                     Keys::FontDecrease => this.change_font_size(-1.0, cx),
                     Keys::FontReset => {
@@ -41790,5 +42948,120 @@ mod tests {
         );
         let by_query = rank_commands("format document", &[], context);
         assert_eq!(by_query.first(), Some(&CommandId::FormatDocument));
+    }
+
+    #[test]
+    fn ctrl_t_remains_reserved_for_text_tools() {
+        for command in CommandId::ALL {
+            assert_ne!(
+                command.default_accelerator(),
+                "ctrl-t",
+                "{} must not shadow the Tools shortcut",
+                command.label()
+            );
+        }
+        assert_eq!(
+            CommandId::TransposeLetters.default_accelerator(),
+            "shift-alt-t"
+        );
+    }
+
+    #[test]
+    fn every_tool_executes_with_expected_output() {
+        let cases: &[(Tool, &str, &str)] = &[
+            (Tool::FormatJson, r#"{"a":1}"#, "{\n  \"a\": 1\n}\n"),
+            (Tool::MinifyJson, r#"{ "a": 1 }"#, r#"{"a":1}"#),
+            (Tool::FormatIni, "[a]\nx=1\n", "[a]\nx = 1\n"),
+            (
+                Tool::FormatXml,
+                "<a><b>x</b></a>",
+                "<a>\n  <b>\n    x\n  </b>\n</a>\n",
+            ),
+            (Tool::FormatYaml, "a: 1\nb:\n  - x\n", "a: 1\nb:\n- x\n"),
+            (Tool::FormatToml, "a=1\n[b]\nc=2\n", "a = 1\n\n[b]\nc = 2\n"),
+            (Tool::FormatHtml, "<p>x</p>", "<p>\n  x\n</p>\n"),
+            (Tool::MinifyHtml, "<p> x </p>", "<p> x </p>"),
+            (Tool::YamlToJson, "a: 1\n", "{\n  \"a\": 1\n}"),
+            (Tool::TomlToJson, "a = 1\n", "{\n  \"a\": 1\n}"),
+            (
+                Tool::JsonSortKeys,
+                r#"{"b":1,"a":2}"#,
+                "{\n  \"a\": 2,\n  \"b\": 1\n}",
+            ),
+            (Tool::UrlEncode, "a b", "a%20b"),
+            (Tool::UrlDecode, "a%20b", "a b"),
+            (Tool::UnicodeEscape, "中", "\\u4E2D"),
+            (Tool::UnicodeUnescape, "\\u4E2D", "中"),
+            (Tool::Timestamp, "0", "1970-01-01 00:00:00 UTC"),
+            (Tool::HexEncode, "AB", "41 42"),
+            (Tool::HexDecode, "41 42", "AB"),
+            (Tool::Base64Encode, "hi", "aGk="),
+            (Tool::Base64Decode, "aGk=", "hi"),
+            (Tool::Md5Lower32, "abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (Tool::Md5Lower16, "abc", "3cd24fb0d6963f7d"),
+            (Tool::Md5Upper32, "abc", "900150983CD24FB0D6963F7D28E17F72"),
+            (Tool::Md5Upper16, "abc", "3CD24FB0D6963F7D"),
+            (Tool::NumberLines, "a\nb", "01. a\n02. b"),
+        ];
+        assert_eq!(cases.len(), Tool::ALL.len());
+        for (tool, input, expected) in cases {
+            let mut line_number = 1;
+            let output = execute_text_tool(*tool, input, &mut line_number)
+                .unwrap_or_else(|err| panic!("{} failed: {err}", tool.label()));
+            assert_eq!(output, *expected, "{}", tool.label());
+            assert!(!tool.hint().is_empty());
+        }
+        let listed: HashSet<Tool> = TOOL_SECTIONS
+            .iter()
+            .flat_map(|(_, tools)| tools.iter().copied())
+            .collect();
+        let all: HashSet<Tool> = Tool::ALL.into_iter().collect();
+        assert_eq!(listed, all);
+        let labels: HashSet<&str> = Tool::ALL.iter().map(|tool| tool.label()).collect();
+        assert_eq!(labels.len(), Tool::ALL.len());
+    }
+
+    #[test]
+    fn workbench_line_spans_track_selection_and_cursor() {
+        let (spans, trailing) = tool_line_spans("hello", 0, 2, Some((1, 4)));
+        assert!(!trailing);
+        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(joined, "hello");
+        let selected: String = spans
+            .iter()
+            .filter(|span| span.selected)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(selected, "ell");
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "ll" && span.cursor_before)
+        );
+
+        let (spans, trailing) = tool_line_spans("", 0, 0, None);
+        assert!(spans.is_empty());
+        assert!(trailing);
+
+        let (spans, trailing) = tool_line_spans("abc", 0, 3, None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "abc");
+        assert!(trailing);
+    }
+
+    #[test]
+    fn workbench_cursor_helpers_navigate_lines_words_and_utf8() {
+        let text = "one two\nthree\n\nlast";
+        assert_eq!(tool_prev_boundary("a中", 4), 1);
+        assert_eq!(tool_next_boundary("a中", 1), 4);
+        let expected_down = tool_move_vertical(text, 2, 1);
+        assert_eq!(&text[expected_down..expected_down + 3], "ree");
+        let expected_up = tool_move_vertical(text, 10, -1);
+        assert_eq!(expected_up, 2);
+        assert_eq!(tool_prev_word("alpha beta", 10), 6);
+        assert_eq!(tool_next_word("alpha beta", 0), 5);
+        let (start, end) = tool_line_bounds(text, 5);
+        assert_eq!(&text[start..end], "one two");
+        assert_eq!(tool_column_at_char("a中b", 2), 4);
     }
 }

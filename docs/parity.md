@@ -338,16 +338,17 @@ means not started. Build from Linux first.
       open documents and writes atomically. The panel's Mark All button (and
       the Search: Mark All Results command) turns the hits in the active file
       into bookmark lines.
-- [x] Text tools: JSON format/minify, INI format, XML pretty-print, HTML
-      format/minify, YAML and TOML formatting, YAML/TOML to JSON, recursive
-      JSON key sorting, URL encode/decode, Unicode escape/unescape, Unix
-      timestamp parsing, Base64, hex encode/decode, MD5 32/16 lower and
-      upper, and numbered lines, with 512 KB selection / 8 MB whole-document
-      limits. JSON/INI/XML/YAML/TOML format the whole document when its
-      language/extension matches and no text is selected. The Tools panel
-      groups Format/Convert actions. Cursors and selections are mapped
-      through the replacement, preserving their position in the transformed
-      text.
+- [x] Tools workbench: a scrollable tool sidebar plus side-by-side Input
+      and Output panes (Ctrl+T/toolbar). JSON format/minify, INI/XML/YAML/
+      TOML/HTML formatting, HTML minify, YAML/TOML to JSON, recursive JSON
+      key sorting, URL encode/decode, Unicode escape/unescape, Unix timestamp
+      conversion, Base64, hex encode/decode, MD5 32/16 lower/upper and
+      numbered lines run live as input changes, with errors in the Output
+      pane. Input editing supports multi-line text, selections, copy/cut/
+      paste and word/line navigation; From Editor loads the selection or
+      document, Copy Output copies the result, and Apply to Editor replaces
+      the selection or whole document as one undoable edit. Input/output are
+      capped at 8 MB and the modal adapts to small window sizes.
 - [x] Document Statistics (lines, words, characters, non-whitespace, bytes,
       encoding and selection) and a Character Panel with common symbol
       groups plus arbitrary Unicode code-point insertion are available from
