@@ -4917,6 +4917,7 @@ impl Render for ToolbarView {
         let hover = p.hover;
         let text = p.text;
         div()
+            .w_full()
             .h(px(TOOLBAR_HEIGHT))
             .flex()
             .items_center()
@@ -5583,6 +5584,7 @@ impl Render for StatusBarView {
             right = right.child(div().flex_shrink_0().child(p.version_text.clone()));
         }
         div()
+            .w_full()
             .h(px(STATUS_BAR_HEIGHT))
             .flex()
             .items_center()
@@ -28163,6 +28165,7 @@ fn tab_bar_view(props: &TabBarProps, view: WeakEntity<ZPad>) -> impl IntoElement
     let scroll = props.scroll.clone();
     let tabs = props.tabs.clone();
     let mut bar = div()
+        .w_full()
         .h(px(TAB_BAR_HEIGHT))
         .flex()
         .items_center()
@@ -28404,6 +28407,7 @@ fn sidebar(props: &SidebarProps, view: WeakEntity<ZPad>) -> impl IntoElement {
     let mut column = div()
         .relative()
         .w(px(props.width))
+        .h_full()
         .flex()
         .flex_col()
         .bg(rgba(props.surface))
