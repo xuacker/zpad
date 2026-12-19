@@ -3571,6 +3571,10 @@ enum OpenOutcome {
 
 struct DocumentState {
     id: u64,
+    /// Stable untitled-document number shown as `untitled-N.txt`. Kept apart
+    /// from `id`, which must stay unique across every document because async
+    /// saves and drafts resolve documents by it.
+    untitled: u32,
     /// The index this document currently has in `ZPad::docs`, shared with
     /// its edit subscription so closing another document can shift it.
     slot: std::rc::Rc<std::cell::Cell<usize>>,
@@ -6846,7 +6850,14 @@ impl ZPad {
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("untitled-{}.txt", doc.id))
+            .unwrap_or_else(|| {
+                let number = if doc.untitled > 0 {
+                    doc.untitled
+                } else {
+                    doc.id as u32
+                };
+                format!("untitled-{number}.txt")
+            })
     }
 
     fn search_target_name(&self, target: &SearchTarget) -> String {
@@ -6918,6 +6929,7 @@ impl ZPad {
         let doc_slot = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
         self.docs.push(DocumentState {
             id,
+            untitled: 0,
             slot: doc_slot.clone(),
             _subscription: None,
             path,
@@ -8296,7 +8308,11 @@ impl ZPad {
             let entry = draft::Entry {
                 id: id.clone(),
                 path: doc.path.as_ref().map(|path| path.display().to_string()),
-                untitled: if doc.path.is_none() { doc.id as u32 } else { 0 },
+                untitled: if doc.path.is_none() {
+                    doc.untitled.max(1)
+                } else {
+                    0
+                },
                 encoding: "binary".into(),
                 saved_at: 0,
                 binary: true,
@@ -8330,7 +8346,11 @@ impl ZPad {
         let entry = draft::Entry {
             id: id.clone(),
             path: doc.path.as_ref().map(|path| path.display().to_string()),
-            untitled: if doc.path.is_none() { doc.id as u32 } else { 0 },
+            untitled: if doc.path.is_none() {
+                doc.untitled.max(1)
+            } else {
+                0
+            },
             encoding: doc.encoding.id().to_string(),
             saved_at: 0,
             binary: false,
@@ -8436,7 +8456,9 @@ impl ZPad {
         let encoding = Encoding::parse(&entry.encoding);
         let line_count = file::line_count(&text);
         let doc = self.add_document(None, text, encoding, false, line_count, window, cx);
-        self.docs[doc].id = u64::from(entry.untitled.max(1));
+        let recovered_seq = entry.untitled.max(1);
+        self.docs[doc].untitled = recovered_seq;
+        self.next_untitled = self.next_untitled.max(recovered_seq.saturating_add(1));
         self.docs[doc].draft_id = Some(entry.id);
         self.docs[doc].draft_dirty = true;
         self.docs[doc].draft_since = Some(Instant::now());
@@ -8497,7 +8519,7 @@ impl ZPad {
         self.next_untitled += 1;
         let encoding = Encoding::parse(&self.settings.default_encoding);
         let doc = self.add_document(None, String::new(), encoding, false, 0, window, cx);
-        self.docs[doc].id = u64::from(seq);
+        self.docs[doc].untitled = seq;
         self.scroll_active_into_view();
         self.status.clear();
         self.save_session(cx);
@@ -9538,8 +9560,46 @@ impl ZPad {
         cx.notify();
     }
 
+    /// Runs a blocking native file dialog off the UI thread. On Wayland the
+    /// compositor expects the window to keep answering pings while a dialog
+    /// is open; blocking the GPUI event loop in `gtk_dialog_run` makes the
+    /// window unresponsive and can drop the Wayland connection. The dialog
+    /// itself already runs on rfd's GTK thread, so only the waiting caller
+    /// needs to move to a worker thread. Completion runs back on the UI
+    /// thread after the window is still alive.
+    fn spawn_file_dialog<R, F, T>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        dialog: F,
+        then: T,
+    ) where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+        T: FnOnce(&mut Self, R, &mut Window, &mut Context<Self>) + 'static,
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let rx = tasks::submit(tasks::TaskLane::Blocking, dialog);
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, window, cx| {
+                    then(this, result, window, cx);
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let result = dialog();
+            then(self, result, window, cx);
+        }
+    }
+
     fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(paths) = rfd::FileDialog::new()
+        let dialog = rfd::FileDialog::new()
             .add_filter(
                 "Text files",
                 &[
@@ -9547,21 +9607,33 @@ impl ZPad {
                     "toml", "log",
                 ],
             )
-            .add_filter("All files", &["*"])
-            .pick_files()
-        else {
-            return;
-        };
-        for path in paths {
-            self.open_path(path, window, cx);
-        }
+            .add_filter("All files", &["*"]);
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.pick_files(),
+            |this, paths, window, cx| {
+                let Some(paths) = paths else {
+                    return;
+                };
+                for path in paths {
+                    this.open_path(path, window, cx);
+                }
+            },
+        );
     }
 
-    fn open_folder_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        self.open_workspace(path, cx);
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_file_dialog(
+            window,
+            cx,
+            || rfd::FileDialog::new().pick_folder(),
+            |this, path, _window, cx| {
+                if let Some(path) = path {
+                    this.open_workspace(path, cx);
+                }
+            },
+        );
     }
 
     fn save_hex_to_path(
@@ -9660,17 +9732,23 @@ impl ZPad {
             }
         }
         if self.docs[doc_index].is_hex() {
-            let path = self.docs[doc_index].path.clone();
-            let path = match path {
-                Some(path) => path,
-                None => {
-                    let Some(picked) = rfd::FileDialog::new().save_file() else {
-                        return;
-                    };
-                    picked
-                }
-            };
-            self.save_hex_to_path(doc_index, path, "Saved", window, cx);
+            if let Some(path) = self.docs[doc_index].path.clone() {
+                self.save_hex_to_path(doc_index, path, "Saved", window, cx);
+            } else {
+                let doc_id = self.docs[doc_index].id;
+                self.spawn_file_dialog(
+                    window,
+                    cx,
+                    || rfd::FileDialog::new().save_file(),
+                    move |this, picked, window, cx| {
+                        if let Some(path) = picked
+                            && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                        {
+                            this.save_hex_to_path(doc_index, path, "Saved", window, cx);
+                        }
+                    },
+                );
+            }
             return;
         }
         if self.docs[doc_index].is_qem() {
@@ -9678,34 +9756,44 @@ impl ZPad {
             return;
         }
         if self.docs[doc_index].is_large() {
-            self.save_large_copy(doc_index, cx);
+            self.save_large_copy(doc_index, window, cx);
             return;
         }
         let (path, encoding) = {
             let doc = &self.docs[doc_index];
             (doc.path.clone(), doc.encoding)
         };
-        let path = match path {
-            Some(path) if !self.docs[doc_index].read_only => path,
-            _ => {
-                let source_path = self.docs[doc_index]
-                    .path
-                    .clone()
-                    .or_else(|| self.docs[doc_index].language_path.clone());
-                let default_name = source_path
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("untitled-{}.txt", self.docs[doc_index].id));
-                let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
-                if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
-                    dialog = dialog.set_directory(parent);
-                }
-                let Some(picked) = dialog.save_file() else {
-                    return;
-                };
-                picked
+        let Some(path) = (match path {
+            Some(path) if !self.docs[doc_index].read_only => Some(path),
+            _ => None,
+        }) else {
+            let source_path = self.docs[doc_index]
+                .path
+                .clone()
+                .or_else(|| self.docs[doc_index].language_path.clone());
+            let default_name = source_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.doc_name(&self.docs[doc_index]));
+            let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
+            if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
+                dialog = dialog.set_directory(parent);
             }
+            let doc_id = self.docs[doc_index].id;
+            self.spawn_file_dialog(
+                window,
+                cx,
+                move || dialog.save_file(),
+                move |this, picked, window, cx| {
+                    if let Some(path) = picked
+                        && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                    {
+                        this.save_to_path(doc_index, path, encoding, "Saved", window, cx);
+                    }
+                },
+            );
+            return;
         };
         self.save_to_path(doc_index, path, encoding, "Saved", window, cx);
     }
@@ -9755,10 +9843,19 @@ impl ZPad {
             {
                 dialog = dialog.set_directory(parent);
             }
-            let Some(path) = dialog.save_file() else {
-                return;
-            };
-            self.save_hex_to_path(doc_index, path, "Saved as", window, cx);
+            let doc_id = self.docs[doc_index].id;
+            self.spawn_file_dialog(
+                window,
+                cx,
+                move || dialog.save_file(),
+                move |this, picked, window, cx| {
+                    if let Some(path) = picked
+                        && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                    {
+                        this.save_hex_to_path(doc_index, path, "Saved as", window, cx);
+                    }
+                },
+            );
             return;
         }
         if self.docs[doc_index].is_qem() {
@@ -9776,13 +9873,23 @@ impl ZPad {
             {
                 dialog = dialog.set_directory(parent);
             }
-            if let Some(path) = dialog.save_file() {
-                self.save_qem_document(doc_index, Some(path), window, cx);
-            }
+            let doc_id = self.docs[doc_index].id;
+            self.spawn_file_dialog(
+                window,
+                cx,
+                move || dialog.save_file(),
+                move |this, picked, window, cx| {
+                    if let Some(path) = picked
+                        && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                    {
+                        this.save_qem_document(doc_index, Some(path), window, cx);
+                    }
+                },
+            );
             return;
         }
         if self.docs[doc_index].is_large() {
-            self.save_large_copy(doc_index, cx);
+            self.save_large_copy(doc_index, window, cx);
             return;
         }
         let source_path = self.docs[doc_index]
@@ -9793,34 +9900,43 @@ impl ZPad {
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("untitled-{}.txt", self.docs[doc_index].id));
+            .unwrap_or_else(|| self.doc_name(&self.docs[doc_index]));
         let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
         if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);
         }
-        let Some(path) = dialog.save_file() else {
-            return;
-        };
         let encoding = self.docs[doc_index].encoding;
-        self.save_to_path(doc_index, path, encoding, "Saved as", window, cx);
+        let doc_id = self.docs[doc_index].id;
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            move |this, picked, window, cx| {
+                if let Some(path) = picked
+                    && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                {
+                    this.save_to_path(doc_index, path, encoding, "Saved as", window, cx);
+                }
+            },
+        );
     }
 
     /// Saves a separate UTF-8 copy of a read-only large file and opens it as
     /// a new document. The virtual view itself stays read-only.
-    fn save_large_copy(&mut self, doc_index: usize, cx: &mut Context<Self>) {
+    fn save_large_copy(&mut self, doc_index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.docs.get(doc_index).and_then(|doc| doc.path.clone()) else {
             self.status = "This large file has no path".into();
             cx.notify();
             return;
         };
-        let Some(source) = self
+        if self
             .docs
             .get(doc_index)
             .and_then(|doc| doc.large())
-            .map(|large| large.source.snapshot().path().to_path_buf())
-        else {
+            .is_none()
+        {
             return;
-        };
+        }
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -9833,36 +9949,60 @@ impl ZPad {
         if let Some(parent) = path.parent() {
             dialog = dialog.set_directory(parent);
         }
-        let Some(dest) = dialog.save_file() else {
-            return;
-        };
-        if dest == source || dest == path {
-            self.status = "Choose a different path for the copy".into();
-            cx.notify();
-            return;
-        }
-        self.status = format!("Copying {}…", path.display());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let copy_source = source.clone();
-            let copy_dest = dest.clone();
-            let result = tasks::run(tasks::TaskLane::Blocking, move || {
-                copy_file_atomic(&copy_source, &copy_dest)
-            })
-            .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(bytes) => {
-                        this.status =
-                            format!("Saved UTF-8 copy to {} · {bytes} bytes", dest.display());
-                        this.open_any(dest.clone(), window, cx);
-                    }
-                    Err(err) => this.status = format!("Copy failed: {err}"),
+        let doc_id = self.docs[doc_index].id;
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            move |this, picked, window, cx| {
+                let Some(dest) = picked else {
+                    return;
+                };
+                let Some(doc_index) = this.doc_index_by_id(doc_id) else {
+                    return;
+                };
+                let Some(path) = this.docs.get(doc_index).and_then(|doc| doc.path.clone()) else {
+                    return;
+                };
+                let Some(source) = this
+                    .docs
+                    .get(doc_index)
+                    .and_then(|doc| doc.large())
+                    .map(|large| large.source.snapshot().path().to_path_buf())
+                else {
+                    return;
+                };
+                if dest == source || dest == path {
+                    this.status = "Choose a different path for the copy".into();
+                    cx.notify();
+                    return;
                 }
+                this.status = format!("Copying {}…", path.display());
                 cx.notify();
-            });
-        })
-        .detach();
+                cx.spawn_in(window, async move |this, cx| {
+                    let copy_source = source.clone();
+                    let copy_dest = dest.clone();
+                    let result = tasks::run(tasks::TaskLane::Blocking, move || {
+                        copy_file_atomic(&copy_source, &copy_dest)
+                    })
+                    .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(bytes) => {
+                                this.status = format!(
+                                    "Saved UTF-8 copy to {} · {bytes} bytes",
+                                    dest.display()
+                                );
+                                this.open_any(dest.clone(), window, cx);
+                            }
+                            Err(err) => this.status = format!("Copy failed: {err}"),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+        );
     }
 
     fn save_to_path(
@@ -19538,10 +19678,20 @@ impl ZPad {
             None => match self.docs[doc_index].path.clone() {
                 Some(path) => path,
                 None => {
-                    let Some(picked) = rfd::FileDialog::new().save_file() else {
-                        return;
-                    };
-                    picked
+                    let doc_id = self.docs[doc_index].id;
+                    self.spawn_file_dialog(
+                        window,
+                        cx,
+                        || rfd::FileDialog::new().save_file(),
+                        move |this, picked, window, cx| {
+                            if let Some(path) = picked
+                                && let Some(doc_index) = this.doc_index_by_id(doc_id)
+                            {
+                                this.save_qem_document(doc_index, Some(path), window, cx);
+                            }
+                        },
+                    );
+                    return;
                 }
             },
         };
@@ -19712,8 +19862,8 @@ impl ZPad {
                         t.accent,
                         t.selection,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hex_save_selection(doc_index, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hex_save_selection(doc_index, window, cx);
                     })),
                 );
         }
@@ -20155,7 +20305,12 @@ impl ZPad {
         cx.notify();
     }
 
-    fn hex_save_selection(&mut self, doc_index: usize, cx: &mut Context<Self>) {
+    fn hex_save_selection(
+        &mut self,
+        doc_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(hex) = self.docs.get(doc_index).and_then(DocumentState::hex) else {
             return;
         };
@@ -20164,7 +20319,7 @@ impl ZPad {
             cx.notify();
             return;
         };
-        let Some(bytes) = hex.bytes.get(start..=end) else {
+        let Some(bytes) = hex.bytes.get(start..=end).map(<[u8]>::to_vec) else {
             return;
         };
         let mut dialog = rfd::FileDialog::new().set_file_name(format!(
@@ -20178,16 +20333,24 @@ impl ZPad {
         if let Some(parent) = hex.path.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);
         }
-        let Some(path) = dialog.save_file() else {
-            return;
-        };
-        match file::save_bytes(&path, bytes) {
-            Ok(size) => {
-                self.status = format!("Saved {} selection bytes to {}", size, path.display());
-            }
-            Err(err) => self.status = format!("Save selection failed: {err}"),
-        }
-        cx.notify();
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            move |this, picked, _window, cx| {
+                let Some(path) = picked else {
+                    return;
+                };
+                match file::save_bytes(&path, &bytes) {
+                    Ok(size) => {
+                        this.status =
+                            format!("Saved {} selection bytes to {}", size, path.display());
+                    }
+                    Err(err) => this.status = format!("Save selection failed: {err}"),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn start_hex_analysis(
@@ -21069,7 +21232,12 @@ impl ZPad {
         cx.notify();
     }
 
-    fn hex_shortcut_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+    fn hex_shortcut_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
             return false;
         };
@@ -21111,7 +21279,7 @@ impl ZPad {
             "a" if !key.modifiers.shift => self.hex_select_all(doc_index, cx),
             "c" if key.modifiers.shift => self.hex_copy_selection(doc_index, true, cx),
             "c" if !key.modifiers.shift => self.hex_copy_selection(doc_index, false, cx),
-            "x" if key.modifiers.shift => self.hex_save_selection(doc_index, cx),
+            "x" if key.modifiers.shift => self.hex_save_selection(doc_index, window, cx),
             _ => return false,
         }
         true
@@ -22588,24 +22756,32 @@ impl ZPad {
             cx.notify();
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("All files", &["*"])
-            .pick_file()
-        else {
-            return;
-        };
         let base_doc = self.docs[tab.doc].id;
-        if let Some(index) = self.focused_index() {
-            // Keep the comparison base from being evicted as a preview tab
-            // while the target opens.
-            self.tabs[index].transient = false;
-        }
-        self.pending_compare = Some(PendingCompare {
-            base_doc,
-            target: path.clone(),
-        });
-        self.status = "Opening comparison file…".into();
-        self.open_path(path, window, cx);
+        self.spawn_file_dialog(
+            window,
+            cx,
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+            },
+            move |this, picked, window, cx| {
+                let Some(path) = picked else {
+                    return;
+                };
+                if let Some(index) = this.focused_index() {
+                    // Keep the comparison base from being evicted as a preview
+                    // tab while the target opens.
+                    this.tabs[index].transient = false;
+                }
+                this.pending_compare = Some(PendingCompare {
+                    base_doc,
+                    target: path.clone(),
+                });
+                this.status = "Opening comparison file…".into();
+                this.open_path(path, window, cx);
+            },
+        );
     }
 
     fn finish_pending_compare_for(
@@ -22828,24 +23004,30 @@ impl ZPad {
         cx.notify();
     }
 
-    fn export_diff_patch(&mut self, cx: &mut Context<Self>) {
+    fn export_diff_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(patch) = self.diff_patch(cx) else {
             self.status = "There is no diff to export".into();
             cx.notify();
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::FileDialog::new()
             .set_file_name("zpad-diff.patch")
-            .add_filter("Patch", &["patch", "diff"])
-            .save_file()
-        else {
-            return;
-        };
-        match std::fs::write(&path, patch) {
-            Ok(()) => self.status = format!("Patch saved to {}", path.display()),
-            Err(err) => self.status = err.to_string(),
-        }
-        cx.notify();
+            .add_filter("Patch", &["patch", "diff"]);
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            move |this, picked, _window, cx| {
+                let Some(path) = picked else {
+                    return;
+                };
+                match std::fs::write(&path, patch) {
+                    Ok(()) => this.status = format!("Patch saved to {}", path.display()),
+                    Err(err) => this.status = err.to_string(),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn start_diff_picker_load(&mut self, side: u8, cx: &mut Context<Self>) {
@@ -25646,67 +25828,98 @@ impl ZPad {
         .detach();
     }
 
-    fn save_named_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
+    fn save_named_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = rfd::FileDialog::new()
             .add_filter("ZPad session", &["zpad-session", "json"])
-            .set_file_name("zpad-session.json")
-            .save_file()
-        else {
-            return;
-        };
-        let mut state = self.session_state(cx);
-        state.normalize();
-        let mut data = match serde_json::to_vec_pretty(&state) {
-            Ok(data) => data,
-            Err(err) => {
-                self.status = err.to_string();
+            .set_file_name("zpad-session.json");
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            |this, picked, _window, cx| {
+                let Some(path) = picked else {
+                    return;
+                };
+                let mut state = this.session_state(cx);
+                state.normalize();
+                let mut data = match serde_json::to_vec_pretty(&state) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        this.status = err.to_string();
+                        cx.notify();
+                        return;
+                    }
+                };
+                data.push(b'\n');
+                match atomic::write_atomic(&path, &data, 0o600) {
+                    Ok(()) => this.status = format!("Session saved to {}", path.display()),
+                    Err(err) => this.status = err.to_string(),
+                }
                 cx.notify();
-                return;
-            }
-        };
-        data.push(b'\n');
-        match atomic::write_atomic(&path, &data, 0o600) {
-            Ok(()) => self.status = format!("Session saved to {}", path.display()),
-            Err(err) => self.status = err.to_string(),
-        }
-        cx.notify();
+            },
+        );
     }
 
     fn load_named_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("ZPad session", &["zpad-session", "json"])
-            .pick_file()
-        else {
-            return;
-        };
-        let data = match std::fs::read(&path) {
-            Ok(data) => data,
-            Err(err) => {
-                self.status = err.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        let mut restored = match serde_json::from_slice::<session::Session>(&data) {
-            Ok(session) => session,
-            Err(err) => {
-                self.status = format!("Invalid session: {err}");
-                cx.notify();
-                return;
-            }
-        };
-        restored.normalize();
-        if !self.tabs.is_empty() {
-            let answer = rfd::MessageDialog::new()
-                .set_title("Load session?")
-                .set_description("Close the current tabs and load the selected session?")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .set_level(rfd::MessageLevel::Warning)
-                .show();
-            if !matches!(answer, rfd::MessageDialogResult::Yes) {
-                return;
-            }
-        }
+        let dialog = rfd::FileDialog::new().add_filter("ZPad session", &["zpad-session", "json"]);
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.pick_file(),
+            |this, picked, window, cx| {
+                let Some(path) = picked else {
+                    return;
+                };
+                let data = match std::fs::read(&path) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        this.status = err.to_string();
+                        cx.notify();
+                        return;
+                    }
+                };
+                let mut restored = match serde_json::from_slice::<session::Session>(&data) {
+                    Ok(session) => session,
+                    Err(err) => {
+                        this.status = format!("Invalid session: {err}");
+                        cx.notify();
+                        return;
+                    }
+                };
+                restored.normalize();
+                if this.tabs.is_empty() {
+                    this.finish_load_named_session(restored, window, cx);
+                    return;
+                }
+                this.spawn_file_dialog(
+                    window,
+                    cx,
+                    || {
+                        rfd::MessageDialog::new()
+                            .set_title("Load session?")
+                            .set_description(
+                                "Close the current tabs and load the selected session?",
+                            )
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .set_level(rfd::MessageLevel::Warning)
+                            .show()
+                    },
+                    move |this, answer, window, cx| {
+                        if matches!(answer, rfd::MessageDialogResult::Yes) {
+                            this.finish_load_named_session(restored, window, cx);
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    fn finish_load_named_session(
+        &mut self,
+        restored: session::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_all(window, cx);
         if !self.tabs.is_empty() {
             self.status = "Session load cancelled".into();
@@ -33636,7 +33849,7 @@ fn diff_panel_view(snapshot: &DiffSnapshot, view: WeakEntity<ZPad>) -> impl Into
                     "diff-export-patch",
                     "Export…",
                     view.clone(),
-                    |this, _window, cx| this.export_diff_patch(cx),
+                    |this, window, cx| this.export_diff_patch(window, cx),
                 )),
         )
         .child(
@@ -40419,7 +40632,9 @@ fn main() {
                     cx.stop_propagation();
                     return;
                 }
-                if keys.update(cx, |this, cx| this.hex_shortcut_key(&event.keystroke, cx)) {
+                if keys.update(cx, |this, cx| {
+                    this.hex_shortcut_key(&event.keystroke, window, cx)
+                }) {
                     cx.stop_propagation();
                     return;
                 }
