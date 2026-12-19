@@ -325,4 +325,33 @@ Use those three lines for the interaction targets: first present for startup,
 while typing, scrolling, searching and previewing. Deferred session tabs do
 not log `opened` until they are first activated.
 
+## Small-file interaction instrumentation
+
+Set `ZPAD_PERF=1` to enable the opt-in end-to-end input probes:
+
+```sh
+ZPAD_PERF=1 ZPAD_DATA_DIR=/tmp/zpad-perf RUST_LOG=zpad=info \
+  target/release/zpad small.txt 2>&1 | grep -E "input latency|perf phase"
+```
+
+Each input sample is measured from key/action receipt to the next GPUI frame
+boundary and logged every 100 samples by category:
+
+- `kind="typing"` — character, Backspace, Enter, Tab, space
+- `kind="cursor"` — arrows, Home/End, PageUp/PageDown (including Shift)
+- `kind="tab"` — tab activation
+- `kind="open"` — time from tab shell creation to document ready; also logged
+  once per open as `perf phase: open`
+- `perf phase: stats`, `perf phase: git` and `perf phase: markdown` — worker
+  durations for the debounced counts, Git gutter diff and Markdown preview
+  parse jobs
+- `shell_renders` — cumulative ZPad shell render calls, useful for comparing
+  before/after a chrome caching or notification change
+
+The debounced edit pipeline runs shell/dirty updates at 120 ms idle, Git
+markers after another 350 ms idle, and Markdown preview parsing after 90 ms
+idle with cancellation of superseded parses. Drafts and auto-save remain on
+their 1 s / 1.2 s timers, spawned only from the idle pipeline rather than on
+every keystroke.
+
 

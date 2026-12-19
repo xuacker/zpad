@@ -13,8 +13,9 @@ use gpui::{
     AnyElement, AnyView, App, AppContext, ClickEvent, ClipboardItem, Context, DispatchPhase,
     Entity, ExternalPaths, Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment,
     ListOffset, ListState, MouseButton, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollStrategy, ScrollWheelEvent, SharedString, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, WindowOptions, actions, canvas, div, list, point, px, rgba, uniform_list,
+    ScrollStrategy, ScrollWheelEvent, SharedString, StyleRefinement, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, WindowOptions, actions, canvas, div, list, point,
+    px, rgba, uniform_list,
 };
 use gpui_monaco::cursor::Selection;
 use gpui_monaco::cursor::{AutoClosingEditStrategy, AutoClosingStrategy};
@@ -104,6 +105,148 @@ fn process_rss_kb() -> Option<u64> {
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|value| value.parse().ok())
     })
+}
+
+/// Input categories tracked by the opt-in (`ZPAD_PERF=1`) latency probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    Typing,
+    Cursor,
+    Transition,
+    Open,
+}
+
+impl InputKind {
+    fn label(self) -> &'static str {
+        match self {
+            InputKind::Typing => "typing",
+            InputKind::Cursor => "cursor",
+            InputKind::Transition => "tab",
+            InputKind::Open => "open",
+        }
+    }
+}
+
+fn classify_input_key(key: &gpui::Keystroke) -> Option<InputKind> {
+    let mods = key.modifiers;
+    if mods.control || mods.alt || mods.platform {
+        return None;
+    }
+    match key.key.as_str() {
+        "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => {
+            Some(InputKind::Cursor)
+        }
+        "backspace" | "delete" | "enter" | "tab" | "space" => Some(InputKind::Typing),
+        _ if key.key_char.is_some() || key.key.chars().count() == 1 => Some(InputKind::Typing),
+        _ => None,
+    }
+}
+
+/// End-to-end input latency samples from key/action receipt to the next GPUI
+/// frame boundary. Disabled unless `ZPAD_PERF` is set in the environment.
+struct UiPerf {
+    enabled: bool,
+    pending: Vec<(Instant, InputKind)>,
+    samples: VecDeque<(InputKind, f32)>,
+    frame_scheduled: bool,
+    shell_renders: u64,
+}
+
+impl UiPerf {
+    fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("ZPAD_PERF").is_some(),
+            pending: Vec::new(),
+            samples: VecDeque::new(),
+            frame_scheduled: false,
+            shell_renders: 0,
+        }
+    }
+
+    fn record(&mut self, kind: InputKind) {
+        if !self.enabled {
+            return;
+        }
+        if self.pending.len() < 64 {
+            self.pending.push((Instant::now(), kind));
+        }
+    }
+
+    fn take_pending(&mut self) -> Vec<(Instant, InputKind)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+
+    fn record_batch(&mut self, batch: Vec<(Instant, InputKind)>) {
+        if batch.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let before = self.samples.len();
+        for (at, kind) in batch {
+            let ms = now.duration_since(at).as_secs_f32() * 1000.0;
+            self.samples.push_back((kind, ms));
+        }
+        self.finish_samples(before);
+    }
+
+    fn record_duration(&mut self, kind: InputKind, ms: f32) {
+        if !self.enabled {
+            return;
+        }
+        let before = self.samples.len();
+        self.samples.push_back((kind, ms));
+        self.finish_samples(before);
+    }
+
+    fn finish_samples(&mut self, before: usize) {
+        while self.samples.len() > 512 {
+            self.samples.pop_front();
+        }
+        if self.samples.len() / 100 > before / 100 {
+            self.log_summary();
+            self.samples.clear();
+        }
+    }
+
+    fn log_summary(&self) {
+        if self.samples.is_empty() {
+            return;
+        }
+        for kind in [
+            InputKind::Typing,
+            InputKind::Cursor,
+            InputKind::Transition,
+            InputKind::Open,
+        ] {
+            let mut values: Vec<f32> = self
+                .samples
+                .iter()
+                .filter(|(sample_kind, _)| *sample_kind == kind)
+                .map(|(_, ms)| *ms)
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            values.sort_by(f32::total_cmp);
+            let p = |fraction: f32| {
+                let index = ((values.len() - 1) as f32 * fraction).round() as usize;
+                values[index.min(values.len() - 1)]
+            };
+            tracing::info!(
+                kind = kind.label(),
+                samples = values.len(),
+                p50_ms = p(0.50),
+                p95_ms = p(0.95),
+                p99_ms = p(0.99),
+                max_ms = *values.last().unwrap_or(&0.0),
+                shell_renders = self.shell_renders,
+                "input latency"
+            );
+        }
+    }
 }
 
 const TOOLBAR_HEIGHT: f32 = 45.;
@@ -1326,7 +1469,7 @@ fn formatter_sample_for(language: &str) -> (String, Option<PathBuf>) {
     (text.to_string(), Some(PathBuf::from(name)))
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct GitStatusState {
     branch: String,
     file_status: git::FileStatus,
@@ -1432,6 +1575,18 @@ struct GitRefreshResult {
     /// UI-thread repository cache.
     repo_lookup: Option<Option<git::RepoInfo>>,
     head_update: Option<CachedGitHead>,
+}
+
+impl GitRefreshResult {
+    fn with_perf_log(self, enabled: bool, started: Instant) -> Self {
+        if enabled {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "perf phase: git"
+            );
+        }
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -3618,6 +3773,10 @@ struct DocumentState {
     draft_dirty: bool,
     draft_gen: u64,
     draft_since: Option<Instant>,
+    /// Most recent edit timestamp and whether the per-document idle pipeline
+    /// task is already waiting for a quiet gap.
+    edit_last_at: Option<Instant>,
+    edit_pipeline_running: bool,
     suppress_edit_events: bool,
     autosave_conflict: bool,
     /// Gutter-click subscriptions keyed by the editor that emits them.
@@ -3926,6 +4085,7 @@ struct PreviewKey {
 struct PreviewPendingJob {
     key: PreviewKey,
     generation: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Output of the background Markdown parse worker.
@@ -5961,9 +6121,12 @@ struct ZPad {
     /// few hundred frames.
     frame_times: VecDeque<f32>,
     frame_count: u64,
-    /// Debounces shell re-renders while the user types; the editor paints
-    /// itself independently.
-    edit_notify_gen: u64,
+    /// Opt-in input-to-frame latency instrumentation (`ZPAD_PERF=1`).
+    perf: UiPerf,
+    /// In-flight small-file opens keyed by document id (perf mode only).
+    perf_open_started: HashMap<u64, Instant>,
+    /// Coalesces session snapshots triggered by rapid tab switches/opens.
+    session_save_gen: u64,
     /// Least-recent document statistics computation for the open panel.
     stats_cache: Option<StatsCache>,
     stats_pending: Option<(u64, usize)>,
@@ -6403,7 +6566,9 @@ impl ZPad {
             snippet_needs_save,
             frame_times: VecDeque::with_capacity(240),
             frame_count: 0,
-            edit_notify_gen: 0,
+            perf: UiPerf::new(),
+            perf_open_started: HashMap::new(),
+            session_save_gen: 0,
             stats_cache: None,
             stats_pending: None,
             stats_generation: 0,
@@ -6507,23 +6672,188 @@ impl ZPad {
         zpad_theme::resolve(&self.settings.theme, self.dark)
     }
 
-    /// Coalesces edit-driven shell re-renders. Typing still repaints the
-    /// editor immediately; only the surrounding chrome (status line, tab
-    /// dirty marker, sidebar rows) waits for a short idle gap.
-    fn schedule_edit_notify(&mut self, cx: &mut Context<Self>) {
-        self.edit_notify_gen = self.edit_notify_gen.wrapping_add(1);
-        let generation = self.edit_notify_gen;
+    /// Coalesces edit-driven shell work into one idle pipeline: after 120ms
+    /// without further edits it notifies the shell once, schedules the draft,
+    /// auto-save, Git gutter and outline refreshes. Expensive per-edit jobs
+    /// (full-text diff, outline parsing) no longer run while keys are arriving.
+    fn schedule_edit_pipeline(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get_mut(index) else {
+            return;
+        };
+        if doc.suppress_edit_events {
+            return;
+        }
+        doc.edit_last_at = Some(Instant::now());
+        if doc.edit_pipeline_running {
+            return;
+        }
+        doc.edit_pipeline_running = true;
+        let doc_id = doc.id;
+        cx.spawn(async move |this, cx| {
+            while let Some(last_at) = this
+                .update(cx, |this, _| {
+                    let index = this.doc_index_by_id(doc_id)?;
+                    this.docs.get(index).and_then(|doc| doc.edit_last_at)
+                })
+                .ok()
+                .flatten()
+            {
+                let target = last_at + Duration::from_millis(120);
+                let now = Instant::now();
+                if target > now {
+                    cx.background_executor().timer(target - now).await;
+                }
+                // 0 = document gone, 1 = a newer edit arrived, 2 = idle work ran.
+                let step = this
+                    .update(cx, |this, cx| {
+                        let Some(index) = this.doc_index_by_id(doc_id) else {
+                            return 0u8;
+                        };
+                        if this.docs[index].edit_last_at != Some(last_at) {
+                            return 1u8;
+                        }
+                        this.run_edit_pipeline_idle(index, doc_id, cx);
+                        2u8
+                    })
+                    .unwrap_or(0);
+                if step != 1 {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run_edit_pipeline_idle(&mut self, index: usize, doc_id: u64, cx: &mut Context<Self>) {
+        let outline_active = self
+            .tabs
+            .iter()
+            .any(|tab| tab.doc == index && tab.show_code_outline);
+        let function_list_active = self.sidebar_open
+            && self.sidebar_tab == SidebarTab::FunctionList
+            && self
+                .focused_index()
+                .and_then(|focused| self.tabs.get(focused))
+                .is_some_and(|tab| tab.doc == index);
+        if self.settings.auto_save {
+            self.schedule_autosave(index, cx);
+        }
+        if self.drafts.is_some() {
+            self.schedule_draft(index, cx);
+        }
+        let is_active = self.active_doc().is_some_and(|doc| doc.id == doc_id);
+        if is_active
+            && self.docs[index].path.is_some()
+            && !self.docs[index].is_large()
+            && !self.docs[index].is_qem()
+            && !self.docs[index].is_hex()
+        {
+            self.schedule_git_marker_refresh(cx);
+        }
+        if outline_active || function_list_active {
+            self.schedule_code_outline_refresh(index, cx);
+        }
+        if let Some(doc) = self.docs.get_mut(index) {
+            doc.edit_pipeline_running = false;
+        }
+        cx.notify();
+    }
+
+    /// Coalesces session snapshots triggered by tab activation/open clicks.
+    fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
+        self.session_save_gen = self.session_save_gen.wrapping_add(1);
+        let generation = self.session_save_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(120))
+                .timer(Duration::from_millis(150))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.edit_notify_gen == generation {
-                    cx.notify();
+                if this.session_save_gen == generation {
+                    this.save_session(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Updates the status bar's cursor/selection text directly from editor
+    /// events, without rebuilding the whole ZPad shell.
+    fn refresh_status_bar_from_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+            return;
+        }
+        let cursor = self.active_cursor_position(cx);
+        let status = if !self.status.is_empty() {
+            self.status.clone()
+        } else if let Some(notice) = self.session_notice.clone() {
+            notice
+        } else {
+            self.cached_active_status(cx)
+        };
+        let view = self.status_bar_view.clone();
+        view.update(cx, |view, cx| {
+            let mut changed = false;
+            if view.props.active_cursor != cursor {
+                view.props.active_cursor = cursor;
+                changed = true;
+            }
+            if view.props.status != status {
+                view.props.status = status;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    }
+
+    fn note_key_event(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.perf.enabled
+            || self.search_open
+            || self.prompt.is_some()
+            || self.dialog.is_some()
+            || self.show_settings
+            || self.show_command_palette
+        {
+            return;
+        }
+        let Some(kind) = classify_input_key(key) else {
+            return;
+        };
+        if self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+            self.perf.record(kind);
+            self.schedule_perf_frame(window, cx);
+        }
+    }
+
+    fn record_perf_event(&mut self, kind: InputKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.perf.enabled {
+            self.perf.record(kind);
+            self.schedule_perf_frame(window, cx);
+        }
+    }
+
+    /// Schedules the latency probe callback once per input batch. The
+    /// callback runs at the next GPUI frame boundary, so it measures the
+    /// complete input-to-frame path without waiting for a ZPad shell render.
+    fn schedule_perf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.perf.enabled || self.perf.frame_scheduled || self.perf.pending.is_empty() {
+            return;
+        }
+        self.perf.frame_scheduled = true;
+        let view = cx.entity();
+        window.on_next_frame(move |_, cx| {
+            view.update(cx, |this, _| {
+                let batch = this.perf.take_pending();
+                this.perf.record_batch(batch);
+                this.perf.frame_scheduled = false;
+            });
+        });
     }
 
     /// Records one render duration and logs p50/p95/max every 300 frames.
@@ -6953,6 +7283,8 @@ impl ZPad {
             draft_dirty: false,
             draft_gen: 0,
             draft_since: None,
+            edit_last_at: None,
+            edit_pipeline_running: false,
             suppress_edit_events: false,
             autosave_conflict: false,
             bookmark_subscriptions: Vec::new(),
@@ -7131,13 +7463,9 @@ impl ZPad {
                     if index < this.docs.len() && !this.docs[index].suppress_edit_events {
                         this.docs[index].draft_gen += 1;
                         this.docs[index].draft_dirty = true;
-                        this.schedule_draft(index, cx);
                         if this.docs[index].draft_since.is_none() {
                             this.docs[index].draft_since = Some(Instant::now());
                             this.schedule_draft_max(index, cx);
-                        }
-                        if this.settings.auto_save {
-                            this.schedule_autosave(index, cx);
                         }
                         let function_list_active = this.sidebar_open
                             && this.sidebar_tab == SidebarTab::FunctionList
@@ -7148,20 +7476,12 @@ impl ZPad {
                         if function_list_active {
                             this.function_list_loaded = None;
                         }
-                        if function_list_active
-                            || this
-                                .tabs
-                                .iter()
-                                .any(|tab| tab.doc == index && tab.show_code_outline)
-                        {
-                            this.schedule_code_outline_refresh(index, cx);
-                        }
                     }
                     let suppressed = this
                         .docs
                         .get(index)
                         .is_some_and(|doc| doc.suppress_edit_events);
-                    if suppressed || this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
+                    if suppressed && this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
                         this.schedule_git_marker_refresh(cx);
                     }
                     // Editing the buffer from a tool/command (no editor
@@ -7176,10 +7496,10 @@ impl ZPad {
                     }
                     this.session_notice = None;
                     if !suppressed {
-                        // The editor repaints itself; rebuild the shell
-                        // (toolbar, sidebar, tabs, status) on a short delay
-                        // instead of on every keystroke.
-                        this.schedule_edit_notify(cx);
+                        // The editor repaints itself; the shell, draft,
+                        // auto-save, outline and Git gutter share one idle
+                        // pipeline instead of spawning a timer per keystroke.
+                        this.schedule_edit_pipeline(index, cx);
                     }
                 } else if matches!(event, TextModelEvent::LanguageChanged { .. }) {
                     // A manually chosen language has a different grammar and
@@ -8565,7 +8885,6 @@ impl ZPad {
                     if this.quick_open {
                         this.schedule_quick_filter(cx);
                     }
-                    trim_allocator();
                     cx.notify();
                 });
                 tracing::info!(
@@ -9002,7 +9321,7 @@ impl ZPad {
                     window,
                     cx,
                 );
-                self.save_session(cx);
+                self.schedule_session_save(cx);
             }
             self.settings.record_recent(&path);
             self.persist.settings(&self.settings);
@@ -9024,7 +9343,11 @@ impl ZPad {
             generation,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        self.save_session(cx);
+        if self.perf.enabled {
+            let doc_id = self.docs[doc].id;
+            self.perf_open_started.insert(doc_id, Instant::now());
+        }
+        self.schedule_session_save(cx);
         self.start_open(doc, path, false, false, window, cx);
         self.scroll_active_into_view();
         cx.notify();
@@ -9096,10 +9419,20 @@ impl ZPad {
             return;
         }
         let limiter = self.open_limiter.clone();
+        // Small files decode fast enough to use the reusable interactive
+        // pool; large files/transcodes keep a dedicated blocking thread.
+        let small_open = !force_large
+            && std::fs::metadata(&job.path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 1 << 20);
         cx.spawn_in(window, async move |this, cx| {
             let acquired = limiter.acquire().await;
             let release_limiter = limiter.clone();
-            let outcome = tasks::run(tasks::TaskLane::Blocking, move || {
+            let lane = if small_open {
+                tasks::TaskLane::Interactive
+            } else {
+                tasks::TaskLane::Blocking
+            };
+            let outcome = tasks::run(lane, move || {
                 let outcome = open_worker(job);
                 if acquired {
                     release_limiter.release();
@@ -9143,6 +9476,7 @@ impl ZPad {
     ) {
         let Some(doc_index) = self.docs.iter().position(|doc| doc.id == doc_id) else {
             // The tab was closed (and the document dropped) while opening.
+            self.perf_open_started.remove(&doc_id);
             return;
         };
         let current = self.docs[doc_index]
@@ -9204,6 +9538,18 @@ impl ZPad {
         if let Some(path) = self.docs.get(doc_index).and_then(|doc| doc.path.clone()) {
             self.apply_pending_goto(doc_index, &path, window, cx);
             self.finish_pending_compare_for(doc_index, &path, window, cx);
+        }
+        if self
+            .docs
+            .get(doc_index)
+            .is_some_and(|doc| doc.pending.is_none())
+            && let Some(started) = self.perf_open_started.remove(&doc_id)
+        {
+            let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+            if self.perf.enabled {
+                tracing::info!(elapsed_ms, "perf phase: open");
+            }
+            self.perf.record_duration(InputKind::Open, elapsed_ms);
         }
         cx.notify();
     }
@@ -9278,7 +9624,9 @@ impl ZPad {
             self.status.clear();
         }
         self.save_session(cx);
-        trim_allocator();
+        if disk_size > 1 << 20 {
+            trim_allocator();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11476,6 +11824,7 @@ impl ZPad {
         if index >= self.tabs.len() {
             return;
         }
+        self.record_perf_event(InputKind::Transition, window, cx);
         let pane = self.tabs[index].pane;
         let old_doc = self.active_tab().map(|tab| tab.doc);
         let switched = self.focused_index().is_some_and(|current| current != index);
@@ -11498,7 +11847,7 @@ impl ZPad {
         if self.tabs[index].show_code_outline {
             self.refresh_code_outline(index, cx);
         }
-        self.save_session(cx);
+        self.schedule_session_save(cx);
         cx.notify();
     }
 
@@ -12124,14 +12473,26 @@ impl ZPad {
                     if index < this.docs.len() && !this.docs[index].suppress_edit_events {
                         this.docs[index].draft_gen += 1;
                         this.docs[index].draft_dirty = true;
-                        this.schedule_draft(index, cx);
                         if this.docs[index].draft_since.is_none() {
                             this.docs[index].draft_since = Some(Instant::now());
                             this.schedule_draft_max(index, cx);
                         }
-                        if this.settings.auto_save {
-                            this.schedule_autosave(index, cx);
+                        let function_list_active = this.sidebar_open
+                            && this.sidebar_tab == SidebarTab::FunctionList
+                            && this
+                                .focused_index()
+                                .and_then(|focused| this.tabs.get(focused))
+                                .is_some_and(|tab| tab.doc == index);
+                        if function_list_active {
+                            this.function_list_loaded = None;
                         }
+                    }
+                    let suppressed = this
+                        .docs
+                        .get(index)
+                        .is_some_and(|doc| doc.suppress_edit_events);
+                    if suppressed && this.docs.get(index).is_some_and(|doc| doc.path.is_some()) {
+                        this.schedule_git_marker_refresh(cx);
                     }
                     let event_source = match event {
                         TextModelEvent::Edited { source, .. } => *source,
@@ -12140,8 +12501,25 @@ impl ZPad {
                     if event_source.is_some() {
                         this.status.clear();
                     }
+                    this.session_notice = None;
+                    if !suppressed {
+                        this.schedule_edit_pipeline(index, cx);
+                    }
+                } else if matches!(event, TextModelEvent::LanguageChanged { .. }) {
+                    let index = slot.get();
+                    if index < this.docs.len() {
+                        this.function_list_loaded = None;
+                        this.function_list_loading = None;
+                        if this
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.doc == index && tab.show_code_outline)
+                        {
+                            this.schedule_code_outline_refresh(index, cx);
+                        }
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             },
         );
         let version = model.read(cx).version();
@@ -12590,21 +12968,39 @@ impl ZPad {
 
     /// Cached word/char count for the status bar. Counting happens on the
     /// blocker thread and is reused until the active model's version changes.
+    fn invalidate_pending_stats(&mut self) {
+        if self.stats_pending.take().is_some() {
+            self.stats_generation = self.stats_generation.wrapping_add(1);
+        }
+    }
+
     fn active_document_counts(&mut self, cx: &mut Context<Self>) -> Option<(usize, usize)> {
-        let tab_index = self.focused_index()?;
-        let doc_index = self.tabs.get(tab_index)?.doc;
-        let (doc_id, version, model) = {
-            let doc = self.docs.get(doc_index)?;
+        let Some(tab_index) = self.focused_index() else {
+            self.invalidate_pending_stats();
+            return None;
+        };
+        let Some(doc_index) = self.tabs.get(tab_index).map(|tab| tab.doc) else {
+            self.invalidate_pending_stats();
+            return None;
+        };
+        let Some((doc_id, version, model)) = self.docs.get(doc_index).and_then(|doc| {
             let model = doc.model()?.clone();
             let version = model.read(cx).version();
-            (doc.id, version, model)
+            Some((doc.id, version, model))
+        }) else {
+            self.invalidate_pending_stats();
+            return None;
         };
-        if let Some(cache) = self
+        if let Some((words, chars)) = self
             .stats_cache
             .as_ref()
             .filter(|cache| cache.doc_id == doc_id && cache.version == version)
+            .map(|cache| (cache.words, cache.chars))
         {
-            return Some((cache.words, cache.chars));
+            // The active document already has counts; drop an older async
+            // count so it cannot overwrite this document's status later.
+            self.invalidate_pending_stats();
+            return Some((words, chars));
         }
         if self.stats_pending == Some((doc_id, version)) {
             return None;
@@ -12613,9 +13009,27 @@ impl ZPad {
         let generation = self.stats_generation;
         self.stats_pending = Some((doc_id, version));
         let snapshot = model.read(cx).buffer().snapshot();
+        // Small buffers are counted inline: the result lands in the same
+        // frame that already updated the tab dirty marker, with no extra
+        // worker hop or second shell notification.
+        if snapshot.rope().len() <= 64 * 1024 {
+            let (lines, words, chars, non_whitespace, bytes) = snapshot_counts(snapshot);
+            self.stats_cache = Some(StatsCache {
+                doc_id,
+                version,
+                lines,
+                words,
+                chars,
+                non_whitespace,
+                bytes,
+            });
+            self.stats_pending = None;
+            return Some((words, chars));
+        }
+        let perf = self.perf.enabled;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(160))
+                .timer(Duration::from_millis(120))
                 .await;
             let still_current = this
                 .update(cx, |this, _| this.stats_generation == generation)
@@ -12625,7 +13039,15 @@ impl ZPad {
             }
             let (lines, words, chars, non_whitespace, bytes) =
                 tasks::run(tasks::TaskLane::Interactive, move || {
-                    snapshot_counts(snapshot)
+                    let started = Instant::now();
+                    let result = snapshot_counts(snapshot);
+                    if perf {
+                        tracing::info!(
+                            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                            "perf phase: stats"
+                        );
+                    }
+                    result
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -12640,8 +13062,15 @@ impl ZPad {
                         bytes,
                     });
                     this.stats_pending = None;
+                    let counts = Some((words, chars));
+                    let view = this.status_bar_view.clone();
+                    view.update(cx, |view, cx| {
+                        if view.props.counts != counts {
+                            view.props.counts = counts;
+                            cx.notify();
+                        }
+                    });
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -15417,27 +15846,13 @@ impl ZPad {
                 continue;
             };
             doc.id.hash(&mut hasher);
+            doc.untitled.hash(&mut hasher);
             doc.display_name.hash(&mut hasher);
             doc.path.hash(&mut hasher);
-            doc.saved_version.hash(&mut hasher);
-            doc.draft_dirty.hash(&mut hasher);
-            doc.size.hash(&mut hasher);
-            doc.line_count.hash(&mut hasher);
-            doc.is_pending().hash(&mut hasher);
-            doc.deferred.hash(&mut hasher);
-            doc.large.is_some().hash(&mut hasher);
-            doc.qem.is_some().hash(&mut hasher);
-            doc.qem
-                .as_ref()
-                .map(|qem| qem.borrow().is_dirty())
-                .hash(&mut hasher);
-            doc.hex
-                .as_ref()
-                .map(|hex| (hex.dirty, hex.size, hex.cursor))
-                .hash(&mut hasher);
-            doc.model()
-                .map(|model| model.read(cx).version())
-                .hash(&mut hasher);
+            // Only the derived dirty state affects tab rows. Hashing the
+            // model version here used to rebuild every tab row and the
+            // Open Files sidebar on every keystroke.
+            self.doc_is_dirty(doc, cx).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -17093,10 +17508,15 @@ impl ZPad {
                         "This file is read-only; use Save As to save a copy".into()
                     };
                     cx.notify();
-                } else if this.block_mode && matches!(event, CodeEditorEvent::SelectionsChanged(_))
-                {
-                    // Keep the status bar's block size live while dragging.
-                    cx.notify();
+                } else if matches!(event, CodeEditorEvent::SelectionsChanged(_)) {
+                    // Keep Ln/Col, selection and block size live without
+                    // rebuilding the rest of the shell on every cursor move.
+                    let active_editor = this
+                        .active_editor()
+                        .is_some_and(|active| active.entity_id() == editor.entity_id());
+                    if active_editor {
+                        this.refresh_status_bar_from_editor(cx);
+                    }
                 }
             },
         )
@@ -17165,7 +17585,7 @@ impl ZPad {
     fn schedule_git_refresh_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
-        let delay = if refresh_status { 180 } else { 260 };
+        let delay = if refresh_status { 180 } else { 350 };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay))
@@ -17295,7 +17715,9 @@ impl ZPad {
             }
         };
         let cached_head = self.git_head_cache.get(&path).cloned();
+        let perf = self.perf.enabled;
         let rx = tasks::submit(tasks::TaskLane::Blocking, move || {
+            let started = Instant::now();
             let (repo, repo_lookup) = if repo_needs_lookup {
                 let found = git::repo_for_path(&path);
                 (found.clone(), Some(found))
@@ -17373,6 +17795,7 @@ impl ZPad {
                 repo_lookup,
                 head_update,
             }
+            .with_perf_log(perf, started)
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
@@ -17408,17 +17831,26 @@ impl ZPad {
                     }
                     this.git_head_cache.insert(result.path.clone(), head_update);
                 }
+                let mut shell_changed = false;
                 if result.status_refreshed {
-                    this.git_status = result.status;
-                } else if repo_missing {
+                    if this.git_status != result.status {
+                        this.git_status = result.status;
+                        shell_changed = true;
+                    }
+                } else if repo_missing && this.git_status.is_some() {
                     this.git_status = None;
+                    shell_changed = true;
                 }
                 let Some(index) = this.doc_index_by_id(doc_id) else {
-                    cx.notify();
+                    if shell_changed {
+                        cx.notify();
+                    }
                     return;
                 };
                 if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
-                    cx.notify();
+                    if shell_changed {
+                        cx.notify();
+                    }
                     return;
                 }
                 match (result.hunks, result.marker_specs, result.model_version) {
@@ -17435,9 +17867,14 @@ impl ZPad {
                         .map(|model| model.read(cx).version());
                     if current_version != Some(preview.version) {
                         this.git_hunk_preview = None;
+                        shell_changed = true;
                     }
                 }
-                cx.notify();
+                // Gutter decorations repaint inside the editor themselves; a
+                // full shell render is only needed when status text changed.
+                if shell_changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -21714,6 +22151,87 @@ impl ZPad {
         {
             return;
         }
+        if let Some(old) = self.preview_pending.get(&tab_id) {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_pending.insert(
+            tab_id,
+            PreviewPendingJob {
+                key: key.clone(),
+                generation,
+                cancel: cancel.clone(),
+            },
+        );
+        // Debounce edits so a continuous typing run does not schedule a full
+        // Markdown parse per pause; opening a fresh preview parses at once.
+        let delay = if self
+            .preview_cache
+            .get(&tab_id)
+            .is_some_and(|cache| cache.doc_id == doc_id)
+        {
+            90
+        } else {
+            0
+        };
+        cx.spawn(async move |this, cx| {
+            if delay > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let current = this
+                    .preview_pending
+                    .get(&tab_id)
+                    .is_some_and(|pending| pending.generation == generation && pending.key == key);
+                if !current || cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(tab_index) = this.tab_index_by_id(tab_id) else {
+                    return;
+                };
+                let Some(tab_doc) = this.tabs.get(tab_index).map(|tab| tab.doc) else {
+                    return;
+                };
+                let Some(model) = this.docs.get(tab_doc).and_then(|doc| doc.model()).cloned()
+                else {
+                    return;
+                };
+                if this.docs.get(tab_doc).map(|doc| doc.id) != Some(doc_id) {
+                    return;
+                }
+                if model.read(cx).version() != version {
+                    return;
+                }
+                this.start_markdown_preview_parse(
+                    tab_id, doc_id, version, doc_dir, key, generation, cancel, cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_markdown_preview_parse(
+        &mut self,
+        tab_id: u64,
+        doc_id: u64,
+        version: usize,
+        doc_dir: Option<PathBuf>,
+        key: PreviewKey,
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
         let Some(doc_index) = self.tabs.get(tab_index).map(|tab| tab.doc) else {
             return;
         };
@@ -21756,17 +22274,17 @@ impl ZPad {
                 )
             })
             .collect();
-        self.preview_generation = self.preview_generation.wrapping_add(1);
-        let generation = self.preview_generation;
-        self.preview_pending.insert(
-            tab_id,
-            PreviewPendingJob {
-                key: key.clone(),
-                generation,
-            },
-        );
+        let worker_cancel = cancel.clone();
+        let perf = self.perf.enabled;
         let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+            let started = Instant::now();
+            if worker_cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let raw = snapshot_display_text(&snapshot, line_ending);
+            if worker_cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let mut missing_local_images = Vec::new();
             let mut seen_missing = HashSet::new();
             let mut text = localize_markdown_images_resolved(&raw, doc_dir.as_deref(), |path| {
@@ -21781,6 +22299,9 @@ impl ZPad {
                     }
                 }
             });
+            if worker_cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let remote_urls = markdown_remote_image_urls(&raw);
             text = localize_remote_images_with(&text, &remote_map);
             let markdown = MarkdownString {
@@ -21790,6 +22311,9 @@ impl ZPad {
                 support_html: false,
             };
             let ast = parse_markdown_detached(&markdown, icons_available);
+            if worker_cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let headings_with_blocks = ast.headings_with_blocks();
             let headings = headings_with_blocks
                 .iter()
@@ -21800,7 +22324,13 @@ impl ZPad {
                 .map(|(_, _, block)| *block)
                 .collect();
             let block_count = ast.block_count();
-            ParsedMarkdownPreview {
+            if perf {
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "perf phase: markdown"
+                );
+            }
+            Some(ParsedMarkdownPreview {
                 markdown,
                 ast,
                 headings,
@@ -21808,11 +22338,12 @@ impl ZPad {
                 block_count,
                 missing_local_images,
                 remote_urls,
-            }
+            })
         });
         let cache_dir = self.data_dir.join("images").join("cache");
+        let remote_revision = key.remote_revision;
         cx.spawn(async move |this, cx| {
-            let Ok(parsed) = rx.recv().await else {
+            let Ok(Some(parsed)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -21820,7 +22351,7 @@ impl ZPad {
                     .preview_pending
                     .get(&tab_id)
                     .is_some_and(|pending| pending.generation == generation && pending.key == key);
-                if !current {
+                if !current || cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 this.preview_pending.remove(&tab_id);
@@ -21874,7 +22405,9 @@ impl ZPad {
                     tab.outline_blocks = outline_blocks;
                     tab.outline_anchors.clear();
                 }
-                cx.notify();
+                if this.tabs.get(tab_index).is_some_and(|tab| tab.preview) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -26189,7 +26722,9 @@ impl ZPad {
                             cx.notify();
                         }
                     });
-                    node = node.child(bar_view);
+                    node = node.child(
+                        bar_view.cached(StyleRefinement::default().w_full().h(px(TAB_BAR_HEIGHT))),
+                    );
                 }
                 let content = if let Some(index) = active {
                     self.tab_content(index, t, window, cx)
@@ -27043,14 +27578,25 @@ impl Render for ZPad {
             }))
             .text_color(rgba(t.text))
             .font_family(DEFAULT_UI_FONT)
-            .child(self.toolbar_view.clone())
+            .child(
+                self.toolbar_view
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(TOOLBAR_HEIGHT))),
+            )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
                     .when(sidebar_open, |el| {
-                        el.child(self.sidebar_view.clone()).child(
+                        el.child(
+                            self.sidebar_view.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(self.sidebar_width))
+                                    .h_full(),
+                            ),
+                        )
+                        .child(
                             div()
                                 .id("sidebar-sash")
                                 .w(px(5.))
@@ -27068,7 +27614,11 @@ impl Render for ZPad {
                     })
                     .child(pane_area),
             )
-            .child(self.status_bar_view.clone())
+            .child(
+                self.status_bar_view
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(STATUS_BAR_HEIGHT))),
+            )
             .when_some(self.split_dragging, |el, drag| {
                 el.child(
                     div()
@@ -27506,6 +28056,9 @@ impl Render for ZPad {
                 ))
             })
             .child(self.overlay_host_view.clone());
+        if self.perf.enabled {
+            self.perf.shell_renders = self.perf.shell_renders.wrapping_add(1);
+        }
         self.note_frame(render_start.elapsed());
         root
     }
@@ -40562,6 +41115,9 @@ fn main() {
             );
             let keys = view.clone();
             cx.intercept_keystrokes(move |event, window, cx| {
+                keys.update(cx, |this, cx| {
+                    this.note_key_event(&event.keystroke, window, cx)
+                });
                 if keys.update(cx, |this, cx| this.dialog_key(&event.keystroke, window, cx)) {
                     cx.stop_propagation();
                     return;
@@ -40958,6 +41514,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf_classifies_input_keys() {
+        let parse = |text: &str| gpui::Keystroke::parse(text).unwrap();
+        assert_eq!(classify_input_key(&parse("a")), Some(InputKind::Typing));
+        assert_eq!(
+            classify_input_key(&parse("backspace")),
+            Some(InputKind::Typing)
+        );
+        assert_eq!(classify_input_key(&parse("left")), Some(InputKind::Cursor));
+        assert_eq!(
+            classify_input_key(&parse("shift-down")),
+            Some(InputKind::Cursor)
+        );
+        assert_eq!(classify_input_key(&parse("ctrl-a")), None);
+        assert_eq!(classify_input_key(&parse("f5")), None);
+    }
 
     #[test]
     fn hex_search_parses_wildcards_spacing_and_replacements() {
