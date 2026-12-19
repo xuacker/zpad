@@ -1,5 +1,6 @@
 //! The [`EditorElement`]: lays out and paints only the visible view lines.
 
+use std::hash::Hash;
 use std::ops::Range;
 
 use gpui::{
@@ -273,6 +274,425 @@ impl LineLayout {
             && (point.column < self.columns.end
                 || (point.column <= self.columns.end + self.overflow && self.is_last_segment))
     }
+}
+
+/// Per-row shaped line reuse across frames.
+///
+/// Cursor/selection moves and edits repaint the visible rows, but most rows
+/// have identical text, highlights, decorations, injected text and font
+/// metrics. Caching each row's `LineLayout` avoids re-shaping every visible
+/// line on every frame; only rows whose inputs changed are shaped again.
+pub(crate) struct LineLayoutCache {
+    base: Option<LineRenderBase>,
+    entries: std::collections::HashMap<u64, LineLayout>,
+    used: std::collections::HashSet<u64>,
+    numbers: std::collections::HashMap<u64, ShapedLine>,
+    used_numbers: std::collections::HashSet<u64>,
+    frames: u32,
+    hits: u64,
+    misses: u64,
+    number_hits: u64,
+    number_misses: u64,
+}
+
+impl Default for LineLayoutCache {
+    fn default() -> Self {
+        Self {
+            base: None,
+            entries: std::collections::HashMap::new(),
+            used: std::collections::HashSet::new(),
+            numbers: std::collections::HashMap::new(),
+            used_numbers: std::collections::HashSet::new(),
+            frames: 0,
+            hits: 0,
+            misses: 0,
+            number_hits: 0,
+            number_misses: 0,
+        }
+    }
+}
+
+struct LineRenderBase {
+    model_id: gpui::EntityId,
+    /// Kept alive so a later theme allocation cannot reuse the pointer.
+    theme: std::sync::Arc<Theme>,
+    options: EditorOptions,
+    tab_size: u32,
+    metrics: LineMetricsKey,
+}
+
+#[derive(Clone, PartialEq)]
+struct LineMetricsKey {
+    font: Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    em_width: Pixels,
+    space_width: Pixels,
+    max_digit_width: Pixels,
+    full_width_cell: Option<Pixels>,
+    letter_spacing: Pixels,
+    render_control_characters: bool,
+    pixel_ratio: f32,
+}
+
+impl LineMetricsKey {
+    fn from_metrics(metrics: &TextMetrics) -> Self {
+        Self {
+            font: metrics.font.clone(),
+            font_size: metrics.font_size,
+            line_height: metrics.line_height,
+            em_width: metrics.em_width,
+            space_width: metrics.space_width,
+            max_digit_width: metrics.max_digit_width,
+            full_width_cell: metrics.full_width_cell,
+            letter_spacing: metrics.letter_spacing,
+            render_control_characters: metrics.render_control_characters,
+            pixel_ratio: metrics.pixel_ratio,
+        }
+    }
+}
+
+impl LineRenderBase {
+    fn matches(
+        &self,
+        model_id: gpui::EntityId,
+        theme: &std::sync::Arc<Theme>,
+        options: &EditorOptions,
+        tab_size: u32,
+        metrics: &LineMetricsKey,
+    ) -> bool {
+        self.model_id == model_id
+            && std::sync::Arc::ptr_eq(&self.theme, theme)
+            && self.tab_size == tab_size
+            && self.metrics == *metrics
+            && &self.options == options
+    }
+}
+
+impl LineLayoutCache {
+    fn begin_frame(&mut self, base: LineRenderBase) {
+        let same = self.base.as_ref().is_some_and(|old| {
+            old.matches(
+                base.model_id,
+                &base.theme,
+                &base.options,
+                base.tab_size,
+                &base.metrics,
+            )
+        });
+        if !same {
+            self.entries.clear();
+            self.numbers.clear();
+            self.base = Some(base);
+        }
+        self.used.clear();
+        self.used_numbers.clear();
+    }
+
+    fn finish_frame(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        self.entries.retain(|key, _| used.contains(key));
+        let used_numbers = std::mem::take(&mut self.used_numbers);
+        self.numbers.retain(|key, _| used_numbers.contains(key));
+        self.frames = self.frames.wrapping_add(1);
+        if perf_enabled() && self.frames.is_multiple_of(100) {
+            tracing::info!(
+                target: "zpad_perf",
+                hits = self.hits,
+                misses = self.misses,
+                entries = self.entries.len(),
+                number_hits = self.number_hits,
+                number_misses = self.number_misses,
+                "perf phase: editor line cache"
+            );
+            self.hits = 0;
+            self.misses = 0;
+            self.number_hits = 0;
+            self.number_misses = 0;
+        }
+    }
+
+    fn get_line(&mut self, key: u64, build: impl FnOnce() -> LineLayout) -> LineLayout {
+        if let Some(cached) = self.entries.get(&key) {
+            self.used.insert(key);
+            self.hits = self.hits.wrapping_add(1);
+            return cached.clone();
+        }
+        let line = build();
+        self.entries.insert(key, line.clone());
+        self.used.insert(key);
+        self.misses = self.misses.wrapping_add(1);
+        line
+    }
+
+    fn get_number(&mut self, key: u64, build: impl FnOnce() -> ShapedLine) -> ShapedLine {
+        if let Some(cached) = self.numbers.get(&key) {
+            self.used_numbers.insert(key);
+            self.number_hits = self.number_hits.wrapping_add(1);
+            return cached.clone();
+        }
+        let shaped = build();
+        self.numbers.insert(key, shaped.clone());
+        self.used_numbers.insert(key);
+        self.number_misses = self.number_misses.wrapping_add(1);
+        shaped
+    }
+}
+
+/// Whether opt-in performance phase logging is enabled (`ZPAD_PERF=1`).
+fn perf_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZPAD_PERF").is_some())
+}
+
+#[derive(Default)]
+struct EditorPhasePerf {
+    prepaint: std::collections::VecDeque<f32>,
+    paint: std::collections::VecDeque<f32>,
+}
+
+fn record_editor_phase(prepaint: bool, elapsed: std::time::Duration) {
+    if !perf_enabled() {
+        return;
+    }
+    static STATS: std::sync::OnceLock<std::sync::Mutex<EditorPhasePerf>> =
+        std::sync::OnceLock::new();
+    let stats = STATS.get_or_init(|| std::sync::Mutex::new(EditorPhasePerf::default()));
+    let Ok(mut stats) = stats.lock() else {
+        return;
+    };
+    let ms = elapsed.as_secs_f32() * 1000.0;
+    if prepaint {
+        if stats.prepaint.len() >= 256 {
+            stats.prepaint.pop_front();
+        }
+        stats.prepaint.push_back(ms);
+    } else {
+        if stats.paint.len() >= 256 {
+            stats.paint.pop_front();
+        }
+        stats.paint.push_back(ms);
+    }
+    if stats.prepaint.len() + stats.paint.len() < 100 {
+        return;
+    }
+    let percentile = |values: &[f32], fraction: f32| -> f32 {
+        let index = ((values.len() - 1) as f32 * fraction).round() as usize;
+        values[index.min(values.len() - 1)]
+    };
+    for (label, samples) in [
+        ("prepaint", &stats.prepaint),
+        ("paint", &stats.paint),
+    ] {
+        if samples.is_empty() {
+            continue;
+        }
+        let mut values: Vec<f32> = samples.iter().copied().collect();
+        values.sort_by(f32::total_cmp);
+        tracing::info!(
+            target: "zpad_perf",
+            phase = label,
+            samples = values.len(),
+            p50_ms = percentile(&values, 0.50),
+            p95_ms = percentile(&values, 0.95),
+            p99_ms = percentile(&values, 0.99),
+            max_ms = *values.last().unwrap_or(&0.0),
+            "perf phase: editor"
+        );
+    }
+    stats.prepaint.clear();
+    stats.paint.clear();
+}
+
+fn hash_px(hash: &mut impl std::hash::Hasher, value: Pixels) {
+    f32::from(value).to_bits().hash(hash);
+}
+
+fn hash_color(hash: &mut impl std::hash::Hasher, color: Hsla) {
+    color.h.to_bits().hash(hash);
+    color.s.to_bits().hash(hash);
+    color.l.to_bits().hash(hash);
+    color.a.to_bits().hash(hash);
+}
+
+fn hash_opt_color(hash: &mut impl std::hash::Hasher, color: Option<Hsla>) {
+    match color {
+        Some(color) => {
+            true.hash(hash);
+            hash_color(hash, color);
+        }
+        None => false.hash(hash),
+    }
+}
+
+fn hash_token_style(hash: &mut impl std::hash::Hasher, style: &TokenStyle) {
+    hash_opt_color(hash, style.foreground);
+    style.bold.hash(hash);
+    style.italic.hash(hash);
+    style.underline.hash(hash);
+    style.strikethrough.hash(hash);
+    match style.opacity {
+        Some(opacity) => {
+            true.hash(hash);
+            opacity.to_bits().hash(hash);
+        }
+        None => false.hash(hash),
+    }
+}
+
+fn hash_decoration_font(hash: &mut impl std::hash::Hasher, font: &DecorationFont) {
+    font.family.as_ref().map(SharedString::as_ref).hash(hash);
+    match font.size {
+        Some(size) => {
+            true.hash(hash);
+            hash_px(hash, size);
+        }
+        None => false.hash(hash),
+    }
+    match font.weight {
+        Some(weight) => {
+            true.hash(hash);
+            weight.0.to_bits().hash(hash);
+        }
+        None => false.hash(hash),
+    }
+    font.style.hash(hash);
+}
+
+fn hash_injected_text(hash: &mut impl std::hash::Hasher, injected: &InjectedText) {
+    injected.content.hash(hash);
+    hash_token_style(hash, &injected.style);
+    hash_opt_color(hash, injected.background);
+    hash_opt_color(hash, injected.swatch);
+    injected
+        .font_family
+        .as_ref()
+        .map(SharedString::as_ref)
+        .hash(hash);
+    match injected.font_size {
+        Some(size) => {
+            true.hash(hash);
+            hash_px(hash, size);
+        }
+        None => false.hash(hash),
+    }
+    match injected.text_box {
+        Some(text_box) => {
+            true.hash(hash);
+            hash_px(hash, text_box.margin.0);
+            hash_px(hash, text_box.margin.1);
+            hash_px(hash, text_box.padding.0);
+            hash_px(hash, text_box.padding.1);
+            hash_px(hash, text_box.padding_y);
+            hash_px(hash, text_box.corner_radius.0);
+            hash_px(hash, text_box.corner_radius.1);
+        }
+        None => false.hash(hash),
+    }
+    match injected.underline {
+        Some(underline) => {
+            true.hash(hash);
+            hash_color(hash, underline.color);
+            underline.wavy.hash(hash);
+        }
+        None => false.hash(hash),
+    }
+    match &injected.tokens {
+        Some(tokens) => {
+            true.hash(hash);
+            tokens.len().hash(hash);
+            for (range, style) in tokens.iter() {
+                range.start.hash(hash);
+                range.end.hash(hash);
+                hash_token_style(hash, style);
+            }
+        }
+        None => false.hash(hash),
+    }
+    let stops = match injected.cursor_stops {
+        crate::decorations::InjectedTextCursorStops::Both => 0u8,
+        crate::decorations::InjectedTextCursorStops::Right => 1,
+        crate::decorations::InjectedTextCursorStops::Left => 2,
+        crate::decorations::InjectedTextCursorStops::None => 3,
+    };
+    stops.hash(hash);
+    let attached = match &injected.attached_data {
+        Some(data) => {
+            let ptr = data.0.as_ref() as *const (dyn std::any::Any + Send + Sync) as *const () as usize;
+            Some(ptr)
+        }
+        None => None,
+    };
+    attached.hash(hash);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_line_layout_inputs(
+    segment: &RowSegment,
+    row_text: &str,
+    row_highlights: &[(Range<usize>, TokenStyle)],
+    fonts: &[(Range<usize>, DecorationFont)],
+    injections: &[Injection],
+    marked: Option<&(Range<u32>, Option<Range<u32>>, Hsla)>,
+) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    segment.view_line.hash(&mut hash);
+    segment.row.hash(&mut hash);
+    segment.columns.start.hash(&mut hash);
+    segment.columns.end.hash(&mut hash);
+    segment.start_visible_column.hash(&mut hash);
+    segment.indent.hash(&mut hash);
+    segment.is_last_segment.hash(&mut hash);
+    segment.overflow.hash(&mut hash);
+    segment.offsets.start.hash(&mut hash);
+    segment.offsets.end.hash(&mut hash);
+    row_text.hash(&mut hash);
+    row_highlights.len().hash(&mut hash);
+    for (range, style) in row_highlights {
+        range.start.hash(&mut hash);
+        range.end.hash(&mut hash);
+        hash_token_style(&mut hash, style);
+    }
+    fonts.len().hash(&mut hash);
+    for (range, font) in fonts {
+        range.start.hash(&mut hash);
+        range.end.hash(&mut hash);
+        hash_decoration_font(&mut hash, font);
+    }
+    injections.len().hash(&mut hash);
+    for (column, after, injected, decoration) in injections {
+        column.hash(&mut hash);
+        after.hash(&mut hash);
+        hash_injected_text(&mut hash, injected);
+        decoration.map(|id| id.0).hash(&mut hash);
+    }
+    match marked {
+        Some((range, active, color)) => {
+            true.hash(&mut hash);
+            range.start.hash(&mut hash);
+            range.end.hash(&mut hash);
+            match active {
+                Some(active) => {
+                    true.hash(&mut hash);
+                    active.start.hash(&mut hash);
+                    active.end.hash(&mut hash);
+                }
+                None => false.hash(&mut hash),
+            }
+            hash_color(&mut hash, *color);
+        }
+        None => false.hash(&mut hash),
+    }
+    hash.finish()
+}
+
+fn hash_line_number_inputs(label: &str, color: Hsla) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    label.hash(&mut hash);
+    hash_color(&mut hash, color);
+    hash.finish()
 }
 
 /// Monaco `IndentGuidesOverlay.prepareRender`: a guide without a column
@@ -3457,9 +3877,13 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> PrepaintState {
+        let perf_start = perf_enabled().then(std::time::Instant::now);
         let mut state = self
             .editor
             .update(cx, |editor, cx| prepaint_editor(editor, bounds, window, cx));
+        if let Some(start) = perf_start {
+            record_editor_phase(true, start.elapsed());
+        }
         // The editor's own hitbox: the mouse is over the editor itself, not
         // something painted above it (an overflowing widget, a host popup).
         state.hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
@@ -4106,7 +4530,11 @@ impl Element for EditorElement {
             );
         }
         crate::pointer_capture::paint_captured_cursor(state.drag_cursor, window);
+        let perf_start = perf_enabled().then(std::time::Instant::now);
         paint_editor(state, window, cx);
+        if let Some(start) = perf_start {
+            record_editor_phase(false, start.elapsed());
+        }
     }
 }
 
@@ -4664,7 +5092,10 @@ fn prepaint_editor(
     editor.refresh_ghost_text(cx);
     editor.refresh_code_lenses(cx);
     editor.refresh_inline_values(cx);
-    editor.refresh_sticky_model(cx);
+    // Small documents that fit the viewport cannot scroll, so a sticky
+    // model would never be displayed; skip its background symbol scan.
+    let scrollable = lines_height > viewport_height || options.scroll_beyond_last_line;
+    editor.refresh_sticky_model(scrollable, cx);
     editor.refresh_colors(cx);
     editor.refresh_section_headers(cx);
     editor.check_unusual_line_terminators(window, cx);
@@ -4712,6 +5143,18 @@ fn prepaint_editor(
         .iter()
         .flat_map(|range| editor.bracket_colors_in(range.clone(), cx))
         .collect();
+    // Reuse shaped line layouts whose row text, styling, decorations and
+    // metrics are unchanged (cursor moves, window repaints, edits on other
+    // rows). The base key invalidates everything when theme/options/font or
+    // the model changes.
+    editor.line_layout_cache.begin_frame(LineRenderBase {
+        model_id: editor.model().entity_id(),
+        theme: theme.clone(),
+        options: options.clone(),
+        tab_size,
+        metrics: LineMetricsKey::from_metrics(&metrics),
+    });
+    let line_cache = &mut editor.line_layout_cache;
     let mut highlight_ix = 0;
     let mut lines = Vec::with_capacity(segments.len());
     // The widest shaped line (Monaco `_maxLineWidth`), when wrapping at the
@@ -4752,7 +5195,7 @@ fn prepaint_editor(
         };
         let marked_cols = marked
             .as_ref()
-            .filter(|_| !editor.theme.high_contrast)
+            .filter(|_| !theme.high_contrast)
             .and_then(|range| {
                 let active = marked_active.as_ref().and_then(row_columns);
                 row_columns(range).map(|columns| (columns, active, colors.ime_underline))
@@ -4764,7 +5207,7 @@ fn prepaint_editor(
             line_range.clone(),
             &bracket_colors,
             &decoration_points,
-            &editor.options,
+            &options,
             &colors,
         );
         // Monaco's `mtkoverflow`: "Show more (1.9 MB)" where it stops.
@@ -4795,7 +5238,7 @@ fn prepaint_editor(
         };
         // Monaco's `inline-selected-text`: selected text in
         // `editor.selectionForeground`, in high-contrast themes only.
-        let row_highlights = match inline_selected_text_color(&editor.theme) {
+        let row_highlights = match inline_selected_text_color(&theme) {
             Some(foreground) => {
                 let rope = snapshot.rope();
                 let mut selected: Vec<(Range<usize>, TokenStyle)> = selections
@@ -4844,18 +5287,28 @@ fn prepaint_editor(
             }
             None => segment,
         };
-        let line = layout_segment(
-            row_text,
+        let line_key = hash_line_layout_inputs(
             segment,
-            tab_size,
-            &metrics,
-            colors.foreground,
+            row_text,
             &row_highlights,
             &fonts,
             &injections,
-            marked_cols,
-            window,
+            marked_cols.as_ref(),
         );
+        let line = line_cache.get_line(line_key, || {
+            layout_segment(
+                row_text,
+                segment,
+                tab_size,
+                &metrics,
+                colors.foreground,
+                &row_highlights,
+                &fonts,
+                &injections,
+                marked_cols,
+                window,
+            )
+        });
         // Monaco `scrollBeyondLastColumn`, when not wrapping at the
         // viewport.
         if viewport_wrapping {
@@ -6602,6 +7055,7 @@ fn prepaint_editor(
     let mut gutter_numbers = Vec::new();
     if options.line_numbers != LineNumbers::Off {
         let right = bounds.left() + glyph_width + numbers_width;
+        let number_cache = &mut editor.line_layout_cache;
         for line in layout.lines.iter().filter(|line| line.columns.start == 0) {
             let row = line.row;
             // Monaco `LineNumbersOverlay`: only the primary cursor's line is
@@ -6653,14 +7107,18 @@ fn prepaint_editor(
             } else {
                 color
             };
-            let mut shaped = window.text_system().shape_line(
-                label.clone().into(),
-                metrics.font_size,
-                &[run(label.len(), &metrics.number_font, color)],
-                None,
-            );
-            // Monaco's margin has the editor's letter spacing too.
-            space_letters(&mut shaped, metrics.letter_spacing);
+            let number_key = hash_line_number_inputs(&label, color);
+            let shaped = number_cache.get_number(number_key, || {
+                let mut shaped = window.text_system().shape_line(
+                    label.clone().into(),
+                    metrics.font_size,
+                    &[run(label.len(), &metrics.number_font, color)],
+                    None,
+                );
+                // Monaco's margin has the editor's letter spacing too.
+                space_letters(&mut shaped, metrics.letter_spacing);
+                shaped
+            });
             // Right-aligned, but for the relative mode's current line
             // (`.relative-current-line-number`).
             let x = if options.line_numbers == LineNumbers::Relative && is_active {
@@ -6673,6 +7131,7 @@ fn prepaint_editor(
             layout.line_number_labels.push((row, label));
         }
     }
+    editor.line_layout_cache.finish_frame();
 
     // Embedded views; their elements are built after this update returns so
     // host views may read the editor while rendering.

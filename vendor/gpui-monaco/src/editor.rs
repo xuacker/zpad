@@ -724,6 +724,8 @@ pub struct CodeEditor {
     pub(crate) layout: Option<EditorLayout>,
     /// The syntax highlights the last frame read.
     pub(crate) highlight_query_cache: crate::element::HighlightQueryCache,
+    /// Per-row shaped line and line-number reuse across frames.
+    pub(crate) line_layout_cache: crate::element::LineLayoutCache,
     #[doc(hidden)]
     /// Shared with in-flight background work (the minimap) and the frame
     /// being painted, so changes go through `Arc::make_mut`.
@@ -1173,6 +1175,7 @@ impl CodeEditor {
             scroll_left: px(0.),
             layout: None,
             highlight_query_cache: Default::default(),
+            line_layout_cache: Default::default(),
             autoscroll_requested: false,
             autoscroll_from_mouse: false,
             autoscroll_minimal: false,

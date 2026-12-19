@@ -557,6 +557,9 @@ version = "1"
 [dependencies.similar]
 version = "2"
 
+[dependencies.tracing]
+version = "0.1"
+
 [dependencies.unicode-segmentation]
 version = "1.12"
 

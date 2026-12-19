@@ -146,10 +146,17 @@ fn classify_input_key(key: &gpui::Keystroke) -> Option<InputKind> {
 /// frame boundary. Disabled unless `ZPAD_PERF` is set in the environment.
 struct UiPerf {
     enabled: bool,
-    pending: Vec<(Instant, InputKind)>,
-    samples: VecDeque<(InputKind, f32)>,
+    pending: Vec<PerfSample>,
+    /// (kind, total input -> frame-start ms, state-update ms when observed).
+    samples: VecDeque<(InputKind, f32, Option<f32>)>,
     frame_scheduled: bool,
     shell_renders: u64,
+}
+
+struct PerfSample {
+    at: Instant,
+    kind: InputKind,
+    state_updated: Option<Instant>,
 }
 
 impl UiPerf {
@@ -168,26 +175,49 @@ impl UiPerf {
             return;
         }
         if self.pending.len() < 64 {
-            self.pending.push((Instant::now(), kind));
+            self.pending.push(PerfSample {
+                at: Instant::now(),
+                kind,
+                state_updated: None,
+            });
         }
     }
 
-    fn take_pending(&mut self) -> Vec<(Instant, InputKind)> {
+    /// Marks the newest input sample as handled through editor/document
+    /// state update, before GPUI waits for and draws the next frame.
+    fn mark_state_updated(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(sample) = self
+            .pending
+            .iter_mut()
+            .rev()
+            .find(|sample| sample.state_updated.is_none())
+        {
+            sample.state_updated = Some(Instant::now());
+        }
+    }
+
+    fn take_pending(&mut self) -> Vec<PerfSample> {
         if !self.enabled {
             return Vec::new();
         }
         std::mem::take(&mut self.pending)
     }
 
-    fn record_batch(&mut self, batch: Vec<(Instant, InputKind)>) {
+    fn record_batch(&mut self, batch: Vec<PerfSample>) {
         if batch.is_empty() {
             return;
         }
         let now = Instant::now();
         let before = self.samples.len();
-        for (at, kind) in batch {
-            let ms = now.duration_since(at).as_secs_f32() * 1000.0;
-            self.samples.push_back((kind, ms));
+        for sample in batch {
+            let total_ms = now.duration_since(sample.at).as_secs_f32() * 1000.0;
+            let state_ms = sample
+                .state_updated
+                .map(|updated| updated.duration_since(sample.at).as_secs_f32() * 1000.0);
+            self.samples.push_back((sample.kind, total_ms, state_ms));
         }
         self.finish_samples(before);
     }
@@ -197,7 +227,7 @@ impl UiPerf {
             return;
         }
         let before = self.samples.len();
-        self.samples.push_back((kind, ms));
+        self.samples.push_back((kind, ms, None));
         self.finish_samples(before);
     }
 
@@ -215,6 +245,10 @@ impl UiPerf {
         if self.samples.is_empty() {
             return;
         }
+        let percentile = |values: &[f32], fraction: f32| -> f32 {
+            let index = ((values.len() - 1) as f32 * fraction).round() as usize;
+            values[index.min(values.len() - 1)]
+        };
         for kind in [
             InputKind::Typing,
             InputKind::Cursor,
@@ -224,26 +258,41 @@ impl UiPerf {
             let mut values: Vec<f32> = self
                 .samples
                 .iter()
-                .filter(|(sample_kind, _)| *sample_kind == kind)
-                .map(|(_, ms)| *ms)
+                .filter(|(sample_kind, _, _)| *sample_kind == kind)
+                .map(|(_, ms, _)| *ms)
                 .collect();
             if values.is_empty() {
                 continue;
             }
             values.sort_by(f32::total_cmp);
-            let p = |fraction: f32| {
-                let index = ((values.len() - 1) as f32 * fraction).round() as usize;
-                values[index.min(values.len() - 1)]
-            };
             tracing::info!(
                 kind = kind.label(),
                 samples = values.len(),
-                p50_ms = p(0.50),
-                p95_ms = p(0.95),
-                p99_ms = p(0.99),
+                p50_ms = percentile(&values, 0.50),
+                p95_ms = percentile(&values, 0.95),
+                p99_ms = percentile(&values, 0.99),
                 max_ms = *values.last().unwrap_or(&0.0),
                 shell_renders = self.shell_renders,
                 "input latency"
+            );
+            let mut states: Vec<f32> = self
+                .samples
+                .iter()
+                .filter(|(sample_kind, _, state)| *sample_kind == kind && state.is_some())
+                .filter_map(|(_, _, state)| *state)
+                .collect();
+            if states.is_empty() {
+                continue;
+            }
+            states.sort_by(f32::total_cmp);
+            tracing::info!(
+                kind = kind.label(),
+                samples = states.len(),
+                p50_ms = percentile(&states, 0.50),
+                p95_ms = percentile(&states, 0.95),
+                p99_ms = percentile(&states, 0.99),
+                max_ms = *states.last().unwrap_or(&0.0),
+                "input state update"
             );
         }
     }
@@ -734,6 +783,10 @@ fn editor_options_for_language(
         } else {
             QuickSuggestions::OFF
         },
+        // Wait for a typing pause before opening word suggestions so fast
+        // typing never spends frames maintaining a popup it will replace.
+        // Ctrl+Space still requests suggestions immediately.
+        quick_suggestions_delay: std::time::Duration::from_millis(120),
         tab_completion: if settings.tab_completion {
             TabCompletion::On
         } else {
@@ -1302,7 +1355,7 @@ const MARKDOWN_VIRTUALIZE_BLOCKS: usize = 48;
 /// Files up to this size may be decoded synchronously during window creation
 /// so the first presented frame already contains the initial document. Larger
 /// files stay on the background open executor.
-const STARTUP_SYNC_OPEN_LIMIT: u64 = 256 << 10;
+const SMALL_SYNC_OPEN_LIMIT: u64 = 256 << 10;
 const STARTUP_SYNC_OPEN_MAX: u8 = 2;
 
 const OVERRIDE_LANGUAGES: &[(&str, &str)] = &[
@@ -6129,6 +6182,10 @@ struct ZPad {
     perf_open_started: HashMap<u64, Instant>,
     /// Coalesces session snapshots triggered by rapid tab switches/opens.
     session_save_gen: u64,
+    session_save_scheduled: bool,
+    /// Selection count last reflected in the status text, so cursor-only
+    /// moves can update Ln/Col without hashing/rebuilding the status string.
+    status_selected_count: Option<usize>,
     /// Least-recent document statistics computation for the open panel.
     stats_cache: Option<StatsCache>,
     stats_pending: Option<(u64, usize)>,
@@ -6571,6 +6628,8 @@ impl ZPad {
             perf: UiPerf::new(),
             perf_open_started: HashMap::new(),
             session_save_gen: 0,
+            session_save_scheduled: false,
+            status_selected_count: None,
             stats_cache: None,
             stats_pending: None,
             stats_generation: 0,
@@ -6762,20 +6821,50 @@ impl ZPad {
     }
 
     /// Coalesces session snapshots triggered by tab activation/open clicks.
+    /// A single trailing-edge timer replaces one spawned task per event.
     fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
         self.session_save_gen = self.session_save_gen.wrapping_add(1);
-        let generation = self.session_save_gen;
+        if self.session_save_scheduled {
+            return;
+        }
+        self.session_save_scheduled = true;
+        let mut generation = self.session_save_gen;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.session_save_gen == generation {
-                    this.save_session(cx);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let keep_waiting = this
+                    .update(cx, |this, cx| {
+                        if this.session_save_gen == generation {
+                            this.session_save_scheduled = false;
+                            this.save_session(cx);
+                            false
+                        } else {
+                            generation = this.session_save_gen;
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
                 }
-            });
+            }
         })
         .detach();
+    }
+
+    fn active_selected_count(&self, cx: &App) -> usize {
+        self.active_editor()
+            .map(|editor| {
+                editor
+                    .read(cx)
+                    .selections()
+                    .iter()
+                    .filter(|selection| !selection.is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Updates the status bar's cursor/selection text directly from editor
@@ -6785,6 +6874,8 @@ impl ZPad {
             return;
         }
         let cursor = self.active_cursor_position(cx);
+        let selected = self.active_selected_count(cx);
+        self.status_selected_count = Some(selected);
         let status = if !self.status.is_empty() {
             self.status.clone()
         } else if let Some(notice) = self.session_notice.clone() {
@@ -6804,6 +6895,28 @@ impl ZPad {
                 changed = true;
             }
             if changed {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Selection/cursor events take a cursor-only fast path when the status
+    /// text (which only shows the count of non-empty selections) is unchanged.
+    fn refresh_status_bar_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+            return;
+        }
+        let cursor = self.active_cursor_position(cx);
+        let selected = self.active_selected_count(cx);
+        let status_changed = self.block_mode || self.status_selected_count != Some(selected);
+        if status_changed {
+            self.refresh_status_bar_from_editor(cx);
+            return;
+        }
+        let view = self.status_bar_view.clone();
+        view.update(cx, |view, cx| {
+            if view.props.active_cursor != cursor {
+                view.props.active_cursor = cursor;
                 cx.notify();
             }
         });
@@ -7503,6 +7616,7 @@ impl ZPad {
                         // pipeline instead of spawning a timer per keystroke.
                         this.schedule_edit_pipeline(index, cx);
                     }
+                    this.perf.mark_state_updated();
                 } else if matches!(event, TextModelEvent::LanguageChanged { .. }) {
                     // A manually chosen language has a different grammar and
                     // therefore a different set of Function List symbols.
@@ -9376,13 +9490,18 @@ impl ZPad {
         let generation = pending.generation;
         let cancel = pending.cancel.clone();
         let doc_id = self.docs[doc_index].id;
-        let sync_small = self.startup_gate
+        let small_local =
+            std::fs::metadata(&path).is_ok_and(|meta| small_file_sync_eligible(&meta, force_large));
+        let startup_sync = self.startup_gate
             && !draftless
-            && !force_large
+            && small_local
             && !self.first_frame_logged
-            && self.startup_sync_opens < STARTUP_SYNC_OPEN_MAX
-            && std::fs::metadata(&path)
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= STARTUP_SYNC_OPEN_LIMIT);
+            && self.startup_sync_opens < STARTUP_SYNC_OPEN_MAX;
+        // After startup, local small files are read/decoded/installed in the
+        // same UI turn: no placeholder frame and no worker round trip. Larger,
+        // special or slow files still take the asynchronous lanes.
+        let interactive_sync = !self.startup_gate && small_local;
+        let sync_small = startup_sync || interactive_sync;
         if self.startup_gate && !draftless && !sync_small {
             // Let the window reach its first presented frame before decoding
             // large files or background tabs; tiny initial files are decoded
@@ -9415,7 +9534,9 @@ impl ZPad {
             force_large,
         };
         if sync_small {
-            self.startup_sync_opens = self.startup_sync_opens.wrapping_add(1);
+            if startup_sync {
+                self.startup_sync_opens = self.startup_sync_opens.wrapping_add(1);
+            }
             let outcome = open_worker(job);
             self.finish_open(doc_id, generation, outcome, window, cx);
             return;
@@ -9625,7 +9746,7 @@ impl ZPad {
         } else {
             self.status.clear();
         }
-        self.save_session(cx);
+        self.schedule_session_save(cx);
         if disk_size > 1 << 20 {
             trim_allocator();
         }
@@ -12507,6 +12628,7 @@ impl ZPad {
                     if !suppressed {
                         this.schedule_edit_pipeline(index, cx);
                     }
+                    this.perf.mark_state_updated();
                 } else if matches!(event, TextModelEvent::LanguageChanged { .. }) {
                     let index = slot.get();
                     if index < this.docs.len() {
@@ -17511,14 +17633,15 @@ impl ZPad {
                     };
                     cx.notify();
                 } else if matches!(event, CodeEditorEvent::SelectionsChanged(_)) {
-                    // Keep Ln/Col, selection and block size live without
-                    // rebuilding the rest of the shell on every cursor move.
+                    // Keep Ln/Col and selection count live without rebuilding
+                    // the shell or re-hashing the full status on plain moves.
                     let active_editor = this
                         .active_editor()
                         .is_some_and(|active| active.entity_id() == editor.entity_id());
                     if active_editor {
-                        this.refresh_status_bar_from_editor(cx);
+                        this.refresh_status_bar_selection(cx);
                     }
+                    this.perf.mark_state_updated();
                 }
             },
         )
@@ -27300,6 +27423,7 @@ impl Render for ZPad {
         {
             let status_bar_width = f32::from(window.viewport_size().width);
             let active_cursor = self.active_cursor_position(cx);
+            self.status_selected_count = Some(self.active_selected_count(cx));
             let active_path = self.active_doc().map(|doc| {
                 doc.path
                     .as_ref()
@@ -29837,6 +29961,12 @@ fn scan_documents_stream(
     }
     sink.truncated = truncated;
     sink.flush(true, false, None, true);
+}
+
+/// Whether local metadata allows decoding a file synchronously on the UI
+/// thread. Kept small and conservative so a slow or huge file never blocks.
+fn small_file_sync_eligible(meta: &std::fs::Metadata, force_large: bool) -> bool {
+    !force_large && meta.is_file() && meta.len() <= SMALL_SYNC_OPEN_LIMIT
 }
 
 /// Scans snapshots off the UI thread. Matches are grouped by document, with
@@ -41717,6 +41847,10 @@ mod tests {
         ));
         assert!(matches!(options.tab_completion, TabCompletion::On));
         assert!(options.quick_suggestions.is_all_on());
+        assert_eq!(
+            options.quick_suggestions_delay,
+            std::time::Duration::from_millis(120)
+        );
         assert!(matches!(
             options.multi_cursor_modifier,
             MultiCursorModifier::CtrlCmd
@@ -42741,6 +42875,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn small_file_sync_eligibility_is_bounded_and_safe() {
+        let dir = scratch_dir("sync-open-limit");
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hello").unwrap();
+        let small_meta = std::fs::metadata(&small).unwrap();
+        assert!(small_file_sync_eligible(&small_meta, false));
+        assert!(!small_file_sync_eligible(&small_meta, true));
+
+        let limit = dir.join("limit.txt");
+        let f = std::fs::File::create(&limit).unwrap();
+        f.set_len(SMALL_SYNC_OPEN_LIMIT).unwrap();
+        let limit_meta = std::fs::metadata(&limit).unwrap();
+        assert!(small_file_sync_eligible(&limit_meta, false));
+
+        let over = dir.join("over.txt");
+        let f = std::fs::File::create(&over).unwrap();
+        f.set_len(SMALL_SYNC_OPEN_LIMIT + 1).unwrap();
+        let over_meta = std::fs::metadata(&over).unwrap();
+        assert!(!small_file_sync_eligible(&over_meta, false));
+
+        let dir_meta = std::fs::metadata(&dir).unwrap();
+        assert!(!small_file_sync_eligible(&dir_meta, false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

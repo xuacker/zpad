@@ -355,3 +355,68 @@ their 1 s / 1.2 s timers, spawned only from the idle pipeline rather than on
 every keystroke.
 
 
+
+## Small-file interaction optimization pass
+
+The next pass targets the open, typing and cursor-move paths without adding
+background processes or LSP:
+
+- Local files up to 256 KiB now take a synchronous open fast path after
+  startup too: decoding and installing the model happen in the same UI turn,
+  with no placeholder frame and no worker round trip. Larger files, encoding
+  transcodes and huge/binary paths keep the asynchronous lanes.
+- Session snapshots from opens/tab switches use one coalesced trailing-edge
+  timer (150 ms) instead of spawning one task per event; `finish_text` uses
+  the same debounced path.
+- Plain cursor/selection changes update only `StatusBarView::active_cursor`.
+  The full active-status string is rebuilt only when the non-empty selection
+  count or block mode changes, removing status-key hashing and string
+  allocation from ordinary arrow-key moves.
+- `gpui-monaco` reuses shaped `LineLayout`s per visible row across frames.
+  The cache key covers the row text/segment, final highlight and decoration
+  styles, injected text, IME composition, font metrics, theme and editor
+  options; only rows whose inputs changed are shaped again. Gutter line
+  numbers use the same per-row cache. Entries are retained only for the rows
+  drawn in the current frame, so memory stays bounded to the viewport.
+- Automatic word suggestions wait for a 120 ms typing pause (`Ctrl+Space`
+  still requests immediately), and sticky-scroll symbol scans are skipped
+  when the document fits the viewport and cannot scroll.
+- `ZPAD_PERF=1` now also reports:
+  - `input state update` — key receipt to editor/document state update
+  - `perf phase: editor` — `EditorElement` prepaint and paint duration
+  - `perf phase: editor line cache` — shaped-line and line-number cache hits
+    and misses
+
+Run the repeatable Xvfb benchmark with:
+
+```sh
+scripts/bench-small-file.sh
+# compare another binary, e.g. the previous installed build:
+ZPAD_BIN=/usr/bin/zpad scripts/bench-small-file.sh
+```
+
+Representative release results on the 80-line Rust fixture (Xvfb 1600×1000,
+software Vulkan; two runs of the old 0.6.10 binary and the optimized binary):
+
+| Metric | Previous 0.6.10 | Optimized |
+| --- | --- | --- |
+| `perf phase: open` | 0.60–8.62 ms (cold open spike) | **0.33–0.78 ms** |
+| Editor prepaint p50 / p95 | not instrumented | **0.32–0.51 / 0.59–1.12 ms** |
+| Editor paint p50 / p95 | not instrumented | **0.16–0.20 / 0.37–0.47 ms** |
+| Line-layout cache | none | **~99% hits** (2865 hits / 35 misses per 100 frames) |
+| Line-number cache | none | **~99.9% hits** (2898 hits / 2 misses) |
+| Input state update (typing p50) | not segmented | **0.19–0.20 ms** |
+| Input state update (cursor p50) | not segmented | **0.21–0.25 ms** |
+| Typing latency p50 / p95 | 12.6–14.0 / 20.3–20.5 ms | 12.2–13.8 / 19.3–20.4 ms |
+| Cursor latency p50 / p95 | 3.4–5.9 / 18.3–18.5 ms | 3.6–4.7 / 17.5–18.0 ms |
+| `ZPad::render` frame time p50 / p95 | 0.048–0.050 / 0.073–0.074 ms | 0.049–0.051 / 0.073–0.074 ms |
+
+The Xvfb input-latency figures are dominated by frame pacing and llvmpipe
+software rasterization, not Rust-side work: the state update is ~0.2 ms and
+editor prepaint + paint together are under 1 ms, while the full key →
+next-frame probe is ~12 ms (typing) and ~4 ms (cursor). On hardware GPU the
+Rust-side savings reduce CPU and battery cost and remove the cold open
+spike; the same frame-pacing floor applies to the old binary. Note that
+`shell_renders` still increments per input frame because GPUI marks ancestor
+views dirty when a child view notifies; the shell render callback itself is
+only ~0.05 ms and cached chrome/editor rows avoid child rebuild costs.

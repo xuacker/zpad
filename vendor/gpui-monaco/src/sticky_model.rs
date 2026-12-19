@@ -384,9 +384,9 @@ impl CodeEditor {
     /// Recomputes the model when the text or the providers changed: right
     /// away the first time, after Monaco's delay otherwise. Called before
     /// painting.
-    pub(crate) fn refresh_sticky_model(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_sticky_model(&mut self, scrollable: bool, cx: &mut Context<Self>) {
         let options = &self.options.sticky_scroll;
-        if !options.enabled || self.options.single_line {
+        if !options.enabled || self.options.single_line || !scrollable {
             if self.sticky.key.is_some() || self.sticky.focused.is_some() {
                 self.sticky = StickyModelState::default();
             }
