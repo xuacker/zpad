@@ -547,6 +547,7 @@ impl CodeEditor {
     pub(crate) fn after_fold_change(&mut self, cx: &mut Context<Self>) {
         self.move_cursors_out_of_folds();
         self.cursors_changed(false, cx);
+        cx.emit(CodeEditorEvent::FoldingChanged);
     }
 
     /// [`Self::after_fold_change`] for a folding command: then the primary
@@ -597,15 +598,14 @@ impl CodeEditor {
         let line_count = rope.line_count();
         let regions = self
             .folds
-            .memento()
-            .into_iter()
-            .filter(|r| r.start < r.end && r.end < line_count)
-            .map(|r| FoldingRegionState {
-                start_row: r.start,
-                end_row: r.end,
-                is_collapsed: r.collapsed,
-                manual: r.source == FoldSource::UserDefined,
-                checksum: Some(lines_checksum(rope, r.start, r.end)),
+            .memento_ranges()
+            .filter(|(r, _)| r.start_row < r.end_row && r.end_row < line_count)
+            .map(|(r, collapsed)| FoldingRegionState {
+                start_row: r.start_row,
+                end_row: r.end_row,
+                is_collapsed: collapsed,
+                manual: r.manual,
+                checksum: Some(lines_checksum(rope, r.start_row, r.end_row)),
             })
             .collect();
         FoldingViewState {
@@ -767,12 +767,27 @@ impl CodeEditor {
 /// Monaco `FoldingModel._getLinesChecksum`: `hash` of the region's second
 /// and last lines, modulo 1,000,000.
 fn lines_checksum(rope: &text::Rope, start_row: u32, end_row: u32) -> i32 {
-    let text = rope.line(start_row + 1) + &rope.line(end_row);
-    string_hash(&text) % 1_000_000
+    // Hash the two line slices directly (`rope.line` would allocate two
+    // Strings); the result matches `string_hash(first + second)`.
+    let step = |hash: i32, unit: u16| {
+        hash.wrapping_shl(5)
+            .wrapping_sub(hash)
+            .wrapping_add(i32::from(unit))
+    };
+    let mut hash = 149_417i32;
+    for row in [start_row + 1, end_row] {
+        for chunk in rope.chunks_in_range(rope.line_range(row)) {
+            for unit in chunk.encode_utf16() {
+                hash = step(hash, unit);
+            }
+        }
+    }
+    hash % 1_000_000
 }
 
 /// Monaco `stringHash(s, 0)` (`base/common/hash.ts`): `hash * 31 + code
 /// unit` over UTF-16, in 32-bit integers.
+#[cfg(test)]
 fn string_hash(s: &str) -> i32 {
     let step = |hash: i32, value: i32| hash.wrapping_shl(5).wrapping_sub(hash).wrapping_add(value);
     s.encode_utf16()
@@ -795,5 +810,20 @@ mod tests {
             expected = expected.wrapping_mul(31).wrapping_add(120);
         }
         assert_eq!(string_hash(&long), expected);
+    }
+
+    #[test]
+    fn lines_checksum_matches_hash_of_the_two_lines() {
+        let rope = text::Rope::from("a\nhello 中文\nend line\n");
+        assert_eq!(
+            lines_checksum(&rope, 0, 2),
+            string_hash("hello 中文end line") % 1_000_000
+        );
+        let long = format!("x\n{}\n{}\n", "中".repeat(3000), "y".repeat(5000));
+        let rope = text::Rope::from(long.as_str());
+        assert_eq!(
+            lines_checksum(&rope, 0, 2),
+            string_hash(&format!("{}{}", "中".repeat(3000), "y".repeat(5000))) % 1_000_000
+        );
     }
 }

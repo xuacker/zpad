@@ -88,6 +88,77 @@ fn folding_hides_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn folding_commands_and_view_state_round_trip(cx: &mut TestAppContext) {
+    let (editor, cx) = setup(
+        "fn a() {\n    if true {\n        one\n    }\n    two\n}\nafter",
+        cx,
+    );
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.trigger("editor.foldAll", window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    let folded = editor.read_with(cx, |editor, cx| editor.collapsed_folds(cx));
+    assert!(!folded.is_empty(), "foldAll collapsed no rows");
+
+    let state = editor.read_with(cx, |editor, cx| editor.save_folding_view_state(cx));
+    assert!(!state.regions.is_empty());
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.trigger("editor.unfoldAll", window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert!(
+        editor
+            .read_with(cx, |editor, cx| editor.collapsed_folds(cx))
+            .is_empty()
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.restore_folding_view_state(&state, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, cx| editor.collapsed_folds(cx)),
+        folded
+    );
+
+    // Fold levels exclude the region around the cursor, so place it on the
+    // last line (outside the top-level function) before folding level 1.
+    editor.update(cx, |editor, cx| {
+        editor.set_selections(&[Selection::collapsed(PointUtf16::new(6, 0))], cx);
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        editor.trigger("editor.unfoldAll", window, cx).unwrap();
+        editor.trigger("editor.foldLevel1", window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert!(
+        !editor
+            .read_with(cx, |editor, cx| editor.collapsed_folds(cx))
+            .is_empty()
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.set_selections(
+            &[Selection::new(PointUtf16::new(2, 0), PointUtf16::new(4, 1))],
+            cx,
+        );
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        editor.trigger("editor.unfoldAll", window, cx).unwrap();
+        editor
+            .trigger("editor.createFoldingRangeFromSelection", window, cx)
+            .unwrap();
+    });
+    cx.run_until_parked();
+    let manual = editor.read_with(cx, |editor, cx| editor.save_folding_view_state(cx));
+    assert!(manual.regions.iter().any(|region| region.manual));
+}
+
+#[gpui::test]
 fn ime_composition_commits(cx: &mut TestAppContext) {
     let (editor, cx) = setup("ab\nab", cx);
     editor.update(cx, |editor, cx| {

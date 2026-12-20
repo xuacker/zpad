@@ -115,7 +115,43 @@ pub struct TabState {
     pub draft: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    /// Collapsed and manual folding regions (Monaco `FoldingStateMemento`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folds: Option<FoldingState>,
 }
+
+/// Persisted folded/manual regions for one tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingState {
+    #[serde(default)]
+    pub line_count: u32,
+    #[serde(default)]
+    pub folded_imports: bool,
+    #[serde(default)]
+    pub regions: Vec<FoldingRegionState>,
+}
+
+/// One persisted folding region (Monaco `ILineMemento`). `checksum` is the
+/// engine's hash of the region's second and last lines; a mismatch after an
+/// edit makes restore skip the stale region.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldingRegionState {
+    #[serde(default)]
+    pub start_row: u32,
+    #[serde(default)]
+    pub end_row: u32,
+    #[serde(default)]
+    pub is_collapsed: bool,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub checksum: Option<i32>,
+}
+
+/// Keep session folding data bounded like `foldingMaximumRegions`.
+pub const MAX_FOLD_REGIONS: usize = 5000;
 
 impl Default for Session {
     fn default() -> Self {
@@ -262,6 +298,19 @@ impl Session {
     }
 
     fn normalize_pane(pane: &mut PaneState) {
+        for tab in &mut pane.tabs {
+            if let Some(folds) = tab.folds.as_mut() {
+                folds
+                    .regions
+                    .retain(|region| region.start_row < region.end_row);
+                if folds.regions.len() > MAX_FOLD_REGIONS {
+                    folds.regions.truncate(MAX_FOLD_REGIONS);
+                }
+                if folds.regions.is_empty() && !folds.folded_imports {
+                    tab.folds = None;
+                }
+            }
+        }
         if pane.tabs.is_empty() {
             pane.active = -1;
         } else if pane.active < 0 || pane.active as usize >= pane.tabs.len() {
@@ -478,5 +527,108 @@ mod tests {
         let session = load(dir.path());
         assert!(session.left.tabs.is_empty());
         assert!(dir.path().join("session.json.bak").exists());
+    }
+    #[test]
+    fn folding_state_round_trips_and_normalizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folds = FoldingState {
+            line_count: 42,
+            folded_imports: false,
+            regions: vec![
+                FoldingRegionState {
+                    start_row: 1,
+                    end_row: 8,
+                    is_collapsed: true,
+                    manual: false,
+                    checksum: Some(-12345),
+                },
+                FoldingRegionState {
+                    start_row: 4,
+                    end_row: 4,
+                    is_collapsed: true,
+                    manual: true,
+                    checksum: None,
+                },
+                FoldingRegionState {
+                    start_row: 10,
+                    end_row: 12,
+                    is_collapsed: false,
+                    manual: true,
+                    checksum: Some(7),
+                },
+            ],
+        };
+        let session = Session {
+            left: PaneState {
+                tabs: vec![TabState {
+                    path: Some("/tmp/a.rs".into()),
+                    folds: Some(folds.clone()),
+                    ..Default::default()
+                }],
+                active: 0,
+            },
+            ..Session::default()
+        };
+        save(dir.path(), &session).unwrap();
+        let loaded = load(dir.path());
+        let saved = loaded.left.tabs[0].folds.as_ref().expect("folds restored");
+        assert_eq!(saved.line_count, 42);
+        assert_eq!(saved.regions.len(), 2, "single-line region pruned");
+        assert_eq!(saved.regions[0].start_row, 1);
+        assert_eq!(saved.regions[0].end_row, 8);
+        assert!(saved.regions[0].is_collapsed);
+        assert_eq!(saved.regions[0].checksum, Some(-12345));
+        assert!(saved.regions[1].manual);
+
+        // Empty folds are omitted from the persisted session.
+        let mut empty = folds.clone();
+        empty.regions.clear();
+        let mut pane = PaneState {
+            tabs: vec![TabState {
+                folds: Some(empty),
+                ..Default::default()
+            }],
+            active: 0,
+        };
+        Session::normalize_pane(&mut pane);
+        assert!(pane.tabs[0].folds.is_none());
+
+        // Huge region lists are capped.
+        let mut big = folds;
+        big.regions = (0..MAX_FOLD_REGIONS + 10)
+            .map(|i| FoldingRegionState {
+                start_row: i as u32 * 2,
+                end_row: i as u32 * 2 + 1,
+                is_collapsed: true,
+                manual: false,
+                checksum: None,
+            })
+            .collect();
+        let mut pane = PaneState {
+            tabs: vec![TabState {
+                folds: Some(big),
+                ..Default::default()
+            }],
+            active: 0,
+        };
+        Session::normalize_pane(&mut pane);
+        assert_eq!(
+            pane.tabs[0].folds.as_ref().unwrap().regions.len(),
+            MAX_FOLD_REGIONS
+        );
+    }
+
+    #[test]
+    fn legacy_tabs_without_folds_load() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            path(dir.path()),
+            br#"{"left":{"tabs":[{"path":"/tmp/a.txt","scrollY":4.0}],"active":0}}"#,
+        )
+        .unwrap();
+        let session = load(dir.path());
+        assert_eq!(session.left.tabs.len(), 1);
+        assert!(session.left.tabs[0].folds.is_none());
+        assert_eq!(session.left.tabs[0].scroll_y, 4.0);
     }
 }

@@ -1075,12 +1075,23 @@ impl FoldState {
     /// Returns whether any row changed.
     pub fn sync(&mut self, buffer: &text::Buffer) -> bool {
         let version = buffer.version();
-        let Some((old_version, old_rope)) = self.tracked.take() else {
-            self.tracked = Some((version, buffer.rope().clone()));
+        // The edit path calls sync twice (model event, then view sync); the
+        // second call sees the tracked version and does no work.
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|(tracked, _)| *tracked == version)
+        {
+            return false;
+        }
+        let old = self.tracked.replace((version, buffer.rope().clone()));
+        if self.ranges.is_empty() && self.hidden_rows.is_empty() {
+            return false;
+        }
+        let Some((old_version, old_rope)) = old else {
             return false;
         };
-        self.tracked = Some((version, buffer.rope().clone()));
-        if old_version == version || (self.ranges.is_empty() && self.hidden_rows.is_empty()) {
+        if old_version == version {
             return false;
         }
         let edits = point_edits(&old_rope, buffer.rope(), &buffer.edits_since(old_version));
@@ -1583,6 +1594,38 @@ impl FoldState {
     pub fn range_starting_at(&self, row: u32) -> Option<&FoldRange> {
         let ix = self.ranges.partition_point(|range| range.start_row < row);
         self.ranges.get(ix).filter(|range| range.start_row == row)
+    }
+
+    /// The fold range starting at `row` and whether it is collapsed, from
+    /// one binary search. Used by the per-frame gutter and sticky-scroll
+    /// render passes.
+    pub fn range_state_at(&self, row: u32) -> Option<(&FoldRange, bool)> {
+        let ix = self.ranges.partition_point(|range| range.start_row < row);
+        self.ranges
+            .get(ix)
+            .filter(|range| range.start_row == row)
+            .map(|range| (range, self.collapsed[ix]))
+    }
+
+    /// Collapsed regions as `(start_row, end_row)`, without allocating a
+    /// `Vec` like [`Self::collapsed_rows`].
+    pub fn collapsed_ranges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.ranges
+            .iter()
+            .zip(&self.collapsed)
+            .filter(|(_, collapsed)| **collapsed)
+            .map(|(range, _)| (range.start_row, range.end_row))
+    }
+
+    /// The regions [`Self::memento`] saves: collapsed regions and those not
+    /// from the provider, with their collapsed flag. Borrows the state
+    /// instead of cloning every region.
+    pub fn memento_ranges(&self) -> impl Iterator<Item = (&FoldRange, bool)> + '_ {
+        self.ranges
+            .iter()
+            .zip(&self.collapsed)
+            .filter(|(range, collapsed)| **collapsed || !range.is_provided())
+            .map(|(range, collapsed)| (range, *collapsed))
     }
 
     /// Expands every collapsed region. Returns whether the hidden rows

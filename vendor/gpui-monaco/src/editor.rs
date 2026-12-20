@@ -153,6 +153,10 @@ pub enum CodeEditorEvent {
     /// [`CodeEditor::allows_variable_fonts`]. Only the decorations this
     /// editor shows are listed.
     FontChanged(Arc<[FontChange]>),
+    /// The editor's folded/manual folding state changed (fold commands, a
+    /// gutter/`⋯` click, or ranges recomputed under edits). Hosts use this
+    /// to schedule persisting the view's folding state.
+    FoldingChanged,
     /// Files or other data were dropped on the text (Monaco
     /// `onDropIntoEditor`), with the `drop_into_editor` option on, before
     /// the drop providers run.
@@ -1534,6 +1538,24 @@ impl CodeEditor {
         );
         self.emit_scroll_changed(cx);
         cx.notify();
+    }
+
+    /// Captures only the folded/manual regions for session persistence
+    /// (Monaco `FoldingController.saveViewState`).
+    pub fn save_folding_view_state(&self, cx: &App) -> FoldingViewState {
+        self.save_folding_state(cx)
+    }
+
+    /// Restores the folded/manual regions captured by
+    /// [`CodeEditor::save_folding_view_state`] without changing the cursor or
+    /// scroll position. Regions whose headers/last lines changed since saving
+    /// are skipped via their checksums.
+    pub fn restore_folding_view_state(
+        &mut self,
+        state: &FoldingViewState,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_folding_state(state, cx);
     }
 
     /// The editor options, as set (Monaco `getRawOptions`); the editor uses
@@ -5476,10 +5498,18 @@ impl CodeEditor {
             let rope = snapshot.rope().clone();
             let provided =
                 collect_provided_folding_ranges(providers, snapshot.rope().line_count()).await;
+            let perf_start = crate::element::perf_enabled().then(std::time::Instant::now);
             let ranges = cx
                 .background_executor()
                 .spawn(async move { compute(provided) })
                 .await;
+            if let Some(start) = perf_start {
+                tracing::info!(
+                    target: "zpad_perf",
+                    phase = "fold",
+                    ms = start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
             this.update(cx, |this, cx| {
                 let (ranges, computed) = ranges;
                 let model = this.model.clone();

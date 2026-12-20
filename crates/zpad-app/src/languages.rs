@@ -9,8 +9,32 @@
 use std::sync::Arc;
 
 use gpui_monaco::syntax::tree_sitter::Language as TsLanguage;
-use gpui_monaco::syntax::{Grammar, Language, LanguageConfiguration, LanguageRegistry};
+use gpui_monaco::syntax::{
+    AutoClosingPair, Comments, EnterAction, Folding, FoldingMarkers, Grammar, IndentAction,
+    IndentationRules, Language, LanguageConfiguration, LanguageRegistry, OnEnterRule, Pattern,
+    SurroundingPair,
+};
 use serde_json::json;
+
+thread_local! {
+    /// Shared compiled patterns across languages: most ZPad languages use
+    /// the same brace indentation rules and `//`/`#` comment rules, and
+    /// compiling fancy-regexes is the dominant cost of building configs.
+    static CONFIG_PATTERNS: std::cell::RefCell<
+        std::collections::HashMap<(String, String), Pattern>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cached_pattern(source: impl Into<String>, flags: impl Into<String>) -> Pattern {
+    let key = (source.into(), flags.into());
+    CONFIG_PATTERNS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| Pattern::new(key.0, key.1))
+            .clone()
+    })
+}
 
 struct LangSpec {
     id: &'static str,
@@ -1073,11 +1097,57 @@ pub fn registry() -> Arc<LanguageRegistry> {
         "bundled languages registered"
     );
     register_zpad(&registry, true);
+    register_bundled_folding_configs(&registry);
     tracing::info!(
         ms = started.elapsed().as_secs_f64() * 1000.0,
         "zpad languages registered"
     );
     registry
+}
+
+/// Add ZPad's region-marker configuration and word patterns to bundled
+/// tree-sitter languages without replacing their grammar, folds query or
+/// other settings.
+fn register_bundled_folding_configs(registry: &LanguageRegistry) {
+    for id in [
+        "rust",
+        "javascript",
+        "typescript",
+        "typescriptreact",
+        "json",
+        "yaml",
+        "toml",
+    ] {
+        if registry.language_for_id(id).is_none() {
+            continue;
+        }
+        let mut config = LanguageConfiguration::default();
+        let mut has_config = false;
+        if matches!(id, "rust" | "javascript" | "typescript" | "typescriptreact") {
+            config.folding = Some(folding_config(id));
+            has_config = true;
+        }
+        if let Some(word) = bundled_word_pattern(id) {
+            config.word_pattern = Some(cached_pattern(word, ""));
+            has_config = true;
+        }
+        if matches!(id, "yaml" | "toml") {
+            config.on_enter_rules = Some(vec![line_comment_on_enter_rule("#")]);
+            has_config = true;
+        }
+        if has_config {
+            let _ = registry.register_configuration(id, config);
+        }
+    }
+}
+
+fn bundled_word_pattern(id: &str) -> Option<&'static str> {
+    match id {
+        "rust" | "json" => Some(r"[A-Za-z_][A-Za-z0-9_]*"),
+        "yaml" => Some(r"[A-Za-z_][A-Za-z0-9_-]*"),
+        "toml" => Some(r"[A-Za-z0-9_.-]+"),
+        _ => None,
+    }
 }
 
 /// Whether `path` is handled by one of the bundled tree-sitter languages
@@ -1255,6 +1325,16 @@ fn symbols_from_query(
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // Byte offsets where each line starts. A big file has thousands of
+    // symbols; counting newlines from the start of the text for every symbol
+    // is quadratic, so look the line up with a binary search instead.
+    let mut line_starts = Vec::with_capacity(64);
+    line_starts.push(0usize);
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            line_starts.push(index + 1);
+        }
+    }
     let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
     while let Some(matched) = matches.next() {
         let mut kind: Option<String> = None;
@@ -1276,15 +1356,12 @@ fn symbols_from_query(
             continue;
         };
         let start_byte = start_byte.min(text.len());
-        let line_start = text[..start_byte]
-            .rfind('\n')
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let line = text[..start_byte]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count() as u32;
+        let line = line_starts
+            .partition_point(|&line_start| line_start <= start_byte)
+            .saturating_sub(1);
+        let line_start = line_starts[line];
         let column = text[line_start..start_byte].encode_utf16().count() as u32;
+        let line = line as u32;
         if !seen.insert((name.clone(), line, column)) {
             continue;
         }
@@ -1390,60 +1467,71 @@ pub fn path_has_workspace_symbols(path: &std::path::Path, registry: &LanguageReg
 /// and returns `None`; the caller then keeps the Monarch tokenizer instead of
 /// panicking while the registry is built on the background thread.
 fn tree_sitter_grammar(id: &str) -> Option<Grammar> {
-    let (language, highlights, tags): (TsLanguage, &str, Option<&str>) = match id {
-        "go" => (
-            tree_sitter_go::LANGUAGE.into(),
-            tree_sitter_go::HIGHLIGHTS_QUERY,
-            Some(tree_sitter_go::TAGS_QUERY),
-        ),
-        "python" => (
-            tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY,
-            Some(tree_sitter_python::TAGS_QUERY),
-        ),
-        "c" => (
-            tree_sitter_c::LANGUAGE.into(),
-            tree_sitter_c::HIGHLIGHT_QUERY,
-            Some(tree_sitter_c::TAGS_QUERY),
-        ),
-        "cpp" => (
-            tree_sitter_cpp::LANGUAGE.into(),
-            tree_sitter_cpp::HIGHLIGHT_QUERY,
-            Some(tree_sitter_cpp::TAGS_QUERY),
-        ),
-        "shell" => (
-            tree_sitter_bash::LANGUAGE.into(),
-            tree_sitter_bash::HIGHLIGHT_QUERY,
-            Some(SHELL_TAGS_QUERY),
-        ),
-        "sql" => (
-            tree_sitter_sequel::LANGUAGE.into(),
-            tree_sitter_sequel::HIGHLIGHTS_QUERY,
-            None,
-        ),
-        "java" => (
-            tree_sitter_java::LANGUAGE.into(),
-            tree_sitter_java::HIGHLIGHTS_QUERY,
-            Some(tree_sitter_java::TAGS_QUERY),
-        ),
-        "php" => (
-            tree_sitter_php::LANGUAGE_PHP.into(),
-            tree_sitter_php::HIGHLIGHTS_QUERY,
-            Some(tree_sitter_php::TAGS_QUERY),
-        ),
-        "xml" => (
-            tree_sitter_xml::LANGUAGE_XML.into(),
-            tree_sitter_xml::XML_HIGHLIGHT_QUERY,
-            None,
-        ),
-        "ini" => (
-            tree_sitter_ini::LANGUAGE.into(),
-            tree_sitter_ini::HIGHLIGHTS_QUERY,
-            None,
-        ),
-        _ => return None,
-    };
-    let grammar = match Grammar::new(language).with_highlights_query(highlights) {
+    let (language, highlights, folds, tags): (TsLanguage, &str, Option<&str>, Option<&str>) =
+        match id {
+            "go" => (
+                tree_sitter_go::LANGUAGE.into(),
+                tree_sitter_go::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/go.scm")),
+                Some(tree_sitter_go::TAGS_QUERY),
+            ),
+            "python" => (
+                tree_sitter_python::LANGUAGE.into(),
+                tree_sitter_python::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/python.scm")),
+                Some(tree_sitter_python::TAGS_QUERY),
+            ),
+            "c" => (
+                tree_sitter_c::LANGUAGE.into(),
+                tree_sitter_c::HIGHLIGHT_QUERY,
+                Some(include_str!("../queries/folds/c.scm")),
+                Some(tree_sitter_c::TAGS_QUERY),
+            ),
+            "cpp" => (
+                tree_sitter_cpp::LANGUAGE.into(),
+                tree_sitter_cpp::HIGHLIGHT_QUERY,
+                Some(include_str!("../queries/folds/cpp.scm")),
+                Some(tree_sitter_cpp::TAGS_QUERY),
+            ),
+            "shell" => (
+                tree_sitter_bash::LANGUAGE.into(),
+                tree_sitter_bash::HIGHLIGHT_QUERY,
+                Some(include_str!("../queries/folds/shell.scm")),
+                Some(SHELL_TAGS_QUERY),
+            ),
+            "sql" => (
+                tree_sitter_sequel::LANGUAGE.into(),
+                tree_sitter_sequel::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/sql.scm")),
+                None,
+            ),
+            "java" => (
+                tree_sitter_java::LANGUAGE.into(),
+                tree_sitter_java::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/java.scm")),
+                Some(tree_sitter_java::TAGS_QUERY),
+            ),
+            "php" => (
+                tree_sitter_php::LANGUAGE_PHP.into(),
+                tree_sitter_php::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/php.scm")),
+                Some(tree_sitter_php::TAGS_QUERY),
+            ),
+            "xml" => (
+                tree_sitter_xml::LANGUAGE_XML.into(),
+                tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+                Some(include_str!("../queries/folds/xml.scm")),
+                None,
+            ),
+            "ini" => (
+                tree_sitter_ini::LANGUAGE.into(),
+                tree_sitter_ini::HIGHLIGHTS_QUERY,
+                Some(include_str!("../queries/folds/ini.scm")),
+                None,
+            ),
+            _ => return None,
+        };
+    let mut grammar = match Grammar::new(language.clone()).with_highlights_query(highlights) {
         Ok(grammar) => grammar,
         Err(error) => {
             tracing::warn!(
@@ -1454,6 +1542,22 @@ fn tree_sitter_grammar(id: &str) -> Option<Grammar> {
             return None;
         }
     };
+    if let Some(folds) = folds {
+        match grammar.with_folds_query(folds) {
+            Ok(with_folds) => grammar = with_folds,
+            Err(error) => {
+                tracing::warn!(
+                    language = id,
+                    %error,
+                    "tree-sitter folds query failed; using indentation folding"
+                );
+                grammar = match Grammar::new(language.clone()).with_highlights_query(highlights) {
+                    Ok(base) => base,
+                    Err(_) => return None,
+                };
+            }
+        }
+    }
     let Some(tags) = tags else {
         return Some(grammar);
     };
@@ -1470,17 +1574,168 @@ fn tree_sitter_grammar(id: &str) -> Option<Grammar> {
     }
 }
 
-fn build(spec: &LangSpec, tree_sitter: bool) -> Option<Language> {
-    let config = json!({
-        "comments": {
-            "lineComment": spec.line_comment,
-            "blockComment": spec.block_comment.map(|(open, close)| [open, close]),
+/// Language configuration for syntax-aware region markers and off-side
+/// folding.
+fn folding_config(id: &str) -> Folding {
+    let markers: Option<(&str, &str)> = match id {
+        "python" | "shell" | "ruby" => Some((
+            r"(?i)^\s*#\s*region\b",
+            r"(?i)^\s*#\s*(?:endregion|end\s+region)\b",
+        )),
+        "sql" | "lua" => Some((
+            r"(?i)^\s*--\s*region\b",
+            r"(?i)^\s*--\s*(?:endregion|end\s+region)\b",
+        )),
+        "xml" => Some((
+            r"(?i)^\s*<!--\s*region\b",
+            r"(?i)^\s*<!--\s*(?:endregion|end\s+region)\b",
+        )),
+        "go" | "c" | "cpp" | "java" | "kotlin" | "swift" | "dart" | "csharp" | "php" | "rust"
+        | "javascript" | "typescript" | "typescriptreact" | "zig" => Some((
+            r"(?i)^\s*(?://|#)\s*region\b",
+            r"(?i)^\s*(?://|#)\s*(?:endregion|end\s+region)\b",
+        )),
+        _ => None,
+    };
+    Folding {
+        off_side: id == "python",
+        markers: markers.map(|(start, end)| FoldingMarkers {
+            start: cached_pattern(start, ""),
+            end: cached_pattern(end, ""),
+        }),
+    }
+}
+
+fn word_pattern_for(id: &str) -> &'static str {
+    match id {
+        "php" => r"[A-Za-z_$][A-Za-z0-9_$]*",
+        "shell" | "dockerfile" | "makefile" => r"[A-Za-z_][A-Za-z0-9_-]*",
+        "sql" => r"[A-Za-z_][A-Za-z0-9_$#]*",
+        "xml" => r"[A-Za-z_][A-Za-z0-9_.:-]*",
+        "ini" => r"[A-Za-z0-9_.-]+",
+        _ => r"[A-Za-z_][A-Za-z0-9_]*",
+    }
+}
+
+fn indentation_rules(id: &str) -> Option<IndentationRules> {
+    let pair = |increase: &str, decrease: &str, flags: &str| IndentationRules {
+        increase_indent_pattern: cached_pattern(increase, flags),
+        decrease_indent_pattern: cached_pattern(decrease, flags),
+        indent_next_line_pattern: None,
+        un_indented_line_pattern: None,
+    };
+    match id {
+        "python" => Some(pair(
+            r"^\s*(?:async\s+def|def|class|if|elif|else|for|async\s+for|while|try|except|finally|with|async\s+with|match|case)\b.*:\s*(?:#.*)?$",
+            r"^\s*(?:elif|else|except|finally)\b.*:\s*(?:#.*)?$",
+            "",
+        )),
+        "shell" => Some(pair(
+            r"^\s*(?:if|for|while|until|case|select|function|elif|else)\b.*$|\b(?:then|do)\s*$|\{\s*$",
+            r"^\s*(?:fi|done|esac)\b|^\s*\}",
+            "",
+        )),
+        "sql" => Some(pair(
+            r"^\s*(?:begin|then|else|loop|case|when)\b.*$",
+            r"^\s*(?:end|else|elsif|when|exception)\b",
+            "i",
+        )),
+        "lua" => Some(pair(
+            r"^\s*(?:function|if|for|while|repeat|do)\b.*$|\b(?:then|do)\s*$",
+            r"^\s*(?:end|until|else|elseif)\b",
+            "",
+        )),
+        "ruby" => Some(pair(
+            r"^\s*(?:def|class|module|if|unless|case|while|until|for|begin)\b.*$|\bdo\s*$",
+            r"^\s*(?:end|else|elsif|when|rescue|ensure)\b",
+            "",
+        )),
+        "xml" => Some(pair(r"^\s*<[^/!?][^>]*[^/]>\s*$", r"^\s*</", "")),
+        "go" | "c" | "cpp" | "java" | "kotlin" | "swift" | "dart" | "csharp" | "php" | "zig"
+        | "r" | "protobuf" | "graphql" | "hcl" | "nix" => {
+            Some(pair(r"^.*\{[^}]*$|^.*\([^)]*$", r"^\s*[})\]]", ""))
+        }
+        _ => None,
+    }
+}
+
+fn on_enter_rule(before: Pattern, append_text: &str) -> OnEnterRule {
+    OnEnterRule {
+        before_text: before,
+        after_text: None,
+        previous_line_text: None,
+        action: EnterAction {
+            indent: IndentAction::None,
+            append_text: Some(append_text.to_string()),
+            remove_text: None,
         },
-        "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
-        "autoClosingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["'", "'"]],
-        "surroundingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["'", "'"]],
-    });
-    let config = LanguageConfiguration::from_json(&config.to_string()).ok()?;
+    }
+}
+
+fn line_comment_on_enter_rule(comment: &str) -> OnEnterRule {
+    let escaped = regex_escape(comment);
+    on_enter_rule(
+        cached_pattern(format!(r"^\s*{}\s*\S", escaped), ""),
+        &format!("{} ", comment),
+    )
+}
+
+fn on_enter_rules(spec: &LangSpec) -> Option<Vec<OnEnterRule>> {
+    let mut rules = Vec::new();
+    if !spec.line_comment.is_empty() {
+        rules.push(line_comment_on_enter_rule(spec.line_comment));
+    }
+    if matches!(spec.block_comment, Some(("/*", _))) {
+        rules.push(on_enter_rule(cached_pattern(r"^\s*/\*\*", ""), " * "));
+        rules.push(on_enter_rule(cached_pattern(r"^\s*\*(?:\s|$)", ""), "* "));
+    }
+    (!rules.is_empty()).then_some(rules)
+}
+
+fn build(spec: &LangSpec, tree_sitter: bool) -> Option<Language> {
+    let pair = |open: &str, close: &str| AutoClosingPair {
+        open: open.to_string(),
+        close: close.to_string(),
+        not_in: Vec::new(),
+        before_text: None,
+    };
+    let surrounding = |open: &str, close: &str| SurroundingPair {
+        open: open.to_string(),
+        close: close.to_string(),
+    };
+    let config = LanguageConfiguration {
+        comments: Some(Comments {
+            line_comment: Some(spec.line_comment.to_string()),
+            line_comment_no_indent: false,
+            block_comment: spec
+                .block_comment
+                .map(|(open, close)| (open.to_string(), close.to_string())),
+        }),
+        brackets: Some(vec![
+            ("{".into(), "}".into()),
+            ("[".into(), "]".into()),
+            ("(".into(), ")".into()),
+        ]),
+        auto_closing_pairs: Some(vec![
+            pair("{", "}"),
+            pair("[", "]"),
+            pair("(", ")"),
+            pair("\"", "\""),
+            pair("'", "'"),
+        ]),
+        surrounding_pairs: Some(vec![
+            surrounding("{", "}"),
+            surrounding("[", "]"),
+            surrounding("(", ")"),
+            surrounding("\"", "\""),
+            surrounding("'", "'"),
+        ]),
+        word_pattern: Some(cached_pattern(word_pattern_for(spec.id), "")),
+        indentation_rules: indentation_rules(spec.id),
+        on_enter_rules: on_enter_rules(spec),
+        folding: Some(folding_config(spec.id)),
+        ..Default::default()
+    };
     let language = Language::new(spec.id, spec.name)
         .with_extensions(spec.extensions)
         .with_file_names(spec.file_names)
@@ -1604,6 +1859,268 @@ mod tests {
                 "{id} still has a Monarch highlighter"
             );
         }
+    }
+
+    fn fold_query_ranges(id: &str, text: &str) -> Vec<(u32, u32)> {
+        use gpui_monaco::syntax::tree_sitter::{Parser, QueryCursor, StreamingIterator};
+        let grammar = super::tree_sitter_grammar(id)
+            .unwrap_or_else(|| panic!("{id} did not build a tree-sitter grammar"));
+        let query = grammar
+            .folds_query()
+            .unwrap_or_else(|| panic!("{id} has no folds query"));
+        let mut parser = Parser::new();
+        parser
+            .set_language(grammar.ts_language())
+            .unwrap_or_else(|err| panic!("{id}: {err}"));
+        let tree = parser.parse(text, None).expect("parse fixture");
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        let mut ranges = Vec::new();
+        while let Some(matched) = matches.next() {
+            for capture in matched.captures() {
+                let node = capture.node;
+                let range = (
+                    node.start_position().row as u32,
+                    node.end_position().row as u32,
+                );
+                // The editor's fold_rows drops single-line captures too.
+                if range.1 > range.0 {
+                    ranges.push(range);
+                }
+            }
+        }
+        ranges
+    }
+
+    #[test]
+    fn tree_sitter_languages_expose_fold_queries() {
+        for id in [
+            "go", "python", "c", "cpp", "shell", "sql", "java", "php", "xml", "ini",
+        ] {
+            let grammar =
+                super::tree_sitter_grammar(id).unwrap_or_else(|| panic!("{id} grammar missing"));
+            assert!(grammar.folds_query().is_some(), "{id} has no folds query");
+        }
+    }
+
+    #[test]
+    fn fold_queries_match_multiline_regions() {
+        let fixtures: &[(&str, &str, (u32, u32))] = &[
+            (
+                "go",
+                "package main\nfunc main() {\n\tif true {\n\t\tprintln(1)\n\t}\n}\n",
+                (1, 5),
+            ),
+            (
+                "python",
+                "def f(x):\n    if x:\n        return 1\n    return 0\n",
+                (0, 3),
+            ),
+            (
+                "c",
+                "int main(void) {\n    if (1) {\n        return 0;\n    }\n    return 1;\n}\n",
+                (0, 5),
+            ),
+            (
+                "cpp",
+                "namespace demo {\nclass Box {\npublic:\n    int get() {\n        return 1;\n    }\n};\n}\n",
+                (0, 7),
+            ),
+            (
+                "shell",
+                "main() {\n  if true; then\n    echo hi\n  fi\n}\n",
+                (0, 4),
+            ),
+            (
+                "sql",
+                "CREATE TABLE t (\n    id INT,\n    name TEXT\n);\nSELECT *\nFROM t\nWHERE id IN (\n    SELECT id FROM t\n);\n",
+                (0, 3),
+            ),
+            (
+                "java",
+                "class Demo {\n    void hi() {\n        if (true) {\n            System.out.println(\"hi\");\n        }\n    }\n}\n",
+                (0, 6),
+            ),
+            (
+                "php",
+                "<?php\nfunction hello($name) {\n    if ($name) {\n        echo \"hi\";\n    }\n}\n",
+                (1, 5),
+            ),
+            (
+                "xml",
+                "<root>\n  <item>\n    <child>value</child>\n  </item>\n</root>\n",
+                (0, 4),
+            ),
+            ("ini", "[section]\na=1\nb=2\n[other]\nc=3\n", (0, 3)),
+        ];
+        for (id, text, expected) in fixtures {
+            let ranges = fold_query_ranges(id, text);
+            assert!(
+                ranges.contains(expected),
+                "{id}: expected {expected:?} in {ranges:?}"
+            );
+            assert!(
+                ranges.iter().all(|(start, end)| end > start),
+                "{id}: single-line fold range in {ranges:?}"
+            );
+            assert!(!ranges.is_empty(), "{id}: no multi-line fold ranges");
+        }
+    }
+
+    #[test]
+    fn folding_configs_cover_offside_and_region_markers() {
+        let registry = super::registry();
+        let python = registry.language_for_id("python").unwrap();
+        let folding = python
+            .config
+            .folding
+            .as_ref()
+            .expect("python folding config");
+        assert!(folding.off_side);
+        assert!(folding.markers.is_some());
+        let rust = registry.language_for_id("rust").unwrap();
+        assert!(
+            rust.grammar
+                .as_ref()
+                .and_then(|g| g.folds_query())
+                .is_some()
+        );
+        assert!(
+            rust.config
+                .folding
+                .as_ref()
+                .and_then(|f| f.markers.as_ref())
+                .is_some()
+        );
+        let go = registry.language_for_id("go").unwrap();
+        let go_markers = go
+            .config
+            .folding
+            .as_ref()
+            .and_then(|f| f.markers.as_ref())
+            .expect("go markers");
+        assert!(go_markers.start.is_match("// region demo"));
+        assert!(go_markers.start.is_match("#region demo"));
+        assert!(go_markers.end.is_match("// endregion"));
+        assert!(!go_markers.end.is_match("// region demo"));
+
+        let py_markers = python
+            .config
+            .folding
+            .as_ref()
+            .and_then(|f| f.markers.as_ref())
+            .expect("python markers");
+        assert!(py_markers.start.is_match("  # region"));
+        assert!(py_markers.end.is_match("#endregion"));
+
+        let xml = registry.language_for_id("xml").unwrap();
+        let xml_markers = xml
+            .config
+            .folding
+            .as_ref()
+            .and_then(|f| f.markers.as_ref())
+            .expect("xml markers");
+        assert!(xml_markers.start.is_match("  <!-- region -->"));
+        assert!(xml_markers.end.is_match("<!-- endregion -->"));
+    }
+
+    #[test]
+    fn language_configs_provide_indent_enter_and_word_rules() {
+        let registry = super::registry();
+        for id in [
+            "go",
+            "python",
+            "c",
+            "cpp",
+            "java",
+            "kotlin",
+            "swift",
+            "dart",
+            "csharp",
+            "ruby",
+            "lua",
+            "xml",
+            "ini",
+            "php",
+            "shell",
+            "sql",
+            "r",
+            "protobuf",
+            "graphql",
+            "hcl",
+            "nix",
+            "zig",
+            "dockerfile",
+            "makefile",
+            "rust",
+            "json",
+            "yaml",
+            "toml",
+        ] {
+            let language = registry
+                .language_for_id(id)
+                .unwrap_or_else(|| panic!("{id} is not registered"));
+            let word = language
+                .config
+                .word_pattern
+                .as_ref()
+                .unwrap_or_else(|| panic!("{id} has no wordPattern"));
+            assert!(word.is_match("identifier_1"), "{id} wordPattern");
+            assert!(
+                language.config.indentation_rules.is_some()
+                    || matches!(id, "ini" | "dockerfile" | "makefile" | "yaml" | "toml"),
+                "{id} has no indentationRules"
+            );
+            if id != "xml" {
+                assert!(
+                    !language.config.on_enter_rules().is_empty(),
+                    "{id} has no onEnterRules"
+                );
+            }
+            for (name, pattern) in language.config.patterns() {
+                assert!(
+                    pattern.error().is_none(),
+                    "{id} {name}: {:?}",
+                    pattern.error()
+                );
+            }
+        }
+
+        let python = registry.language_for_id("python").unwrap();
+        let indentation = python.config.indentation_rules.as_ref().unwrap();
+        assert!(indentation.increase_indent_pattern.is_match("def demo():"));
+        assert!(indentation.decrease_indent_pattern.is_match("    else:"));
+        assert!(
+            python
+                .config
+                .on_enter_rules()
+                .iter()
+                .any(|rule| rule.before_text.is_match("# note")
+                    && rule.action.append_text.as_deref() == Some("# "))
+        );
+
+        let go = registry.language_for_id("go").unwrap();
+        let indentation = go.config.indentation_rules.as_ref().unwrap();
+        assert!(
+            indentation
+                .increase_indent_pattern
+                .is_match("func main() {")
+        );
+        assert!(indentation.decrease_indent_pattern.is_match("}"));
+        assert!(
+            go.config
+                .on_enter_rules()
+                .iter()
+                .any(|rule| rule.before_text.is_match("// note")
+                    && rule.action.append_text.as_deref() == Some("// "))
+        );
+        let xml = registry.language_for_id("xml").unwrap();
+        let indentation = xml.config.indentation_rules.as_ref().unwrap();
+        assert!(indentation.increase_indent_pattern.is_match("<root>"));
+        assert!(indentation.decrease_indent_pattern.is_match("  </root>"));
+        let sql = registry.language_for_id("sql").unwrap();
+        let indentation = sql.config.indentation_rules.as_ref().unwrap();
+        assert!(indentation.increase_indent_pattern.is_match("BEGIN"));
     }
 
     #[test]

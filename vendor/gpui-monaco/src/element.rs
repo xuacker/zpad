@@ -440,7 +440,7 @@ impl LineLayoutCache {
 }
 
 /// Whether opt-in performance phase logging is enabled (`ZPAD_PERF=1`).
-fn perf_enabled() -> bool {
+pub(crate) fn perf_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("ZPAD_PERF").is_some())
 }
@@ -5498,7 +5498,6 @@ fn prepaint_editor(
     let mut fold_placeholder_bounds = Vec::new();
     let mut fold_highlights: Vec<DecorationQuad> = Vec::new();
     if options.folding {
-        let collapsed = editor.folds.collapsed_rows();
         // Monaco draws the control as a line decoration (`.cldr`): the
         // whole line decorations column, its codicon centered, with
         // `folding.css`'s 2px left margin.
@@ -5510,21 +5509,20 @@ fn prepaint_editor(
             .iter()
             .filter(|line| line.columns.start == 0 && folding_width > px(0.))
         {
+            let Some((range, is_collapsed)) = editor.folds.range_state_at(line.row) else {
+                continue;
+            };
             let top = bounds.top() + zones.line_y(line.view_line, line_height) - scroll_top;
             let height = zones.height(line.view_line, line_height);
-            let is_collapsed = collapsed.iter().any(|(start, _)| *start == line.row);
-            let range = editor.folds.range_starting_at(line.row);
-            if is_collapsed || range.is_some() {
-                fold_controls.push(FoldControl {
-                    row: line.row,
-                    bounds: Bounds::new(point(left, top), size(control_width, height)),
-                    collapsed: is_collapsed,
-                    manual: range.is_some_and(|range| !range.is_provided()),
-                });
-            }
+            fold_controls.push(FoldControl {
+                row: line.row,
+                bounds: Bounds::new(point(left, top), size(control_width, height)),
+                collapsed: is_collapsed,
+                manual: !range.is_provided(),
+            });
         }
         for line in lines.iter().filter(|line| line.is_last_segment) {
-            if collapsed.iter().any(|(start, _)| *start == line.row) {
+            if editor.folds.is_collapsed(line.row) {
                 // Centered on taller lines, with the text.
                 let top = bounds.top() + zones.line_y(line.view_line, line_height) - scroll_top
                     + (zones.height(line.view_line, line_height) - line_height) / 2.;
@@ -5543,7 +5541,7 @@ fn prepaint_editor(
         // whole-line `folded-background` decoration painted with the others.
         if options.folding_highlight {
             for line in lines.iter() {
-                if collapsed.iter().any(|(start, _)| *start == line.row) {
+                if editor.folds.is_collapsed(line.row) {
                     let top = bounds.top() + zones.line_y(line.view_line, line_height) - scroll_top;
                     fold_highlights.push((
                         Bounds::new(
@@ -5773,7 +5771,6 @@ fn prepaint_editor(
                 &top_of,
                 &bottom_of,
             );
-            let collapsed_rows = editor.folds.collapsed_rows();
             let editor_id = cx.entity_id();
             let filter = editor.view_decoration_filter();
             let count = state.start_rows.len();
@@ -5789,7 +5786,8 @@ fn prepaint_editor(
                 if row >= line_count {
                     continue;
                 }
-                let collapsed = collapsed_rows.iter().any(|(start, _)| *start == row);
+                let fold_state = editor.folds.range_state_at(row);
+                let collapsed = fold_state.is_some_and(|(_, collapsed)| collapsed);
                 // Monaco `_updatePosition`: the last line slides up under the
                 // ones above as its scope scrolls out (a collapsed one a pixel
                 // less).
@@ -5873,9 +5871,7 @@ fn prepaint_editor(
                 // Monaco `_renderFoldingIconForLine`: with folding on and
                 // `showFoldingControls` not `never`, on a folding range's
                 // header, 26px wide after the line numbers (with a 2px margin).
-                let fold = (folding_width > px(0.)
-                    && editor.folds.range_starting_at(row).is_some())
-                .then(|| FoldControl {
+                let fold = (folding_width > px(0.) && fold_state.is_some()).then(|| FoldControl {
                     row,
                     bounds: Bounds::new(
                         point(

@@ -1271,6 +1271,25 @@ pub(crate) fn indent_action_for_type(
     if !scoped.has_indentation_rules() {
         return None;
     }
+    // Checking the raw line first avoids `processed_around`, which looks up
+    // the token type of every character on the line, on almost every typed
+    // character. Only a line that newly matches decreaseIndentPattern (or a
+    // previous line with an indentNextLinePattern) can change indentation.
+    let row = range.start.row;
+    let raw_before = model.line_slice(row, 0..range.start.column);
+    let raw_after = model.line_slice(row, range.end.column..u32::MAX);
+    let raw_line_with_character = format!("{raw_before}{ch}{raw_after}");
+    let raw_may_decrease = scoped.should_decrease(&raw_line_with_character);
+    let previous_line_matters = scoped
+        .config()
+        .indentation_rules
+        .as_ref()
+        .is_some_and(|rules| rules.indent_next_line_pattern.is_some())
+        && row > 0
+        && scoped.should_indent_next_line(&model.line_content(row - 1));
+    if !raw_may_decrease && !previous_line_matters {
+        return None;
+    }
     let (before, after) = processed_around(lang, model, range);
     let text_around_range = format!("{before}{after}");
     let text_around_range_with_character = format!("{before}{ch}{after}");

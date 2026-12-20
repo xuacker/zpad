@@ -938,8 +938,7 @@ pub(crate) fn prepaint(
     {
         let folds: Vec<_> = editor
             .folds
-            .collapsed_rows()
-            .into_iter()
+            .collapsed_ranges()
             .filter(|(start, _)| !editor.folds.is_hidden(*start))
             .map(|(start, _)| {
                 let end = rope.clip_point_utf16(PointUtf16::new(start, u32::MAX), text::Bias::Left);

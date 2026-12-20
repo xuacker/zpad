@@ -1,0 +1,22 @@
+; Foldable C++ blocks, class/namespace bodies and template/argument lists.
+[
+  (compound_statement)
+  (field_declaration_list)
+  (enumerator_list)
+  (initializer_list)
+  (parameter_list)
+  (argument_list)
+  (declaration_list)
+  (namespace_definition)
+  (class_specifier)
+  (struct_specifier)
+  (union_specifier)
+  (enum_specifier)
+  (template_parameter_list)
+  (template_argument_list)
+  (preproc_if)
+  (preproc_ifdef)
+  (preproc_elif)
+  (preproc_elifdef)
+  (preproc_else)
+] @fold

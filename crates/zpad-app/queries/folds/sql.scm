@@ -1,0 +1,22 @@
+; Foldable SQL statements, blocks and grouped clauses.
+[
+  (select)
+  (subquery)
+  (set_operation)
+  (cte)
+  (create_table)
+  (create_view)
+  (create_function)
+  (create_query)
+  (function_body)
+  (function_arguments)
+  (procedure_body)
+  (block)
+  (case)
+  (while_statement)
+  (insert)
+  (update)
+  (values)
+  (column_definitions)
+  (window_specification)
+] @fold

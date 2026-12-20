@@ -139,12 +139,53 @@ pub struct Settings {
     /// Keep the current scope's enclosing lines pinned at the top.
     #[serde(default = "default_true")]
     pub sticky_scroll: bool,
+    /// Enable code folding for editable text documents.
+    #[serde(default = "default_true")]
+    pub folding: bool,
+    /// Gutter fold controls: `always`, `mouseover` or `never`.
+    #[serde(default = "default_folding_controls")]
+    pub folding_controls: String,
+    /// Shade the first line of collapsed regions.
+    #[serde(default = "default_true")]
+    pub folding_highlight: bool,
     #[serde(default = "default_whitespace")]
     pub whitespace: String,
     /// Highlight zero-width and other invisible Unicode characters.
     /// Disabled by default.
     #[serde(default)]
     pub highlight_invisible: bool,
+    /// Highlight lookalike Unicode characters from other scripts (for
+    /// example Cyrillic `а`). Disabled by default.
+    #[serde(default)]
+    pub highlight_ambiguous: bool,
+    /// Vertical and horizontal bracket pair guides: `off`, `active` (around
+    /// the cursor) or `on` (every pair).
+    #[serde(default = "default_bracket_pair_guides")]
+    pub bracket_pair_guides: String,
+    /// Show color swatches before colors in the text.
+    #[serde(default = "default_true")]
+    pub color_decorators: bool,
+    /// Animate scrolling for reveals, cursor moves and wheel input.
+    #[serde(default)]
+    pub smooth_scrolling: bool,
+    /// In overtype mode, pasting overwrites characters too.
+    #[serde(default = "default_true")]
+    pub overtype_on_paste: bool,
+    /// Cursor shape in overtype mode: `block`, `line` or `underline`.
+    #[serde(default = "default_overtype_cursor_style")]
+    pub overtype_cursor_style: String,
+    /// Render the final newline as a line number: `on`, `off` or `dimmed`.
+    #[serde(default = "default_render_final_newline")]
+    pub render_final_newline: String,
+    /// Draw control characters as visible symbols.
+    #[serde(default = "default_true")]
+    pub render_control_characters: bool,
+    /// Re-indent pasted lines to the cursor line.
+    #[serde(default)]
+    pub auto_indent_on_paste: bool,
+    /// On Linux, middle-click paste and primary-selection copy.
+    #[serde(default = "default_true")]
+    pub selection_clipboard: bool,
     #[serde(default = "default_true")]
     pub auto_close: bool,
     /// Word-based autocomplete popup while typing.
@@ -284,8 +325,21 @@ impl Default for Settings {
             indent_detect: true,
             show_guides: true,
             sticky_scroll: true,
+            folding: true,
+            folding_controls: default_folding_controls(),
+            folding_highlight: true,
             whitespace: default_whitespace(),
             highlight_invisible: false,
+            highlight_ambiguous: false,
+            bracket_pair_guides: default_bracket_pair_guides(),
+            color_decorators: true,
+            smooth_scrolling: false,
+            overtype_on_paste: true,
+            overtype_cursor_style: default_overtype_cursor_style(),
+            render_final_newline: default_render_final_newline(),
+            render_control_characters: true,
+            auto_indent_on_paste: false,
+            selection_clipboard: true,
             auto_close: true,
             word_completion: true,
             tab_completion: true,
@@ -470,6 +524,19 @@ fn default_tab_size() -> u32 {
 fn default_whitespace() -> String {
     "selection".into()
 }
+
+fn default_folding_controls() -> String {
+    "always".into()
+}
+fn default_bracket_pair_guides() -> String {
+    "off".into()
+}
+fn default_render_final_newline() -> String {
+    "dimmed".into()
+}
+fn default_overtype_cursor_style() -> String {
+    "block".into()
+}
 fn default_encoding() -> String {
     "utf-8".into()
 }
@@ -576,6 +643,12 @@ impl Settings {
         if !matches!(self.line_numbers.as_str(), "absolute" | "relative" | "off") {
             self.line_numbers = default_line_numbers();
         }
+        if !matches!(
+            self.folding_controls.as_str(),
+            "always" | "mouseover" | "never"
+        ) {
+            self.folding_controls = default_folding_controls();
+        }
         if !matches!(self.tab_size, 2 | 4 | 8) {
             self.tab_size = default_tab_size();
         }
@@ -584,6 +657,18 @@ impl Settings {
             "selection" | "none" | "all" | "trailing"
         ) {
             self.whitespace = default_whitespace();
+        }
+        if !matches!(self.bracket_pair_guides.as_str(), "off" | "active" | "on") {
+            self.bracket_pair_guides = default_bracket_pair_guides();
+        }
+        if !matches!(self.render_final_newline.as_str(), "on" | "off" | "dimmed") {
+            self.render_final_newline = default_render_final_newline();
+        }
+        if !matches!(
+            self.overtype_cursor_style.as_str(),
+            "block" | "line" | "underline"
+        ) {
+            self.overtype_cursor_style = default_overtype_cursor_style();
         }
         if !matches!(
             self.default_encoding.as_str(),
@@ -826,6 +911,19 @@ mod tests {
         assert_eq!(settings.theme, "dark");
         assert_eq!(settings.tab_size, 4);
         assert!(settings.indent_detect);
+        assert!(settings.folding);
+        assert_eq!(settings.folding_controls, "always");
+        assert!(settings.folding_highlight);
+        assert_eq!(settings.bracket_pair_guides, "off");
+        assert!(settings.color_decorators);
+        assert!(!settings.smooth_scrolling);
+        assert!(settings.overtype_on_paste);
+        assert_eq!(settings.overtype_cursor_style, "block");
+        assert_eq!(settings.render_final_newline, "dimmed");
+        assert!(settings.render_control_characters);
+        assert!(!settings.highlight_ambiguous);
+        assert!(!settings.auto_indent_on_paste);
+        assert!(settings.selection_clipboard);
     }
 
     #[test]
@@ -844,6 +942,10 @@ mod tests {
             font_size: 99.0,
             sidebar_width: 10.0,
             line_numbers: "bogus".into(),
+            folding_controls: "bogus".into(),
+            bracket_pair_guides: "bogus".into(),
+            render_final_newline: "bogus".into(),
+            overtype_cursor_style: "bogus".into(),
             ..Settings::default()
         };
         save(dir.path(), &settings).unwrap();
@@ -851,6 +953,10 @@ mod tests {
         assert_eq!(loaded.font_size, 13.0);
         assert_eq!(loaded.sidebar_width, MIN_SIDEBAR_WIDTH);
         assert_eq!(loaded.line_numbers, "absolute");
+        assert_eq!(loaded.folding_controls, "always");
+        assert_eq!(loaded.bracket_pair_guides, "off");
+        assert_eq!(loaded.render_final_newline, "dimmed");
+        assert_eq!(loaded.overtype_cursor_style, "block");
         assert_eq!(Settings::default().default_encoding, "utf-8");
 
         let settings = Settings {
@@ -859,6 +965,16 @@ mod tests {
             font_weight: "semibold".into(),
             font_ligatures: true,
             highlight_invisible: true,
+            highlight_ambiguous: true,
+            bracket_pair_guides: "on".into(),
+            color_decorators: false,
+            smooth_scrolling: true,
+            overtype_on_paste: false,
+            overtype_cursor_style: "underline".into(),
+            render_final_newline: "off".into(),
+            render_control_characters: false,
+            auto_indent_on_paste: true,
+            selection_clipboard: false,
             large_file_view_mb: 80,
             ..Settings::default()
         };
@@ -869,6 +985,16 @@ mod tests {
         assert_eq!(loaded.font_weight, "semibold");
         assert!(loaded.font_ligatures);
         assert!(loaded.highlight_invisible);
+        assert!(loaded.highlight_ambiguous);
+        assert_eq!(loaded.bracket_pair_guides, "on");
+        assert!(!loaded.color_decorators);
+        assert!(loaded.smooth_scrolling);
+        assert!(!loaded.overtype_on_paste);
+        assert_eq!(loaded.overtype_cursor_style, "underline");
+        assert_eq!(loaded.render_final_newline, "off");
+        assert!(!loaded.render_control_characters);
+        assert!(loaded.auto_indent_on_paste);
+        assert!(!loaded.selection_clipboard);
         assert_eq!(loaded.large_file_view_mb, 20); // clamped to the read-only threshold
         assert_eq!(large_file_view_bytes(50), 50 << 20);
         assert_eq!(large_file_view_bytes(80), 80 << 20);

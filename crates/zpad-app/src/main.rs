@@ -18,15 +18,16 @@ use gpui::{
     px, rgba, uniform_list,
 };
 use gpui_monaco::cursor::Selection;
-use gpui_monaco::cursor::{AutoClosingEditStrategy, AutoClosingStrategy};
+use gpui_monaco::cursor::{AutoClosingEditStrategy, AutoClosingStrategy, AutoIndent};
 use gpui_monaco::markdown::{
     CodeBlockRenderer, MarkdownAst, MarkdownStyle, markdown_icons_available,
     parse_markdown_detached, render_markdown_ast_with_outline_and_code,
 };
 use gpui_monaco::options::{
-    EditorOptions, FontLigatures, GuideOptions, InlayHintsMode, LineNumbers, MinimapOptions,
-    MultiCursorModifier, OccurrencesHighlight, QuickSuggestions, RenderWhitespace, Ruler,
-    SemanticHighlighting, TabCompletion, UnicodeHighlightOptions, WordBasedSuggestions, WordWrap,
+    BracketPairGuides, CursorStyle, EditorOptions, FontLigatures, GuideOptions, InlayHintsMode,
+    LineNumbers, MinimapOptions, MultiCursorModifier, OccurrencesHighlight, QuickSuggestions,
+    RenderFinalNewline, RenderWhitespace, Ruler, SemanticHighlighting, ShowFoldingControls,
+    TabCompletion, UnicodeHighlightOptions, WordBasedSuggestions, WordWrap,
 };
 use gpui_monaco::providers::MarkdownString;
 use gpui_monaco::text::PointUtf16;
@@ -44,12 +45,14 @@ use zpad_core::{
 };
 use zpad_text::{DocumentSnapshot, LineIndex, MmapDocument};
 
+mod completion;
 mod hex_tools;
 mod icons;
 mod image_cache;
 mod languages;
 mod large_file;
 mod mermaid;
+mod navigation;
 mod persist;
 mod qem_engine;
 mod single_instance;
@@ -713,6 +716,30 @@ fn document_language_id(
         .or_else(|| model.and_then(|model| model.read(cx).language_id().map(|id| id.to_string())))
 }
 
+fn bracket_pair_guides_for(value: &str) -> BracketPairGuides {
+    match value {
+        "off" => BracketPairGuides::Off,
+        "on" => BracketPairGuides::On,
+        _ => BracketPairGuides::Active,
+    }
+}
+
+fn render_final_newline_for(value: &str) -> RenderFinalNewline {
+    match value {
+        "on" => RenderFinalNewline::On,
+        "off" => RenderFinalNewline::Off,
+        _ => RenderFinalNewline::Dimmed,
+    }
+}
+
+fn overtype_cursor_style_for(value: &str) -> CursorStyle {
+    match value {
+        "line" => CursorStyle::Line,
+        "underline" => CursorStyle::Underline,
+        _ => CursorStyle::Block,
+    }
+}
+
 fn editor_options_for_language(
     settings: &Settings,
     language: Option<&str>,
@@ -736,7 +763,13 @@ fn editor_options_for_language(
             "off" => LineNumbers::Off,
             _ => LineNumbers::On,
         },
-        folding: !degrade,
+        folding: settings.folding && !degrade,
+        show_folding_controls: match settings.folding_controls.as_str() {
+            "mouseover" => ShowFoldingControls::Mouseover,
+            "never" => ShowFoldingControls::Never,
+            _ => ShowFoldingControls::Always,
+        },
+        folding_highlight: settings.folding_highlight,
         word_wrap: if prefs.soft_wrap && !degrade {
             WordWrap::On
         } else {
@@ -766,11 +799,11 @@ fn editor_options_for_language(
         // ZPad's explicit select-next-occurrence commands stay available.
         occurrences_highlight: OccurrencesHighlight::Off,
         selection_highlight: false,
-        // Invisible/zero-width Unicode highlighting is opt-in. Ambiguous
-        // lookalike characters stay off entirely.
+        // Invisible/zero-width and ambiguous lookalike Unicode highlighting
+        // are opt-in.
         unicode_highlight: UnicodeHighlightOptions {
             invisible_characters: settings.highlight_invisible,
-            ambiguous_characters: false,
+            ambiguous_characters: settings.highlight_ambiguous,
             ..Default::default()
         },
         word_based_suggestions: if settings.word_completion {
@@ -794,12 +827,23 @@ fn editor_options_for_language(
         },
         guides: GuideOptions {
             indentation: settings.show_guides,
+            bracket_pairs: bracket_pair_guides_for(&settings.bracket_pair_guides),
+            bracket_pairs_horizontal: bracket_pair_guides_for(&settings.bracket_pair_guides),
             ..Default::default()
         },
         sticky_scroll: gpui_monaco::options::StickyScrollOptions {
             enabled: settings.sticky_scroll,
             ..Default::default()
         },
+        color_decorators: settings.color_decorators,
+        smooth_scrolling: settings.smooth_scrolling,
+        overtype_on_paste: settings.overtype_on_paste,
+        overtype_cursor_style: overtype_cursor_style_for(&settings.overtype_cursor_style),
+        render_final_newline: render_final_newline_for(&settings.render_final_newline),
+        render_control_characters: settings.render_control_characters,
+        auto_indent: AutoIndent::Full,
+        auto_indent_on_paste: settings.auto_indent_on_paste,
+        selection_clipboard: settings.selection_clipboard,
         auto_closing_brackets: if settings.auto_close {
             AutoClosingStrategy::Always
         } else {
@@ -1714,16 +1758,11 @@ struct DefinitionCandidate {
     /// Zero-based line and UTF-16 column of the definition name.
     line: u32,
     column: u32,
+    #[allow(dead_code)]
     kind: String,
     /// 1-based line number and source line around the definition.
+    #[allow(dead_code)]
     preview: Vec<(u32, String)>,
-}
-
-#[derive(Clone)]
-struct DefinitionPeekState {
-    symbol: String,
-    candidates: Vec<DefinitionCandidate>,
-    selected: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -2817,10 +2856,30 @@ enum CommandId {
     DuplicateSelection,
     Transpose,
     TransposeLetters,
+    Fold,
+    Unfold,
     ToggleFold,
     FoldRecursively,
+    UnfoldRecursively,
+    ToggleFoldRecursively,
     FoldAll,
     UnfoldAll,
+    FoldAllBlockComments,
+    FoldAllMarkerRegions,
+    UnfoldAllMarkerRegions,
+    FoldLevel1,
+    FoldLevel2,
+    FoldLevel3,
+    FoldLevel4,
+    FoldLevel5,
+    FoldLevel6,
+    FoldLevel7,
+    GoToParentFold,
+    GoToPreviousFold,
+    GoToNextFold,
+    CreateFoldFromSelection,
+    RemoveManualFoldingRanges,
+    ToggleImportFold,
     AddCursorAbove,
     AddCursorBelow,
     AddCursorsToLineEnds,
@@ -2895,10 +2954,46 @@ enum CommandId {
     UndoWorkspaceReplace,
     ShowReplaceTransaction,
     ShowHistory,
+    TransformToSnakeCase,
+    TransformToCamelCase,
+    TransformToPascalCase,
+    TransformToKebabCase,
+    ReverseLines,
+    ShrinkSelection,
+    CursorUndo,
+    CursorRedo,
+    AddCursorsToTop,
+    AddCursorsToBottom,
+    FocusNextCursor,
+    FocusPreviousCursor,
+    InsertLineBefore,
+    InsertLineAfter,
+    DeleteAllLeft,
+    DeleteAllRight,
+    DeleteInsideWord,
+    RemoveBrackets,
+    InsertFinalNewLine,
+    IndentationToSpaces,
+    IndentationToTabs,
+    DetectIndentation,
+    AddLineComment,
+    RemoveLineComment,
+    ToggleOvertype,
+    SetSelectionAnchor,
+    CancelSelectionAnchor,
+    GoToSelectionAnchor,
+    SelectFromAnchorToCursor,
+    ChangeAllOccurrences,
+    InPlaceReplacePrevious,
+    InPlaceReplaceNext,
+    GoToSymbolInFile,
+    InlineFind,
+    InlineReplace,
+    InlineFindSelection,
 }
 
 impl CommandId {
-    const ALL: [CommandId; 126] = [
+    const ALL: [CommandId; 182] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -2947,10 +3042,30 @@ impl CommandId {
         CommandId::DuplicateSelection,
         CommandId::Transpose,
         CommandId::TransposeLetters,
+        CommandId::Fold,
+        CommandId::Unfold,
         CommandId::ToggleFold,
         CommandId::FoldRecursively,
+        CommandId::UnfoldRecursively,
+        CommandId::ToggleFoldRecursively,
         CommandId::FoldAll,
         CommandId::UnfoldAll,
+        CommandId::FoldAllBlockComments,
+        CommandId::FoldAllMarkerRegions,
+        CommandId::UnfoldAllMarkerRegions,
+        CommandId::FoldLevel1,
+        CommandId::FoldLevel2,
+        CommandId::FoldLevel3,
+        CommandId::FoldLevel4,
+        CommandId::FoldLevel5,
+        CommandId::FoldLevel6,
+        CommandId::FoldLevel7,
+        CommandId::GoToParentFold,
+        CommandId::GoToPreviousFold,
+        CommandId::GoToNextFold,
+        CommandId::CreateFoldFromSelection,
+        CommandId::RemoveManualFoldingRanges,
+        CommandId::ToggleImportFold,
         CommandId::AddCursorAbove,
         CommandId::AddCursorBelow,
         CommandId::AddCursorsToLineEnds,
@@ -3025,6 +3140,42 @@ impl CommandId {
         CommandId::UndoWorkspaceReplace,
         CommandId::ShowReplaceTransaction,
         CommandId::ShowHistory,
+        CommandId::TransformToSnakeCase,
+        CommandId::TransformToCamelCase,
+        CommandId::TransformToPascalCase,
+        CommandId::TransformToKebabCase,
+        CommandId::ReverseLines,
+        CommandId::ShrinkSelection,
+        CommandId::CursorUndo,
+        CommandId::CursorRedo,
+        CommandId::AddCursorsToTop,
+        CommandId::AddCursorsToBottom,
+        CommandId::FocusNextCursor,
+        CommandId::FocusPreviousCursor,
+        CommandId::InsertLineBefore,
+        CommandId::InsertLineAfter,
+        CommandId::DeleteAllLeft,
+        CommandId::DeleteAllRight,
+        CommandId::DeleteInsideWord,
+        CommandId::RemoveBrackets,
+        CommandId::InsertFinalNewLine,
+        CommandId::IndentationToSpaces,
+        CommandId::IndentationToTabs,
+        CommandId::DetectIndentation,
+        CommandId::AddLineComment,
+        CommandId::RemoveLineComment,
+        CommandId::ToggleOvertype,
+        CommandId::SetSelectionAnchor,
+        CommandId::CancelSelectionAnchor,
+        CommandId::GoToSelectionAnchor,
+        CommandId::SelectFromAnchorToCursor,
+        CommandId::ChangeAllOccurrences,
+        CommandId::InPlaceReplacePrevious,
+        CommandId::InPlaceReplaceNext,
+        CommandId::GoToSymbolInFile,
+        CommandId::InlineFind,
+        CommandId::InlineReplace,
+        CommandId::InlineFindSelection,
     ];
 
     fn label(self) -> &'static str {
@@ -3077,10 +3228,30 @@ impl CommandId {
             CommandId::DuplicateSelection => "Edit: Duplicate Selection",
             CommandId::Transpose => "Edit: Transpose Characters",
             CommandId::TransposeLetters => "Edit: Transpose Letters",
+            CommandId::Fold => "View: Fold",
+            CommandId::Unfold => "View: Unfold",
             CommandId::ToggleFold => "View: Toggle Fold",
             CommandId::FoldRecursively => "View: Fold Recursively",
+            CommandId::UnfoldRecursively => "View: Unfold Recursively",
+            CommandId::ToggleFoldRecursively => "View: Toggle Fold Recursively",
             CommandId::FoldAll => "View: Fold All",
             CommandId::UnfoldAll => "View: Unfold All",
+            CommandId::FoldAllBlockComments => "View: Fold All Block Comments",
+            CommandId::FoldAllMarkerRegions => "View: Fold All Regions",
+            CommandId::UnfoldAllMarkerRegions => "View: Unfold All Regions",
+            CommandId::FoldLevel1 => "View: Fold Level 1",
+            CommandId::FoldLevel2 => "View: Fold Level 2",
+            CommandId::FoldLevel3 => "View: Fold Level 3",
+            CommandId::FoldLevel4 => "View: Fold Level 4",
+            CommandId::FoldLevel5 => "View: Fold Level 5",
+            CommandId::FoldLevel6 => "View: Fold Level 6",
+            CommandId::FoldLevel7 => "View: Fold Level 7",
+            CommandId::GoToParentFold => "Go: Go to Parent Fold",
+            CommandId::GoToPreviousFold => "Go: Previous Fold",
+            CommandId::GoToNextFold => "Go: Next Fold",
+            CommandId::CreateFoldFromSelection => "Edit: Create Folding Range from Selection",
+            CommandId::RemoveManualFoldingRanges => "Edit: Remove Manual Folding Ranges",
+            CommandId::ToggleImportFold => "View: Toggle Import Fold",
             CommandId::AddCursorAbove => "Edit: Add Cursor Above",
             CommandId::AddCursorBelow => "Edit: Add Cursor Below",
             CommandId::AddCursorsToLineEnds => "Edit: Split Selection into Lines",
@@ -3155,6 +3326,42 @@ impl CommandId {
             CommandId::UndoWorkspaceReplace => "Workspace: Undo Last Replace",
             CommandId::ShowReplaceTransaction => "Workspace: Last Replace Transaction…",
             CommandId::ShowHistory => "File: Local History",
+            CommandId::TransformToSnakeCase => "Edit: Transform to Snake Case",
+            CommandId::TransformToCamelCase => "Edit: Transform to Camel Case",
+            CommandId::TransformToPascalCase => "Edit: Transform to Pascal Case",
+            CommandId::TransformToKebabCase => "Edit: Transform to Kebab Case",
+            CommandId::ReverseLines => "Edit: Reverse Lines",
+            CommandId::ShrinkSelection => "Edit: Shrink Selection",
+            CommandId::CursorUndo => "Edit: Undo Cursor Change",
+            CommandId::CursorRedo => "Edit: Redo Cursor Change",
+            CommandId::AddCursorsToTop => "Edit: Add Cursors to Top",
+            CommandId::AddCursorsToBottom => "Edit: Add Cursors to Bottom",
+            CommandId::FocusNextCursor => "Edit: Focus Next Cursor",
+            CommandId::FocusPreviousCursor => "Edit: Focus Previous Cursor",
+            CommandId::InsertLineBefore => "Edit: Insert Line Above",
+            CommandId::InsertLineAfter => "Edit: Insert Line Below",
+            CommandId::DeleteAllLeft => "Edit: Delete All Left",
+            CommandId::DeleteAllRight => "Edit: Delete All Right",
+            CommandId::DeleteInsideWord => "Edit: Delete Word",
+            CommandId::RemoveBrackets => "Edit: Remove Surrounding Brackets",
+            CommandId::InsertFinalNewLine => "Edit: Insert Final New Line",
+            CommandId::IndentationToSpaces => "Edit: Convert Indentation to Spaces",
+            CommandId::IndentationToTabs => "Edit: Convert Indentation to Tabs",
+            CommandId::DetectIndentation => "Edit: Detect Indentation from Content",
+            CommandId::AddLineComment => "Edit: Add Line Comment",
+            CommandId::RemoveLineComment => "Edit: Remove Line Comment",
+            CommandId::ToggleOvertype => "Edit: Toggle Overtype/Insert Mode",
+            CommandId::SetSelectionAnchor => "Edit: Set Selection Anchor",
+            CommandId::CancelSelectionAnchor => "Edit: Cancel Selection Anchor",
+            CommandId::GoToSelectionAnchor => "Edit: Go to Selection Anchor",
+            CommandId::SelectFromAnchorToCursor => "Edit: Select from Anchor to Cursor",
+            CommandId::ChangeAllOccurrences => "Edit: Change All Occurrences",
+            CommandId::InPlaceReplacePrevious => "Edit: Replace with Previous Value",
+            CommandId::InPlaceReplaceNext => "Edit: Replace with Next Value",
+            CommandId::GoToSymbolInFile => "Go: Go to Symbol in File…",
+            CommandId::InlineFind => "Search: Inline Find…",
+            CommandId::InlineReplace => "Search: Inline Replace…",
+            CommandId::InlineFindSelection => "Search: Inline Find Selection",
         }
     }
 
@@ -3208,10 +3415,30 @@ impl CommandId {
             CommandId::DuplicateSelection => "duplicate-selection",
             CommandId::Transpose => "transpose",
             CommandId::TransposeLetters => "transpose-letters",
+            CommandId::Fold => "fold",
+            CommandId::Unfold => "unfold",
             CommandId::ToggleFold => "toggle-fold",
             CommandId::FoldRecursively => "fold-recursively",
+            CommandId::UnfoldRecursively => "unfold-recursively",
+            CommandId::ToggleFoldRecursively => "toggle-fold-recursively",
             CommandId::FoldAll => "fold-all",
             CommandId::UnfoldAll => "unfold-all",
+            CommandId::FoldAllBlockComments => "fold-all-block-comments",
+            CommandId::FoldAllMarkerRegions => "fold-all-regions",
+            CommandId::UnfoldAllMarkerRegions => "unfold-all-regions",
+            CommandId::FoldLevel1 => "fold-level-1",
+            CommandId::FoldLevel2 => "fold-level-2",
+            CommandId::FoldLevel3 => "fold-level-3",
+            CommandId::FoldLevel4 => "fold-level-4",
+            CommandId::FoldLevel5 => "fold-level-5",
+            CommandId::FoldLevel6 => "fold-level-6",
+            CommandId::FoldLevel7 => "fold-level-7",
+            CommandId::GoToParentFold => "goto-parent-fold",
+            CommandId::GoToPreviousFold => "goto-previous-fold",
+            CommandId::GoToNextFold => "goto-next-fold",
+            CommandId::CreateFoldFromSelection => "create-fold-from-selection",
+            CommandId::RemoveManualFoldingRanges => "remove-manual-folding-ranges",
+            CommandId::ToggleImportFold => "toggle-import-fold",
             CommandId::AddCursorAbove => "add-cursor-above",
             CommandId::AddCursorBelow => "add-cursor-below",
             CommandId::AddCursorsToLineEnds => "add-cursors-to-line-ends",
@@ -3286,6 +3513,42 @@ impl CommandId {
             CommandId::UndoWorkspaceReplace => "undo-workspace-replace",
             CommandId::ShowReplaceTransaction => "show-replace-transaction",
             CommandId::ShowHistory => "show-history",
+            CommandId::TransformToSnakeCase => "transform-to-snake-case",
+            CommandId::TransformToCamelCase => "transform-to-camel-case",
+            CommandId::TransformToPascalCase => "transform-to-pascal-case",
+            CommandId::TransformToKebabCase => "transform-to-kebab-case",
+            CommandId::ReverseLines => "reverse-lines",
+            CommandId::ShrinkSelection => "shrink-selection",
+            CommandId::CursorUndo => "cursor-undo",
+            CommandId::CursorRedo => "cursor-redo",
+            CommandId::AddCursorsToTop => "add-cursors-to-top",
+            CommandId::AddCursorsToBottom => "add-cursors-to-bottom",
+            CommandId::FocusNextCursor => "focus-next-cursor",
+            CommandId::FocusPreviousCursor => "focus-previous-cursor",
+            CommandId::InsertLineBefore => "insert-line-before",
+            CommandId::InsertLineAfter => "insert-line-after",
+            CommandId::DeleteAllLeft => "delete-all-left",
+            CommandId::DeleteAllRight => "delete-all-right",
+            CommandId::DeleteInsideWord => "delete-inside-word",
+            CommandId::RemoveBrackets => "remove-brackets",
+            CommandId::InsertFinalNewLine => "insert-final-new-line",
+            CommandId::IndentationToSpaces => "indentation-to-spaces",
+            CommandId::IndentationToTabs => "indentation-to-tabs",
+            CommandId::DetectIndentation => "detect-indentation",
+            CommandId::AddLineComment => "add-line-comment",
+            CommandId::RemoveLineComment => "remove-line-comment",
+            CommandId::ToggleOvertype => "toggle-overtype",
+            CommandId::SetSelectionAnchor => "set-selection-anchor",
+            CommandId::CancelSelectionAnchor => "cancel-selection-anchor",
+            CommandId::GoToSelectionAnchor => "goto-selection-anchor",
+            CommandId::SelectFromAnchorToCursor => "select-from-anchor-to-cursor",
+            CommandId::ChangeAllOccurrences => "change-all-occurrences",
+            CommandId::InPlaceReplacePrevious => "in-place-replace-previous",
+            CommandId::InPlaceReplaceNext => "in-place-replace-next",
+            CommandId::GoToSymbolInFile => "goto-symbol-in-file",
+            CommandId::InlineFind => "inline-find",
+            CommandId::InlineReplace => "inline-replace",
+            CommandId::InlineFindSelection => "inline-find-selection",
         }
     }
 
@@ -3333,8 +3596,11 @@ impl CommandId {
             CommandId::DuplicateSelection => "ctrl-alt-shift-down",
             CommandId::Transpose => "ctrl-alt-shift-t",
             CommandId::TransposeLetters => "shift-alt-t",
+            CommandId::Fold => "ctrl-shift-[",
+            CommandId::Unfold => "ctrl-shift-]",
             CommandId::ToggleFold => "ctrl-alt-l",
             CommandId::FoldRecursively => "ctrl-alt-shift-l",
+            CommandId::UnfoldRecursively => "ctrl-alt-shift-]",
             CommandId::FoldAll => "ctrl-alt-[",
             CommandId::UnfoldAll => "ctrl-alt-]",
             CommandId::AddCursorAbove => "ctrl-alt-up",
@@ -3374,6 +3640,20 @@ impl CommandId {
             CommandId::FormatDocument => "shift-alt-f",
             CommandId::UndoWorkspaceReplace => "secondary-alt-z",
             CommandId::ShowHistory => "secondary-alt-h",
+            CommandId::ShrinkSelection => "shift-alt-left",
+            CommandId::CursorUndo => "secondary-u",
+            CommandId::CursorRedo => "secondary-shift-u",
+            CommandId::GoToSymbolInFile => "ctrl-alt-shift-o",
+            CommandId::InsertLineBefore => "ctrl-shift-enter",
+            CommandId::InsertLineAfter => "ctrl-enter",
+            CommandId::DeleteAllLeft => "ctrl-shift-backspace",
+            CommandId::DeleteAllRight => "ctrl-shift-delete",
+            CommandId::ToggleOvertype => "insert",
+            CommandId::InPlaceReplacePrevious => "ctrl-shift-,",
+            CommandId::InPlaceReplaceNext => "ctrl-shift-.",
+            CommandId::InlineFind => "ctrl-alt-f",
+            CommandId::InlineReplace => "ctrl-alt-r",
+            CommandId::InlineFindSelection => "ctrl-alt-e",
             _ => "",
         }
     }
@@ -3422,8 +3702,11 @@ impl CommandId {
             CommandId::DuplicateSelection => "Ctrl+Alt+Shift+↓",
             CommandId::Transpose => "Ctrl+Alt+Shift+T",
             CommandId::TransposeLetters => "Shift+Alt+T",
+            CommandId::Fold => "Ctrl+Shift+[",
+            CommandId::Unfold => "Ctrl+Shift+]",
             CommandId::ToggleFold => "Ctrl+Alt+L",
             CommandId::FoldRecursively => "Ctrl+Alt+Shift+L",
+            CommandId::UnfoldRecursively => "Ctrl+Alt+Shift+]",
             CommandId::FoldAll => "Ctrl+Alt+[",
             CommandId::UnfoldAll => "Ctrl+Alt+]",
             CommandId::AddCursorAbove => "Ctrl+Alt+↑",
@@ -3467,6 +3750,20 @@ impl CommandId {
             CommandId::FormatDocument => "Shift+Alt+F",
             CommandId::UndoWorkspaceReplace => "Ctrl+Alt+Z",
             CommandId::ShowHistory => "Ctrl+Alt+H",
+            CommandId::ShrinkSelection => "Shift+Alt+←",
+            CommandId::CursorUndo => "Ctrl+U",
+            CommandId::CursorRedo => "Ctrl+Shift+U",
+            CommandId::GoToSymbolInFile => "Ctrl+Alt+Shift+O",
+            CommandId::InsertLineBefore => "Ctrl+Shift+Enter",
+            CommandId::InsertLineAfter => "Ctrl+Enter",
+            CommandId::DeleteAllLeft => "Ctrl+Shift+Backspace",
+            CommandId::DeleteAllRight => "Ctrl+Shift+Delete",
+            CommandId::ToggleOvertype => "Insert",
+            CommandId::InPlaceReplacePrevious => "Ctrl+Shift+,",
+            CommandId::InPlaceReplaceNext => "Ctrl+Shift+.",
+            CommandId::InlineFind => "Ctrl+Alt+F",
+            CommandId::InlineReplace => "Ctrl+Alt+R",
+            CommandId::InlineFindSelection => "Ctrl+Alt+E",
             _ => "",
         }
     }
@@ -3499,10 +3796,66 @@ impl CommandId {
             CommandId::DuplicateSelection => Some("editor.action.duplicateSelection"),
             CommandId::Transpose => Some("editor.action.transpose"),
             CommandId::TransposeLetters => Some("editor.action.transposeLetters"),
+            CommandId::Fold => Some("editor.fold"),
+            CommandId::Unfold => Some("editor.unfold"),
             CommandId::ToggleFold => Some("editor.toggleFold"),
             CommandId::FoldRecursively => Some("editor.foldRecursively"),
+            CommandId::UnfoldRecursively => Some("editor.unfoldRecursively"),
+            CommandId::ToggleFoldRecursively => Some("editor.toggleFoldRecursively"),
             CommandId::FoldAll => Some("editor.foldAll"),
             CommandId::UnfoldAll => Some("editor.unfoldAll"),
+            CommandId::FoldAllBlockComments => Some("editor.foldAllBlockComments"),
+            CommandId::FoldAllMarkerRegions => Some("editor.foldAllMarkerRegions"),
+            CommandId::UnfoldAllMarkerRegions => Some("editor.unfoldAllMarkerRegions"),
+            CommandId::FoldLevel1 => Some("editor.foldLevel1"),
+            CommandId::FoldLevel2 => Some("editor.foldLevel2"),
+            CommandId::FoldLevel3 => Some("editor.foldLevel3"),
+            CommandId::FoldLevel4 => Some("editor.foldLevel4"),
+            CommandId::FoldLevel5 => Some("editor.foldLevel5"),
+            CommandId::FoldLevel6 => Some("editor.foldLevel6"),
+            CommandId::FoldLevel7 => Some("editor.foldLevel7"),
+            CommandId::GoToParentFold => Some("editor.gotoParentFold"),
+            CommandId::GoToPreviousFold => Some("editor.gotoPreviousFold"),
+            CommandId::GoToNextFold => Some("editor.gotoNextFold"),
+            CommandId::CreateFoldFromSelection => Some("editor.createFoldingRangeFromSelection"),
+            CommandId::RemoveManualFoldingRanges => Some("editor.removeManualFoldingRanges"),
+            CommandId::ToggleImportFold => Some("editor.toggleImportFold"),
+            CommandId::TransformToSnakeCase => Some("editor.action.transformToSnakecase"),
+            CommandId::TransformToCamelCase => Some("editor.action.transformToCamelcase"),
+            CommandId::TransformToPascalCase => Some("editor.action.transformToPascalcase"),
+            CommandId::TransformToKebabCase => Some("editor.action.transformToKebabcase"),
+            CommandId::ReverseLines => Some("editor.action.reverseLines"),
+            CommandId::ShrinkSelection => Some("editor.action.smartSelect.shrink"),
+            CommandId::CursorUndo => Some("cursorUndo"),
+            CommandId::CursorRedo => Some("cursorRedo"),
+            CommandId::AddCursorsToTop => Some("editor.action.addCursorsToTop"),
+            CommandId::AddCursorsToBottom => Some("editor.action.addCursorsToBottom"),
+            CommandId::FocusNextCursor => Some("editor.action.focusNextCursor"),
+            CommandId::FocusPreviousCursor => Some("editor.action.focusPreviousCursor"),
+            CommandId::InsertLineBefore => Some("editor.action.insertLineBefore"),
+            CommandId::InsertLineAfter => Some("editor.action.insertLineAfter"),
+            CommandId::DeleteAllLeft => Some("deleteAllLeft"),
+            CommandId::DeleteAllRight => Some("deleteAllRight"),
+            CommandId::DeleteInsideWord => Some("deleteInsideWord"),
+            CommandId::RemoveBrackets => Some("editor.action.removeBrackets"),
+            CommandId::InsertFinalNewLine => Some("editor.action.insertFinalNewLine"),
+            CommandId::IndentationToSpaces => Some("editor.action.indentationToSpaces"),
+            CommandId::IndentationToTabs => Some("editor.action.indentationToTabs"),
+            CommandId::DetectIndentation => Some("editor.action.detectIndentation"),
+            CommandId::AddLineComment => Some("editor.action.addCommentLine"),
+            CommandId::RemoveLineComment => Some("editor.action.removeCommentLine"),
+            CommandId::ToggleOvertype => Some("editor.action.toggleOvertypeInsertMode"),
+            CommandId::SetSelectionAnchor => Some("editor.action.setSelectionAnchor"),
+            CommandId::CancelSelectionAnchor => Some("editor.action.cancelSelectionAnchor"),
+            CommandId::GoToSelectionAnchor => Some("editor.action.goToSelectionAnchor"),
+            CommandId::SelectFromAnchorToCursor => Some("editor.action.selectFromAnchorToCursor"),
+            CommandId::ChangeAllOccurrences => Some("editor.action.changeAll"),
+            CommandId::InPlaceReplacePrevious => Some("editor.action.inPlaceReplace.up"),
+            CommandId::InPlaceReplaceNext => Some("editor.action.inPlaceReplace.down"),
+            CommandId::GoToSymbolInFile => Some("editor.action.quickOutline"),
+            CommandId::InlineFind => Some("actions.find"),
+            CommandId::InlineReplace => Some("editor.action.startFindReplaceAction"),
+            CommandId::InlineFindSelection => Some("actions.findWithSelection"),
             CommandId::AddCursorAbove => Some("editor.action.insertCursorAbove"),
             CommandId::AddCursorBelow => Some("editor.action.insertCursorBelow"),
             CommandId::AddCursorsToLineEnds => {
@@ -3515,6 +3868,45 @@ impl CommandId {
             CommandId::ReindentLines => Some("editor.action.reindentlines"),
             _ => None,
         }
+    }
+}
+
+fn session_folding_state(state: gpui_monaco::FoldingViewState) -> Option<session::FoldingState> {
+    if state.regions.is_empty() && !state.folded_imports {
+        return None;
+    }
+    Some(session::FoldingState {
+        line_count: state.line_count,
+        folded_imports: state.folded_imports,
+        regions: state
+            .regions
+            .into_iter()
+            .map(|region| session::FoldingRegionState {
+                start_row: region.start_row,
+                end_row: region.end_row,
+                is_collapsed: region.is_collapsed,
+                manual: region.manual,
+                checksum: region.checksum,
+            })
+            .collect(),
+    })
+}
+
+fn folding_view_state_from_session(state: &session::FoldingState) -> gpui_monaco::FoldingViewState {
+    gpui_monaco::FoldingViewState {
+        regions: state
+            .regions
+            .iter()
+            .map(|region| gpui_monaco::FoldingRegionState {
+                start_row: region.start_row,
+                end_row: region.end_row,
+                is_collapsed: region.is_collapsed,
+                manual: region.manual,
+                checksum: region.checksum,
+            })
+            .collect(),
+        line_count: state.line_count,
+        folded_imports: state.folded_imports,
     }
 }
 
@@ -5764,6 +6156,9 @@ struct Tab {
     /// Scroll position restored from the session while the document is still
     /// opening; applied once the backend is installed.
     pending_scroll: Option<f32>,
+    /// Folded/manual regions restored from the session while the document is
+    /// still opening; applied once the text editor is installed.
+    pending_folds: Option<session::FoldingState>,
 }
 
 #[derive(Clone)]
@@ -6002,6 +6397,11 @@ struct ZPad {
     workspace_symbol_cache_hits: usize,
     closed_tabs: Vec<PathBuf>,
     snippet_store: snippets::Store,
+    snippet_completions: completion::SnippetCompletionStore,
+    navigation: navigation::NavigationContext,
+    /// Main window handle used to finish cross-file navigation from an
+    /// editor event, where GPUI only supplies the app context.
+    window_handle: gpui::AnyWindowHandle,
     show_snippets: bool,
     snippet_query: String,
     snippet_sel: usize,
@@ -6154,9 +6554,6 @@ struct ZPad {
     git_hunk_preview: Option<GitHunkPreview>,
     nav_back: Vec<NavEntry>,
     nav_forward: Vec<NavEntry>,
-    definition_generation: u64,
-    definition_cancel: Option<Arc<AtomicBool>>,
-    definition_peek: Option<DefinitionPeekState>,
     /// Set while applying a history entry so it is not recorded again.
     nav_suppress: bool,
     /// Line/column requests from the command line, applied when their files
@@ -6228,6 +6625,7 @@ struct ZPad {
 
 impl ZPad {
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         settings: Settings,
         data_dir: PathBuf,
@@ -6235,9 +6633,12 @@ impl ZPad {
         restored: session::Session,
         initial: Vec<CliTarget>,
         instance_rx: Option<Receiver<Vec<String>>>,
+        snippet_completions: completion::SnippetCompletionStore,
+        navigation: navigation::NavigationContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        navigation.set_show_hidden(settings.show_hidden);
         let dark = zpad_theme::resolve(&settings.theme, true).dark;
         // Qem's mmap snapshot files can be as large as the source; keep them
         // in ZPad's cache instead of beside the user's document. Qem accepts
@@ -6473,6 +6874,9 @@ impl ZPad {
             workspace_symbol_cache_hits: 0,
             closed_tabs: Vec::new(),
             snippet_store,
+            snippet_completions,
+            navigation,
+            window_handle: window.window_handle(),
             show_snippets: false,
             snippet_query: String::new(),
             snippet_sel: 0,
@@ -6612,9 +7016,6 @@ impl ZPad {
             git_hunk_preview: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
-            definition_generation: 0,
-            definition_cancel: None,
-            definition_peek: None,
             nav_suppress: false,
             cli_goto: Vec::new(),
             pending_compare: None,
@@ -6661,6 +7062,7 @@ impl ZPad {
             window_state_persisted_at: Instant::now(),
         };
 
+        this.sync_snippet_completions();
         let restored_root = this.workspace.clone();
         this.set_workspace_root(restored_root, cx);
         this.watch_workspace(cx);
@@ -7432,6 +7834,7 @@ impl ZPad {
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
+            pending_folds: None,
         });
         doc
     }
@@ -7492,7 +7895,7 @@ impl ZPad {
         });
         let uri = path
             .as_ref()
-            .map(|path| format!("file://{}", path.display()))
+            .map(|path| navigation::file_uri(path).to_string())
             .unwrap_or_else(|| {
                 if let Some(original) = &language_path {
                     format!("history://{}", history::path_key(original))
@@ -11780,6 +12183,7 @@ impl ZPad {
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
+            pending_folds: None,
         };
         self.tabs.insert(index + 1, tab);
         self.set_pane_active(pane, index + 1);
@@ -11874,8 +12278,34 @@ impl ZPad {
         }
     }
 
-    /// Applies a session scroll position that arrived while the document was
-    /// still being prepared in the background.
+    fn restore_tab_folds(
+        &mut self,
+        index: usize,
+        folds: Option<session::FoldingState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folds) = folds else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if self.docs[tab.doc].is_pending() || self.docs[tab.doc].is_deferred() {
+            tab.pending_folds = Some(folds);
+            return;
+        }
+        if let Some(editor) = tab.editor.clone() {
+            let state = folding_view_state_from_session(&folds);
+            editor.update(cx, |editor, cx| {
+                editor.restore_folding_view_state(&state, cx);
+            });
+        } else {
+            tab.pending_folds = Some(folds);
+        }
+    }
+
+    /// Applies a session scroll position or folding state that arrived while
+    /// the document was still being prepared in the background.
     fn apply_pending_scroll(&mut self, doc_index: usize, cx: &mut Context<Self>) {
         let Some(index) = self
             .tabs
@@ -11887,6 +12317,14 @@ impl ZPad {
         };
         if let Some(scroll_y) = self.tabs[index].pending_scroll.take() {
             self.restore_tab_scroll(index, scroll_y, cx);
+        }
+        if let Some(folds) = self.tabs[index].pending_folds.take()
+            && let Some(editor) = self.tabs[index].editor.clone()
+        {
+            let state = folding_view_state_from_session(&folds);
+            editor.update(cx, |editor, cx| {
+                editor.restore_folding_view_state(&state, cx);
+            });
         }
     }
 
@@ -12047,6 +12485,7 @@ impl ZPad {
             preview_sync: None,
             preview_scroll_ratio: 0.0,
             pending_scroll: None,
+            pending_folds: None,
         });
         let index = self.tabs.len() - 1;
         self.focused_pane = pane;
@@ -12509,7 +12948,7 @@ impl ZPad {
         let settings = self.settings.clone();
         let uri = path
             .as_ref()
-            .map(|path| format!("file://{}", path.display()))
+            .map(|path| navigation::file_uri(path).to_string())
             .unwrap_or_else(|| format!("file:///untitled-{}.txt", self.docs[doc_index].id));
         let model_options = ModelOptions {
             tab_size: settings.tab_size,
@@ -12550,7 +12989,13 @@ impl ZPad {
                     "off" => LineNumbers::Off,
                     _ => LineNumbers::On,
                 },
-                folding: true,
+                folding: settings.folding,
+                show_folding_controls: match settings.folding_controls.as_str() {
+                    "mouseover" => ShowFoldingControls::Mouseover,
+                    "never" => ShowFoldingControls::Never,
+                    _ => ShowFoldingControls::Always,
+                },
+                folding_highlight: settings.folding_highlight,
                 word_wrap: if settings.soft_wrap {
                     WordWrap::On
                 } else {
@@ -12568,6 +13013,24 @@ impl ZPad {
                 },
                 guides: GuideOptions {
                     indentation: settings.show_guides,
+                    bracket_pairs: bracket_pair_guides_for(&settings.bracket_pair_guides),
+                    bracket_pairs_horizontal: bracket_pair_guides_for(
+                        &settings.bracket_pair_guides,
+                    ),
+                    ..Default::default()
+                },
+                color_decorators: settings.color_decorators,
+                smooth_scrolling: settings.smooth_scrolling,
+                overtype_on_paste: settings.overtype_on_paste,
+                overtype_cursor_style: overtype_cursor_style_for(&settings.overtype_cursor_style),
+                render_final_newline: render_final_newline_for(&settings.render_final_newline),
+                render_control_characters: settings.render_control_characters,
+                auto_indent: AutoIndent::Full,
+                auto_indent_on_paste: settings.auto_indent_on_paste,
+                selection_clipboard: settings.selection_clipboard,
+                unicode_highlight: UnicodeHighlightOptions {
+                    invisible_characters: settings.highlight_invisible,
+                    ambiguous_characters: settings.highlight_ambiguous,
                     ..Default::default()
                 },
                 auto_closing_brackets: if settings.auto_close {
@@ -12784,8 +13247,9 @@ impl ZPad {
             let prefs = document_prefs(&settings, doc.path.as_deref(), language.as_deref());
             let soft_wrap = prefs.soft_wrap;
             let max_line_length = prefs.editorconfig.max_line_length;
-            let degrade = doc.read_only
-                || doc.is_large()
+            let degrade = doc.is_large()
+                || doc.is_qem()
+                || doc.is_hex()
                 || doc.line_count > DEGRADE_LINES
                 || doc.size > DEGRADE_BYTES;
             editor.update(cx, |editor, cx| {
@@ -12796,7 +13260,13 @@ impl ZPad {
                             "off" => LineNumbers::Off,
                             _ => LineNumbers::On,
                         };
-                        options.folding = !degrade;
+                        options.folding = settings.folding && !degrade;
+                        options.show_folding_controls = match settings.folding_controls.as_str() {
+                            "mouseover" => ShowFoldingControls::Mouseover,
+                            "never" => ShowFoldingControls::Never,
+                            _ => ShowFoldingControls::Always,
+                        };
+                        options.folding_highlight = settings.folding_highlight;
                         options.word_wrap = if soft_wrap && !degrade {
                             WordWrap::On
                         } else {
@@ -12809,6 +13279,19 @@ impl ZPad {
                             _ => RenderWhitespace::Selection,
                         };
                         options.guides.indentation = settings.show_guides;
+                        let bracket_guides = bracket_pair_guides_for(&settings.bracket_pair_guides);
+                        options.guides.bracket_pairs = bracket_guides;
+                        options.guides.bracket_pairs_horizontal = bracket_guides;
+                        options.color_decorators = settings.color_decorators && !degrade;
+                        options.smooth_scrolling = settings.smooth_scrolling;
+                        options.overtype_on_paste = settings.overtype_on_paste;
+                        options.overtype_cursor_style =
+                            overtype_cursor_style_for(&settings.overtype_cursor_style);
+                        options.render_final_newline =
+                            render_final_newline_for(&settings.render_final_newline);
+                        options.render_control_characters = settings.render_control_characters;
+                        options.auto_indent_on_paste = settings.auto_indent_on_paste;
+                        options.selection_clipboard = settings.selection_clipboard;
                         options.rulers = max_line_length
                             .map(|column| {
                                 vec![Ruler {
@@ -12827,7 +13310,7 @@ impl ZPad {
                         options.column_selection = settings.column_selection;
                         options.unicode_highlight = UnicodeHighlightOptions {
                             invisible_characters: settings.highlight_invisible && !degrade,
-                            ambiguous_characters: false,
+                            ambiguous_characters: settings.highlight_ambiguous && !degrade,
                             ..Default::default()
                         };
                         options.word_based_suggestions = if settings.word_completion && !degrade {
@@ -13465,6 +13948,7 @@ impl ZPad {
 
     fn set_show_hidden(&mut self, value: bool, cx: &mut Context<Self>) {
         self.settings.show_hidden = value;
+        self.navigation.set_show_hidden(value);
         if let Some(root) = self.workspace.clone() {
             self.open_folders.clear();
             self.set_workspace_root(Some(root), cx);
@@ -13837,7 +14321,6 @@ impl ZPad {
         self.quick_open_scroll = UniformListScrollHandle::new();
         self.quick_results = Arc::new(Vec::new());
         self.quick_empty_message.clear();
-        self.definition_peek = None;
         self.show_command_palette = false;
         self.show_app_menu = false;
         self.show_recent = false;
@@ -14560,271 +15043,6 @@ impl ZPad {
         true
     }
 
-    fn active_identifier(&self, cx: &App) -> Option<(String, u32, usize)> {
-        let tab = self.active_tab()?;
-        let doc = self.docs.get(tab.doc)?;
-        let editor = tab.editor.as_ref()?;
-        let model = doc.model()?;
-        let head = editor.read(cx).selections().first()?.head;
-        let model = model.read(cx);
-        let rope = model.buffer().rope();
-        if head.row >= rope.line_count() {
-            return None;
-        }
-        let line = rope.line(head.row);
-        let (word, _) = identifier_at_utf16_column(&line, head.column)?;
-        Some((word, head.row, tab.doc))
-    }
-
-    fn goto_definition_target(
-        &mut self,
-        candidate: DefinitionCandidate,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if candidate.path.as_os_str().is_empty() {
-            self.goto_active_line(candidate.line, candidate.column, window, cx);
-        } else {
-            self.jump_to_file_location(
-                candidate.path,
-                candidate.line,
-                candidate.column,
-                window,
-                cx,
-            );
-        }
-    }
-
-    /// F12 jumps to the definition of the identifier under the cursor and
-    /// Alt+F12 opens a peek overlay first. Resolution is intentionally
-    /// lightweight: the current file's tree-sitter tags first, then other
-    /// open documents, then a bounded workspace tags scan. Every jump goes
-    /// through the normal navigation history (Back returns with Alt+Left).
-    fn go_to_definition(&mut self, peek: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.definition_generation = self.definition_generation.wrapping_add(1);
-        let generation = self.definition_generation;
-        if let Some(cancel) = self.definition_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.definition_peek = None;
-        let Some((word, cursor_row, doc_index)) = self.active_identifier(cx) else {
-            self.status = "Place the cursor on a symbol to go to its definition".into();
-            cx.notify();
-            return;
-        };
-        let Some(model) = self.docs[doc_index].model().cloned() else {
-            self.status = "Definition lookup needs an editable text document".into();
-            cx.notify();
-            return;
-        };
-        let (text, path, language_id) = {
-            let model = model.read(cx);
-            let rope = model.buffer().rope();
-            let text = if rope.len() <= 2 << 20 {
-                rope.text_for_range(0..rope.len())
-            } else {
-                String::new()
-            };
-            (
-                text,
-                self.docs[doc_index].path.clone(),
-                model.language_id().map(|id| id.to_string()),
-            )
-        };
-        let registry = gpui_monaco::language_registry(cx);
-        let local = if let Some(path) = path.as_deref() {
-            find_definition_in_text(path, &text, &word, Some(cursor_row), &registry, 8)
-        } else {
-            find_definition_in_language(&text, &word, language_id.as_deref(), &registry, 8)
-        };
-        if !local.is_empty() {
-            if peek {
-                self.definition_peek = Some(DefinitionPeekState {
-                    symbol: word,
-                    candidates: local,
-                    selected: 0,
-                });
-                self.status = "Peek definition · Enter jump · Esc close".into();
-                cx.notify();
-            } else {
-                self.record_navigation(cx);
-                self.goto_definition_target(local[0].clone(), window, cx);
-            }
-            return;
-        }
-        if text.is_empty() && path.is_some() {
-            self.status = "Definition lookup is limited to files under 2 MB".into();
-            cx.notify();
-            return;
-        }
-        let mut open_texts: Vec<(PathBuf, String)> = Vec::new();
-        for doc in &self.docs {
-            if doc.id == self.docs[doc_index].id {
-                continue;
-            }
-            let Some(path) = doc.path.clone() else {
-                continue;
-            };
-            let Some(model) = doc.model() else {
-                continue;
-            };
-            let text = {
-                let model = model.read(cx);
-                let rope = model.buffer().rope();
-                if rope.len() > 2 << 20 {
-                    continue;
-                }
-                rope.text_for_range(0..rope.len())
-            };
-            open_texts.push((path, text));
-            if open_texts.len() >= 8 {
-                break;
-            }
-        }
-        let root = self.workspace_symbol_root();
-        let show_hidden = self.settings.show_hidden;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.definition_cancel = Some(cancel.clone());
-        self.status = format!("Searching for definition of {word}…");
-        cx.notify();
-        let active_path = path.clone();
-        let word_for_scan = word.clone();
-        let word_for_ui = word.clone();
-        let registry_worker = registry.clone();
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            for (open_path, open_text) in open_texts {
-                if cancel.load(Ordering::Relaxed) {
-                    return Vec::new();
-                }
-                if active_path.as_ref() == Some(&open_path) {
-                    continue;
-                }
-                let found = find_definition_in_text(
-                    &open_path,
-                    &open_text,
-                    &word_for_scan,
-                    None,
-                    &registry_worker,
-                    8,
-                );
-                if !found.is_empty() {
-                    return found;
-                }
-            }
-            let Some(root) = root else {
-                return Vec::new();
-            };
-            let mut files = Vec::new();
-            collect_search_files_limited(
-                &root,
-                show_hidden,
-                &cancel,
-                WORKSPACE_SYMBOL_FILE_LIMIT.saturating_mul(4).max(1),
-                &mut files,
-            );
-            let mut found = Vec::new();
-            for file in files {
-                if cancel.load(Ordering::Relaxed) || found.len() >= 8 {
-                    break;
-                }
-                if active_path.as_ref() == Some(&file)
-                    || !languages::path_has_workspace_symbols(&file, &registry_worker)
-                {
-                    continue;
-                }
-                let Ok(meta) = std::fs::metadata(&file) else {
-                    continue;
-                };
-                if !meta.is_file() || meta.len() > 2 << 20 {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&file) else {
-                    continue;
-                };
-                let mut matches = find_definition_in_text(
-                    &file,
-                    &text,
-                    &word_for_scan,
-                    None,
-                    &registry_worker,
-                    8 - found.len(),
-                );
-                found.append(&mut matches);
-            }
-            found
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(candidates) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.definition_generation != generation {
-                    return;
-                }
-                this.definition_cancel = None;
-                if candidates.is_empty() {
-                    this.status = format!("No definition found for {word_for_ui}");
-                    cx.notify();
-                    return;
-                }
-                if peek {
-                    this.definition_peek = Some(DefinitionPeekState {
-                        symbol: word_for_ui,
-                        candidates,
-                        selected: 0,
-                    });
-                    this.status = "Peek definition · Enter jump · Esc close".into();
-                } else {
-                    this.record_navigation(cx);
-                    this.goto_definition_target(candidates[0].clone(), window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn definition_peek_key(
-        &mut self,
-        key: &gpui::Keystroke,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.definition_peek.is_none() {
-            return false;
-        }
-        match key.key.as_str() {
-            "escape" => {
-                self.definition_peek = None;
-                self.status.clear();
-                cx.notify();
-            }
-            "enter" => {
-                if let Some(state) = self.definition_peek.take()
-                    && let Some(candidate) = state.candidates.get(state.selected).cloned()
-                {
-                    self.record_navigation(cx);
-                    self.goto_definition_target(candidate, window, cx);
-                }
-                cx.notify();
-            }
-            "up" => {
-                if let Some(state) = self.definition_peek.as_mut() {
-                    state.selected = state.selected.saturating_sub(1);
-                }
-                cx.notify();
-            }
-            "down" => {
-                if let Some(state) = self.definition_peek.as_mut() {
-                    state.selected = (state.selected + 1).min(state.candidates.len() - 1);
-                }
-                cx.notify();
-            }
-            _ => {}
-        }
-        true
-    }
-
     fn workspace_symbol_root(&self) -> Option<PathBuf> {
         self.workspace.clone().or_else(|| {
             self.focused_index()
@@ -15191,64 +15409,6 @@ impl ZPad {
         true
     }
 
-    fn find_references(&mut self, cx: &mut Context<Self>) {
-        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
-            self.status = "Open a text document first".into();
-            cx.notify();
-            return;
-        };
-        let Some(model) = self.docs[doc_index].model().cloned() else {
-            self.status = "References need an editable text document".into();
-            cx.notify();
-            return;
-        };
-        let Some(editor) = self.active_tab().and_then(|tab| tab.editor.clone()) else {
-            return;
-        };
-        let cursor = editor
-            .read(cx)
-            .selections()
-            .first()
-            .map(|selection| selection.head)
-            .unwrap_or(PointUtf16::new(0, 0));
-        let word = {
-            let model = model.read(cx);
-            let rope = model.buffer().rope();
-            let offset = rope.point_utf16_to_offset(cursor).min(rope.len());
-            let text = rope.text_for_range(0..rope.len());
-            let bytes = text.as_bytes();
-            let mut offset = offset.min(bytes.len());
-            while offset > 0 && !bytes[offset - 1].is_ascii() {
-                offset -= 1;
-            }
-            let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-            let mut start = offset;
-            while start > 0 && is_word(bytes[start - 1]) {
-                start -= 1;
-            }
-            let mut end = offset;
-            while end < bytes.len() && is_word(bytes[end]) {
-                end += 1;
-            }
-            String::from_utf8_lossy(&bytes[start..end]).to_string()
-        };
-        if word.is_empty() {
-            self.status = "Place the cursor on an identifier to find references".into();
-            cx.notify();
-            return;
-        }
-        self.search_scope = SearchScope::Workspace;
-        self.search_query = word.clone();
-        self.search_case = true;
-        self.search_word = true;
-        self.search_regex = false;
-        self.search_hex = false;
-        self.open_search_panel(cx);
-        self.run_search(cx);
-        self.status = format!("Finding references to {word}…");
-        cx.notify();
-    }
-
     fn open_snippets(&mut self, cx: &mut Context<Self>) {
         self.show_snippets = true;
         self.snippet_query.clear();
@@ -15407,6 +15567,7 @@ impl ZPad {
             self.snippet_store.insert_snippet(form.group, snippet);
             self.status = "Snippet created".into();
         }
+        self.sync_snippet_completions();
         if let Err(err) = self.snippet_store.save() {
             self.status = format!("Snippet save failed: {err}");
         }
@@ -15421,6 +15582,7 @@ impl ZPad {
             .remove_snippet(group, snippet_index)
             .is_some()
         {
+            self.sync_snippet_completions();
             if let Err(err) = self.snippet_store.save() {
                 self.status = format!("Snippet save failed: {err}");
             } else {
@@ -15506,6 +15668,7 @@ impl ZPad {
                 }
             },
         }
+        self.sync_snippet_completions();
         if let Err(err) = self.snippet_store.save() {
             self.status = format!("Snippet save failed: {err}");
         }
@@ -15550,6 +15713,7 @@ impl ZPad {
             self.snippet_form = None;
         }
         self.snippet_sel = 0;
+        self.sync_snippet_completions();
         if let Err(err) = self.snippet_store.save() {
             self.status = format!("Snippet save failed: {err}");
         } else {
@@ -16494,8 +16658,18 @@ impl ZPad {
             CommandId::GoToLine => {
                 self.begin_prompt(PromptKind::GotoLine, String::new(), cx);
             }
-            CommandId::GoToDefinition => self.go_to_definition(false, window, cx),
-            CommandId::PeekDefinition => self.go_to_definition(true, window, cx),
+            CommandId::GoToDefinition => {
+                if self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+                    self.record_navigation(cx);
+                }
+                self.trigger_editor_action("editor.action.revealDefinition", window, cx);
+            }
+            CommandId::PeekDefinition => {
+                if self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+                    self.record_navigation(cx);
+                }
+                self.trigger_editor_action("editor.action.peekDefinition", window, cx);
+            }
             CommandId::FindAllMatches => self.find_all_matches_command(window, cx),
             CommandId::ToggleSidebar => self.toggle_sidebar(cx),
             CommandId::Fullscreen => window.toggle_fullscreen(),
@@ -16522,7 +16696,12 @@ impl ZPad {
             CommandId::CompareWithHead => self.compare_with_head(window, cx),
             CommandId::CompareHistory => self.compare_with_history(window, cx),
             CommandId::WorkspaceSymbols => self.open_workspace_symbols(cx),
-            CommandId::FindReferences => self.find_references(cx),
+            CommandId::FindReferences => {
+                if self.active_doc().is_some_and(|doc| doc.model().is_some()) {
+                    self.record_navigation(cx);
+                }
+                self.trigger_editor_action("editor.action.goToReferences", window, cx);
+            }
             CommandId::InsertSequence => self.begin_sequence(cx),
             CommandId::ToggleBookmark => self.toggle_bookmark(cx),
             CommandId::NextBookmark => self.goto_bookmark(true, window, cx),
@@ -17642,9 +17821,40 @@ impl ZPad {
                         this.refresh_status_bar_selection(cx);
                     }
                     this.perf.mark_state_updated();
+                } else if matches!(event, CodeEditorEvent::FoldingChanged) {
+                    this.schedule_session_save(cx);
+                } else if let CodeEditorEvent::OpenLocation(location)
+                | CodeEditorEvent::OpenLocationToSide(location) = event
+                {
+                    let location = location.clone();
+                    let window_handle = this.window_handle;
+                    cx.spawn(async move |this, cx| {
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.open_provider_location(location, window, cx);
+                            });
+                        });
+                    })
+                    .detach();
                 }
             },
         )
+    }
+
+    fn open_provider_location(
+        &mut self,
+        location: gpui_monaco::providers::Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = location.uri.as_deref().and_then(navigation::path_from_uri) else {
+            return;
+        };
+        self.record_navigation(cx);
+        let target = location.selection_range().start;
+        self.status.clear();
+        self.jump_to_file_location(path, target.row, target.column, window, cx);
+        cx.notify();
     }
 
     /// A click on the line-decoration strip jumps to a bookmark when that
@@ -18781,6 +18991,19 @@ impl ZPad {
     /// Replaces the workspace snapshot and invalidates any directory read
     /// still in flight for the previous workspace.
     fn set_workspace_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        let snippet_workspace = root.as_ref().map(|root| {
+            let name = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| root.display().to_string());
+            gpui_monaco::snippet::variables::SnippetWorkspace {
+                name,
+                folder: root.display().to_string(),
+            }
+        });
+        gpui_monaco::set_snippet_workspace(cx, snippet_workspace);
+        self.navigation.set_workspace_root(root.clone());
         self.tree_instance = self.tree_instance.wrapping_add(1);
         self.tree_tickets.clear();
         self.workspace_row_cache = None;
@@ -18790,6 +19013,10 @@ impl ZPad {
         if let Some(root) = root {
             self.request_tree_dir(root, cx);
         }
+    }
+
+    fn sync_snippet_completions(&self) {
+        completion::update_store(&self.snippet_completions, &self.snippet_store);
     }
 
     fn request_tree_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -25390,7 +25617,6 @@ impl ZPad {
         self.context_menu = None;
         self.tab_context = None;
         self.show_command_palette = false;
-        self.definition_peek = None;
         if self.tools.input.is_empty() && self.tools.output.is_empty() {
             // Convenience for the common "select text, open Tools" flow:
             // pre-fill a selection, but never surprise the user with the
@@ -26296,6 +26522,7 @@ impl ZPad {
                 if let Some(index) = index {
                     self.tabs[index].pinned = tab.pinned;
                     self.restore_tab_scroll(index, tab.scroll_y, cx);
+                    self.restore_tab_folds(index, tab.folds.clone(), cx);
                     indices.push(index);
                 }
             }
@@ -26335,6 +26562,12 @@ impl ZPad {
                     self.add_tab_for_doc(doc_index, PaneKind::Secondary, false, window, cx);
                 self.set_pane_active(PaneKind::Secondary, new_index);
                 self.restore_tab_scroll(new_index, scroll_y, cx);
+                let folds = restored
+                    .left
+                    .tabs
+                    .get(old_index)
+                    .and_then(|tab| tab.folds.clone());
+                self.restore_tab_folds(new_index, folds, cx);
             }
         }
         self.clamp_panes();
@@ -26373,11 +26606,15 @@ impl ZPad {
             if self.pane_active(pane) == Some(index) {
                 state.active = state.tabs.len() as isize;
             }
+            let folds = tab.editor.as_ref().and_then(|editor| {
+                session_folding_state(editor.read(cx).save_folding_view_state(cx))
+            });
             state.tabs.push(session::TabState {
                 path: Some(path.display().to_string()),
                 scroll_y,
                 encoding: Some(doc.encoding.id().to_string()),
                 pinned: tab.pinned,
+                folds,
                 ..Default::default()
             });
         }
@@ -28174,11 +28411,6 @@ impl Render for ZPad {
             .when_some(snippet_group_form.as_ref(), |el, form| {
                 el.child(snippet_group_form_overlay(
                     form, t.surface, t.border, t.text, t.muted, t.accent, cx,
-                ))
-            })
-            .when_some(self.definition_peek.clone(), |el, peek| {
-                el.child(definition_peek_overlay(
-                    &peek, t.surface, t.border, t.text, t.muted, t.accent, cx,
                 ))
             })
             .child(self.overlay_host_view.clone());
@@ -31707,59 +31939,19 @@ fn filter_goto_file_symbols(
         .collect()
 }
 
-fn utf16_column_to_byte(line: &str, column: u32) -> usize {
-    let mut units = 0u32;
-    for (index, ch) in line.char_indices() {
-        if units >= column {
-            return index;
-        }
-        units += ch.len_utf16() as u32;
-        if units > column {
-            return index;
-        }
-    }
-    line.len()
-}
-
-/// Extracts the ASCII identifier at a UTF-16 column on `line`, returning the
-/// word and its starting UTF-16 column. A cursor just past a word selects
-/// that word, matching Go to Definition from the end of an identifier.
-fn identifier_at_utf16_column(line: &str, column: u32) -> Option<(String, u32)> {
-    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let bytes = line.as_bytes();
-    let mut offset = utf16_column_to_byte(line, column).min(bytes.len());
-    if offset == bytes.len() || !is_word(bytes[offset]) {
-        if offset == 0 || !is_word(bytes[offset - 1]) {
-            return None;
-        }
-        offset -= 1;
-    }
-    let mut start = offset;
-    while start > 0 && is_word(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = offset + 1;
-    while end < bytes.len() && is_word(bytes[end]) {
-        end += 1;
-    }
-    if start == end {
-        return None;
-    }
-    let word = std::str::from_utf8(&bytes[start..end]).ok()?.to_string();
-    let start_column = line[..start].encode_utf16().count() as u32;
-    Some((word, start_column))
-}
-
 fn definition_preview_lines(text: &str, line0: u32) -> Vec<(u32, String)> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
+    let line_count = text.lines().count();
+    if line_count == 0 {
         return Vec::new();
     }
-    let center = (line0 as usize).min(lines.len() - 1);
+    let center = (line0 as usize).min(line_count - 1);
     let start = center.saturating_sub(2);
-    let end = (center + 12).min(lines.len());
-    (start..end)
-        .map(|index| (index as u32 + 1, clip_text(lines[index], 160)))
+    let end = (center + 12).min(line_count);
+    text.lines()
+        .enumerate()
+        .skip(start)
+        .take(end - start)
+        .map(|(index, line)| (index as u32 + 1, clip_text(line, 160)))
         .collect()
 }
 
@@ -31797,6 +31989,298 @@ fn definition_candidates_from_records(
         .collect()
 }
 
+/// Text larger than this uses a cheap line scan for definitions before
+/// falling back to the tree-sitter tags query. Parsing and querying every
+/// symbol of a multi-megabyte file costs hundreds of milliseconds; only the
+/// requested name matters for a go-to-definition request.
+const FAST_DEFINITION_SCAN_BYTES: usize = 128 * 1024;
+
+fn is_definition_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn definition_keyword_kind(keyword: &str) -> Option<&'static str> {
+    match keyword {
+        "fn" | "func" | "fun" | "def" | "function" | "sub" | "proc" => Some("function"),
+        "struct" => Some("struct"),
+        "enum" => Some("enum"),
+        "union" => Some("union"),
+        "trait" => Some("trait"),
+        "interface" => Some("interface"),
+        "class" | "object" | "record" => Some("class"),
+        "type" | "typedef" => Some("type"),
+        "mod" | "module" | "namespace" | "package" => Some("module"),
+        "macro" | "macro_rules" => Some("macro"),
+        "const" | "static" => Some("constant"),
+        "var" | "let" | "val" => Some("variable"),
+        _ => None,
+    }
+}
+
+fn is_c_family_language(language_id: &str) -> bool {
+    matches!(
+        language_id,
+        "c" | "cpp"
+            | "csharp"
+            | "java"
+            | "kotlin"
+            | "swift"
+            | "dart"
+            | "php"
+            | "zig"
+            | "javascript"
+            | "typescript"
+            | "typescriptreact"
+            | "javascriptreact"
+            | "jsx"
+            | "tsx"
+    )
+}
+
+fn strip_line_comment<'a>(language_id: &str, line: &'a str) -> &'a str {
+    let markers: &[&str] = match language_id {
+        "python" | "ruby" | "shell" | "bash" => &["#", "//"],
+        "sql" | "lua" => &["--", "//"],
+        "xml" | "html" => &["<!--"],
+        "ini" | "properties" => &["#", ";"],
+        _ => &["//"],
+    };
+    for marker in markers {
+        if let Some(index) = line.find(marker) {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+fn line_definition_kind(language_id: &str, prefix: &str, after: &str) -> Option<&'static str> {
+    let trimmed = prefix.trim_start();
+    let after_trimmed = after.trim_start();
+    if matches!(language_id, "shell" | "bash")
+        && trimmed.is_empty()
+        && after_trimmed.starts_with("()")
+        && after.contains('{')
+    {
+        return Some("function");
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let last_raw = *tokens.last()?;
+    let last = last_raw.trim_end_matches(['!', '*']).trim_end_matches('!');
+    let after_starts_paren = after_trimmed.starts_with('(');
+    let after_starts_generic_or_paren = after_starts_paren || after_trimmed.starts_with('<');
+
+    match language_id {
+        "rust" => match last.trim_end_matches('!') {
+            "fn" | "struct" | "enum" | "union" | "trait" | "type" | "mod" | "macro_rules"
+            | "macro" => definition_keyword_kind(last),
+            _ => None,
+        },
+        "go" => {
+            if last == "func" {
+                return Some("function");
+            }
+            if (tokens.first() == Some(&"func") || tokens.first() == Some(&"func,"))
+                && trimmed.contains(')')
+                && after_starts_paren
+            {
+                return Some("method");
+            }
+            match last {
+                "type" | "var" | "const" => definition_keyword_kind(last),
+                _ => None,
+            }
+        }
+        "python" => match last {
+            "def" | "class" => definition_keyword_kind(last),
+            _ => None,
+        },
+        "shell" | "bash" => {
+            if tokens.first() == Some(&"function") || last == "function" {
+                return Some("function");
+            }
+            if after_trimmed.starts_with("()") && (trimmed.is_empty() || !trimmed.contains(' ')) {
+                return Some("function");
+            }
+            None
+        }
+        "ruby" | "lua" => match last {
+            "def" | "function" | "class" | "module" => definition_keyword_kind(last),
+            _ => None,
+        },
+        "sql" => {
+            let lowered: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let creates = lowered.iter().any(|token| token == "create");
+            if creates
+                && lowered.iter().any(|token| {
+                    matches!(
+                        token.as_str(),
+                        "table"
+                            | "view"
+                            | "function"
+                            | "procedure"
+                            | "index"
+                            | "trigger"
+                            | "schema"
+                            | "type"
+                            | "sequence"
+                    )
+                })
+            {
+                return Some("class");
+            }
+            definition_keyword_kind(last)
+        }
+        id if is_c_family_language(id) => {
+            if let Some(kind) = definition_keyword_kind(last) {
+                return Some(kind);
+            }
+            if language_id == "php" && (after_starts_paren || after_starts_generic_or_paren) {
+                return Some("function");
+            }
+            // C/C++/Java/C#/JS/TS method or function definitions without an
+            // explicit declaration keyword: `int helper(`,
+            // `public static void helper(`, `void Class::helper(`.
+            if after_starts_paren || after_starts_generic_or_paren {
+                let last_char = trimmed.chars().next_back()?;
+                let token = last_raw.trim_end_matches(['!', '*']);
+                let control = matches!(
+                    token,
+                    "return"
+                        | "if"
+                        | "else"
+                        | "for"
+                        | "while"
+                        | "switch"
+                        | "case"
+                        | "do"
+                        | "new"
+                        | "delete"
+                        | "throw"
+                        | "yield"
+                        | "await"
+                        | "sizeof"
+                        | "typeof"
+                        | "assert"
+                        | "catch"
+                        | "try"
+                        | "finally"
+                        | "when"
+                        | "match"
+                        | "in"
+                        | "of"
+                        | "as"
+                        | "is"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "echo"
+                        | "print"
+                );
+                if !control
+                    && !last_raw.ends_with('=')
+                    && !last_raw.ends_with('.')
+                    && !last_raw.ends_with(',')
+                    && (is_definition_word_char(last_char)
+                        || last_char == ':'
+                        || last_char == '*'
+                        || last_char == '&')
+                {
+                    return Some("function");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fast_definition_candidates(
+    path: &Path,
+    text: &str,
+    name: &str,
+    cursor_line: Option<u32>,
+    language_id: &str,
+    limit: usize,
+) -> Vec<DefinitionCandidate> {
+    if name.is_empty() || !name.is_ascii() || limit == 0 {
+        return Vec::new();
+    }
+    let mut found: Vec<DefinitionCandidate> = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let code = strip_line_comment(language_id, line);
+        let trimmed = code.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("<!--")
+        {
+            continue;
+        }
+        let mut search_from = 0;
+        while let Some(relative) = code[search_from..].find(name) {
+            let start = search_from + relative;
+            let end = start + name.len();
+            let before_ok = code[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_definition_word_char(ch));
+            let after_ok = code[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !is_definition_word_char(ch));
+            search_from = end;
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let Some(kind) = line_definition_kind(language_id, &line[..start], &line[end..]) else {
+                continue;
+            };
+            let column = line[..start].encode_utf16().count() as u32;
+            found.push(DefinitionCandidate {
+                path: path.to_path_buf(),
+                line: line_index as u32,
+                column,
+                kind: kind.to_string(),
+                preview: definition_preview_lines(text, line_index as u32),
+            });
+            if found.len() >= limit.saturating_mul(4).max(limit) {
+                break;
+            }
+        }
+    }
+    found.sort_unstable_by(|a, b| {
+        let distance = |candidate: &DefinitionCandidate| {
+            cursor_line.map_or(0, |line| line.abs_diff(candidate.line))
+        };
+        distance(a)
+            .cmp(&distance(b))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    found.truncate(limit);
+    found
+}
+
+fn fast_definition_candidates_for_path(
+    path: &Path,
+    text: &str,
+    name: &str,
+    cursor_line: Option<u32>,
+    registry: &gpui_monaco::syntax::LanguageRegistry,
+    limit: usize,
+) -> Vec<DefinitionCandidate> {
+    if text.len() <= FAST_DEFINITION_SCAN_BYTES {
+        return Vec::new();
+    }
+    let Some(language) = registry.language_for_path(path) else {
+        return Vec::new();
+    };
+    fast_definition_candidates(path, text, name, cursor_line, &language.id, limit)
+}
+
 fn find_definition_in_text(
     path: &Path,
     text: &str,
@@ -31807,6 +32291,10 @@ fn find_definition_in_text(
 ) -> Vec<DefinitionCandidate> {
     if text.len() > 2 << 20 {
         return Vec::new();
+    }
+    let fast = fast_definition_candidates_for_path(path, text, name, cursor_line, registry, limit);
+    if !fast.is_empty() {
+        return fast;
     }
     let records = languages::workspace_symbols_for_text_with_registry(path, text, registry);
     definition_candidates_from_records(path, text, records, name, cursor_line, limit)
@@ -31825,6 +32313,12 @@ fn find_definition_in_language(
     let Some(language_id) = language_id else {
         return Vec::new();
     };
+    if text.len() > FAST_DEFINITION_SCAN_BYTES {
+        let fast = fast_definition_candidates(Path::new(""), text, name, None, language_id, limit);
+        if !fast.is_empty() {
+            return fast;
+        }
+    }
     let records = languages::workspace_symbols_for_language_id(language_id, text, registry);
     definition_candidates_from_records(Path::new(""), text, records, name, None, limit)
 }
@@ -35939,158 +36433,6 @@ fn workspace_symbol_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn definition_peek_overlay(
-    state: &DefinitionPeekState,
-    surface: u32,
-    border: u32,
-    text: u32,
-    muted: u32,
-    accent: u32,
-    cx: &mut Context<ZPad>,
-) -> AnyElement {
-    let Some(candidate) = state.candidates.get(state.selected).cloned() else {
-        return div().into_any_element();
-    };
-    let target_line = candidate.line + 1;
-    let target_label = format!(
-        "{}:{}:{}",
-        clip_text(&candidate.path.display().to_string(), 64),
-        target_line,
-        candidate.column + 1
-    );
-    let count = state.candidates.len();
-    let position = format!(
-        "{}/{}{}",
-        state.selected + 1,
-        count,
-        if count > 1 { " · ↑↓ switch" } else { "" }
-    );
-    let mut code = div()
-        .id("definition-peek-code")
-        .flex()
-        .flex_col()
-        .gap(px(1.))
-        .p(px(8.))
-        .rounded(px(6.))
-        .bg(rgba(border))
-        .overflow_hidden();
-    if candidate.preview.is_empty() {
-        code = code.child(
-            div()
-                .p(px(6.))
-                .text_size(px(11.))
-                .text_color(rgba(muted))
-                .child("No source preview"),
-        );
-    }
-    for (line_no, line) in candidate.preview.iter().cloned() {
-        let is_target = line_no == target_line;
-        code = code.child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(10.))
-                .px(px(5.))
-                .rounded(px(3.))
-                .when(is_target, |el| el.bg(rgba(accent)))
-                .child(
-                    div()
-                        .w(px(34.))
-                        .flex_shrink_0()
-                        .text_size(px(10.))
-                        .text_color(rgba(if is_target { text } else { muted }))
-                        .child(format!("{line_no:>4}")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .font_family(DEFAULT_EDITOR_FONT)
-                        .text_size(px(11.5))
-                        .text_color(rgba(text))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(line),
-                ),
-        );
-    }
-    let close_view = cx.entity().downgrade();
-    let close_backdrop = cx.entity().downgrade();
-    div()
-        .id("definition-peek-backdrop")
-        .absolute()
-        .inset(px(0.))
-        .flex()
-        .justify_center()
-        .bg(gpui::rgba(0x00000033))
-        .occlude()
-        .on_click(move |_, _, cx| {
-            let _ = close_backdrop.update(cx, |this, cx| {
-                this.definition_peek = None;
-                this.status.clear();
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .id("definition-peek")
-                .absolute()
-                .top(px(96.))
-                .w(px(720.))
-                .on_click(move |_, _, cx| {
-                    let _ = close_view.update(cx, |_, cx| cx.stop_propagation());
-                })
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .p(px(12.))
-                .rounded(px(12.))
-                .bg(rgba(surface))
-                .border(px(1.))
-                .border_color(rgba(border))
-                .shadow_lg()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgba(text))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(format!(
-                                    "Definition · {} · {}",
-                                    state.symbol, candidate.kind
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(10.))
-                                .text_color(rgba(muted))
-                                .child(target_label),
-                        ),
-                )
-                .child(code)
-                .child(
-                    div()
-                        .px(px(4.))
-                        .flex()
-                        .justify_between()
-                        .text_size(px(10.))
-                        .text_color(rgba(muted))
-                        .child(format!("Enter jump · Esc close · {position}"))
-                        .child("Alt+F12 peek · F12 jump"),
-                ),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
 fn quick_open_overlay(
     items: Arc<Vec<GotoAnythingItem>>,
     query: &str,
@@ -36934,6 +37276,10 @@ fn app_menu_overlay(
                 CommandId::PeekDefinition,
                 CommandId::FindAllMatches,
                 CommandId::MarkSearchResults,
+                CommandId::InlineFind,
+                CommandId::InlineReplace,
+                CommandId::InlineFindSelection,
+                CommandId::GoToSymbolInFile,
             ][..],
         ),
         (
@@ -36954,6 +37300,8 @@ fn app_menu_overlay(
                 CommandId::SkipNextOccurrence,
                 CommandId::DuplicateSelection,
                 CommandId::TransposeLetters,
+                CommandId::CreateFoldFromSelection,
+                CommandId::RemoveManualFoldingRanges,
                 CommandId::InsertSequence,
                 CommandId::ToggleBlockSelection,
                 CommandId::BlockInsertLeft,
@@ -36983,6 +37331,38 @@ fn app_menu_overlay(
                 CommandId::UpperCase,
                 CommandId::LowerCase,
                 CommandId::TitleCase,
+                CommandId::TransformToSnakeCase,
+                CommandId::TransformToCamelCase,
+                CommandId::TransformToPascalCase,
+                CommandId::TransformToKebabCase,
+                CommandId::ReverseLines,
+                CommandId::ShrinkSelection,
+                CommandId::CursorUndo,
+                CommandId::CursorRedo,
+                CommandId::AddCursorsToTop,
+                CommandId::AddCursorsToBottom,
+                CommandId::FocusNextCursor,
+                CommandId::FocusPreviousCursor,
+                CommandId::InsertLineBefore,
+                CommandId::InsertLineAfter,
+                CommandId::DeleteAllLeft,
+                CommandId::DeleteAllRight,
+                CommandId::DeleteInsideWord,
+                CommandId::RemoveBrackets,
+                CommandId::InsertFinalNewLine,
+                CommandId::IndentationToSpaces,
+                CommandId::IndentationToTabs,
+                CommandId::DetectIndentation,
+                CommandId::AddLineComment,
+                CommandId::RemoveLineComment,
+                CommandId::ToggleOvertype,
+                CommandId::SetSelectionAnchor,
+                CommandId::CancelSelectionAnchor,
+                CommandId::GoToSelectionAnchor,
+                CommandId::SelectFromAnchorToCursor,
+                CommandId::ChangeAllOccurrences,
+                CommandId::InPlaceReplacePrevious,
+                CommandId::InPlaceReplaceNext,
             ][..],
         ),
         (
@@ -37000,9 +37380,28 @@ fn app_menu_overlay(
                 CommandId::ToggleFunctionList,
                 CommandId::ToggleMinimap,
                 CommandId::ToggleIndentGuides,
+                CommandId::Fold,
+                CommandId::Unfold,
                 CommandId::ToggleFold,
+                CommandId::FoldRecursively,
+                CommandId::UnfoldRecursively,
+                CommandId::ToggleFoldRecursively,
                 CommandId::FoldAll,
                 CommandId::UnfoldAll,
+                CommandId::FoldAllBlockComments,
+                CommandId::FoldAllMarkerRegions,
+                CommandId::UnfoldAllMarkerRegions,
+                CommandId::FoldLevel1,
+                CommandId::FoldLevel2,
+                CommandId::FoldLevel3,
+                CommandId::FoldLevel4,
+                CommandId::FoldLevel5,
+                CommandId::FoldLevel6,
+                CommandId::FoldLevel7,
+                CommandId::GoToParentFold,
+                CommandId::GoToPreviousFold,
+                CommandId::GoToNextFold,
+                CommandId::ToggleImportFold,
                 CommandId::CompareOpenTabs,
                 CommandId::CompareWithFile,
                 CommandId::CompareWithRecent,
@@ -39565,6 +39964,7 @@ fn settings_overlay(
     let indent_detect_visible = m("indent detection detect auto");
     let indent_guides_visible = m("indent guides rainbow");
     let sticky_scroll_visible = m("sticky scroll headers outline");
+    let folding_visible = m("code folding fold collapse unfold gutter region");
     let word_completion_visible = m("word autocomplete completion suggest");
     let tab_completion_visible = m("tab completion accept suggestion");
     let multi_cursor_visible = m("ctrl click multi cursor alt");
@@ -39572,6 +39972,16 @@ fn settings_overlay(
     let minimap_visible = m("minimap document map overview");
     let whitespace_visible = m("whitespace trailing render characters");
     let invisible_visible = m("invisible unicode zero width highlight characters");
+    let ambiguous_visible = m("ambiguous unicode lookalike homoglyph confusable highlight");
+    let bracket_guides_visible = m("bracket guides pair matching rainbow");
+    let color_decorators_visible = m("color decorators swatch picker hex rgb css");
+    let smooth_scrolling_visible = m("smooth scroll scrolling animation");
+    let overtype_visible = m("overtype insert paste overwrite mode");
+    let overtype_cursor_visible = m("overtype cursor style block line underline");
+    let final_newline_visible = m("final newline trailing line number");
+    let control_chars_visible = m("control characters render symbols ascii");
+    let paste_indent_visible = m("auto indent paste");
+    let selection_clipboard_visible = m("selection clipboard primary x11 linux");
     let auto_close_visible = m("auto close brackets parentheses quotes");
     let line_ending_visible = m("default line ending eol lf crlf cr");
     let hidden_files_visible = m("show hidden files dotfiles");
@@ -39585,6 +39995,7 @@ fn settings_overlay(
         || indent_detect_visible
         || indent_guides_visible
         || sticky_scroll_visible
+        || folding_visible
         || word_completion_visible
         || tab_completion_visible
         || multi_cursor_visible
@@ -39592,6 +40003,16 @@ fn settings_overlay(
         || minimap_visible
         || whitespace_visible
         || invisible_visible
+        || ambiguous_visible
+        || bracket_guides_visible
+        || color_decorators_visible
+        || smooth_scrolling_visible
+        || overtype_visible
+        || overtype_cursor_visible
+        || final_newline_visible
+        || control_chars_visible
+        || paste_indent_visible
+        || selection_clipboard_visible
         || auto_close_visible
         || line_ending_visible
         || hidden_files_visible
@@ -40324,6 +40745,110 @@ fn settings_overlay(
                 .child(
                     div()
                         .flex()
+                        .when(!folding_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Code folding"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-folding",
+                            if settings.folding { "On" } else { "Off" },
+                            settings.folding,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.folding = !this.settings.folding;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!folding_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Fold controls"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(settings_choice(
+                                    "setting-choice-folding-controls-always",
+                                    "Always",
+                                    settings.folding_controls == "always",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.folding_controls = "always".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-folding-controls-hover",
+                                    "Hover",
+                                    settings.folding_controls == "mouseover",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.folding_controls = "mouseover".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-folding-controls-never",
+                                    "Never",
+                                    settings.folding_controls == "never",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.folding_controls = "never".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!folding_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Highlight folded regions"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-folding-highlight",
+                            if settings.folding_highlight { "On" } else { "Off" },
+                            settings.folding_highlight,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.folding_highlight = !this.settings.folding_highlight;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
                         .when(!word_completion_visible, |el| el.hidden())
                         .items_center()
                         .justify_between()
@@ -40400,6 +40925,16 @@ fn settings_overlay(
                                 this.editor_preferences_changed(cx);
                             },
                         )),
+                )
+                .child(
+                    div()
+                        .when(!multi_cursor_visible, |el| el.hidden())
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(
+                            "On: Ctrl/Cmd-click adds a cursor and Alt-click goes to definition. \
+                             Alt-click: Alt-click adds a cursor and Ctrl/Cmd-click goes to definition.",
+                        ),
                 )
                 .child(
                     div()
@@ -40499,6 +41034,360 @@ fn settings_overlay(
                             |this, cx| {
                                 this.settings.highlight_invisible =
                                     !this.settings.highlight_invisible;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!ambiguous_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Highlight ambiguous Unicode"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-ambiguous-characters",
+                            if settings.highlight_ambiguous {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            settings.highlight_ambiguous,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.highlight_ambiguous =
+                                    !this.settings.highlight_ambiguous;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!bracket_guides_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Bracket pair guides"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(settings_choice(
+                                    "setting-choice-bracket-guides-off",
+                                    "Off",
+                                    settings.bracket_pair_guides == "off",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.bracket_pair_guides = "off".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-bracket-guides-active",
+                                    "Active",
+                                    settings.bracket_pair_guides == "active",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.bracket_pair_guides = "active".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-bracket-guides-on",
+                                    "On",
+                                    settings.bracket_pair_guides == "on",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.bracket_pair_guides = "on".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!color_decorators_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Color decorators"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-color-decorators",
+                            if settings.color_decorators { "On" } else { "Off" },
+                            settings.color_decorators,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.color_decorators = !this.settings.color_decorators;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!smooth_scrolling_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Smooth scrolling"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-smooth-scrolling",
+                            if settings.smooth_scrolling { "On" } else { "Off" },
+                            settings.smooth_scrolling,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.smooth_scrolling = !this.settings.smooth_scrolling;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!overtype_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Overtype on paste"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-overtype-on-paste",
+                            if settings.overtype_on_paste { "On" } else { "Off" },
+                            settings.overtype_on_paste,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.overtype_on_paste =
+                                    !this.settings.overtype_on_paste;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!overtype_cursor_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Overtype cursor"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(settings_choice(
+                                    "setting-choice-overtype-cursor-block",
+                                    "Block",
+                                    settings.overtype_cursor_style == "block",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.overtype_cursor_style = "block".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-overtype-cursor-line",
+                                    "Line",
+                                    settings.overtype_cursor_style == "line",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.overtype_cursor_style = "line".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-overtype-cursor-underline",
+                                    "Underline",
+                                    settings.overtype_cursor_style == "underline",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.overtype_cursor_style = "underline".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!final_newline_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Final newline"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(settings_choice(
+                                    "setting-choice-final-newline-on",
+                                    "On",
+                                    settings.render_final_newline == "on",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.render_final_newline = "on".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-final-newline-dimmed",
+                                    "Dimmed",
+                                    settings.render_final_newline == "dimmed",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.render_final_newline = "dimmed".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "setting-choice-final-newline-off",
+                                    "Off",
+                                    settings.render_final_newline == "off",
+                                    accent,
+                                    border,
+                                    cx,
+                                    |this, cx| {
+                                        this.settings.render_final_newline = "off".into();
+                                        this.editor_preferences_changed(cx);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!control_chars_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Render control characters"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-render-control-characters",
+                            if settings.render_control_characters {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            settings.render_control_characters,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.render_control_characters =
+                                    !this.settings.render_control_characters;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!paste_indent_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Auto-indent on paste"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-auto-indent-paste",
+                            if settings.auto_indent_on_paste {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            settings.auto_indent_on_paste,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.auto_indent_on_paste =
+                                    !this.settings.auto_indent_on_paste;
+                                this.editor_preferences_changed(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!selection_clipboard_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Selection clipboard"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-selection-clipboard",
+                            if settings.selection_clipboard { "On" } else { "Off" },
+                            settings.selection_clipboard,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.settings.selection_clipboard =
+                                    !this.settings.selection_clipboard;
                                 this.editor_preferences_changed(cx);
                             },
                         )),
@@ -41155,6 +42044,24 @@ fn main() {
             "application run"
         );
         gpui_monaco::init(cx);
+        // ZPad uses Ctrl+Shift+O for Open Folder; move the engine's Go to
+        // Symbol shortcut so the context-menu hint and ZPad's command agree.
+        let _ = gpui_monaco::add_keybinding_rules(
+            cx,
+            vec![
+                gpui_monaco::KeybindingRule::remove(
+                    "secondary-shift-o",
+                    "editor.action.quickOutline",
+                ),
+                gpui_monaco::KeybindingRule::new("ctrl-alt-shift-o", "editor.action.quickOutline"),
+                // Ctrl+F2 toggles bookmarks in ZPad; keep Change All
+                // Occurrences on Ctrl+Shift+L, which ZPad also uses.
+                gpui_monaco::KeybindingRule::remove(
+                    "secondary-f2",
+                    "code_editor::SelectAllOccurrences",
+                ),
+            ],
+        );
         let zpad_actions = [
             ("zpad.toggle-bookmark", "ZPad: Toggle Bookmark", 1.0),
             ("zpad.toggle-hex", "ZPad: Toggle Hex Mode", 2.0),
@@ -41174,6 +42081,327 @@ fn main() {
             )
             .context_menu("zpad", order);
             let _ = gpui_monaco::add_editor_action(cx, action);
+        }
+        // Right-click editor menu: folding group. These run the engine's
+        // folding methods directly and only show while folding is enabled.
+        let fold_precondition = |editor: &CodeEditor, _cx: &gpui::App| editor.options().folding;
+        let folding_actions = [
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.fold",
+                "Fold",
+                |editor, _window, cx| editor.fold(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 0.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.unfold",
+                "Unfold",
+                |editor, _window, cx| editor.unfold(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 1.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.toggle",
+                "Toggle Fold",
+                |editor, _window, cx| editor.toggle_fold(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 2.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.fold-recursively",
+                "Fold Recursively",
+                |editor, _window, cx| editor.fold_recursively(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 3.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.unfold-recursively",
+                "Unfold Recursively",
+                |editor, _window, cx| editor.unfold_recursively(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 4.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.fold-all",
+                "Fold All",
+                |editor, _window, cx| editor.fold_all(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 5.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.unfold-all",
+                "Unfold All",
+                |editor, _window, cx| editor.unfold_all(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 6.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.fold-comments",
+                "Fold All Block Comments",
+                |editor, _window, cx| editor.fold_all_block_comments(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 7.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.fold-regions",
+                "Fold All Regions",
+                |editor, _window, cx| editor.fold_all_marker_regions(true, cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 8.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.unfold-regions",
+                "Unfold All Regions",
+                |editor, _window, cx| editor.fold_all_marker_regions(false, cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 9.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.goto-parent",
+                "Go to Parent Fold",
+                |editor, _window, cx| editor.go_to_parent_fold(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 10.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.create",
+                "Create Folding Range from Selection",
+                |editor, _window, cx| editor.create_fold_from_selection(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 11.0),
+            gpui_monaco::EditorActionDescriptor::new(
+                "zpad.folding.remove-manual",
+                "Remove Manual Folding Ranges",
+                |editor, _window, cx| editor.remove_manual_folding_ranges(cx),
+            )
+            .precondition(fold_precondition)
+            .context_menu("folding", 12.0),
+        ];
+        for action in folding_actions {
+            let _ = gpui_monaco::add_editor_action(cx, action);
+        }
+        // Right-click editor menu: additional built-in editing commands.
+        // Each entry dispatches the engine action directly so it shares the
+        // same implementation as the command palette and shortcuts.
+        let editing_actions: &[(&str, &str, &str, bool)] = &[
+            (
+                "zpad.edit.transform-snake",
+                "Transform to Snake Case",
+                "editor.action.transformToSnakecase",
+                true,
+            ),
+            (
+                "zpad.edit.transform-camel",
+                "Transform to Camel Case",
+                "editor.action.transformToCamelcase",
+                true,
+            ),
+            (
+                "zpad.edit.transform-pascal",
+                "Transform to Pascal Case",
+                "editor.action.transformToPascalcase",
+                true,
+            ),
+            (
+                "zpad.edit.transform-kebab",
+                "Transform to Kebab Case",
+                "editor.action.transformToKebabcase",
+                true,
+            ),
+            (
+                "zpad.edit.reverse-lines",
+                "Reverse Lines",
+                "editor.action.reverseLines",
+                true,
+            ),
+            (
+                "zpad.edit.shrink-selection",
+                "Shrink Selection",
+                "editor.action.smartSelect.shrink",
+                false,
+            ),
+            (
+                "zpad.edit.cursor-undo",
+                "Undo Cursor Change",
+                "cursorUndo",
+                false,
+            ),
+            (
+                "zpad.edit.cursor-redo",
+                "Redo Cursor Change",
+                "cursorRedo",
+                false,
+            ),
+            (
+                "zpad.edit.cursors-top",
+                "Add Cursors to Top",
+                "editor.action.addCursorsToTop",
+                false,
+            ),
+            (
+                "zpad.edit.cursors-bottom",
+                "Add Cursors to Bottom",
+                "editor.action.addCursorsToBottom",
+                false,
+            ),
+            (
+                "zpad.edit.focus-next-cursor",
+                "Focus Next Cursor",
+                "editor.action.focusNextCursor",
+                false,
+            ),
+            (
+                "zpad.edit.focus-previous-cursor",
+                "Focus Previous Cursor",
+                "editor.action.focusPreviousCursor",
+                false,
+            ),
+            (
+                "zpad.edit.insert-line-before",
+                "Insert Line Above",
+                "editor.action.insertLineBefore",
+                true,
+            ),
+            (
+                "zpad.edit.insert-line-after",
+                "Insert Line Below",
+                "editor.action.insertLineAfter",
+                true,
+            ),
+            (
+                "zpad.edit.delete-all-left",
+                "Delete All Left",
+                "deleteAllLeft",
+                true,
+            ),
+            (
+                "zpad.edit.delete-all-right",
+                "Delete All Right",
+                "deleteAllRight",
+                true,
+            ),
+            (
+                "zpad.edit.delete-word",
+                "Delete Word",
+                "deleteInsideWord",
+                true,
+            ),
+            (
+                "zpad.edit.remove-brackets",
+                "Remove Surrounding Brackets",
+                "editor.action.removeBrackets",
+                true,
+            ),
+            (
+                "zpad.edit.insert-final-newline",
+                "Insert Final New Line",
+                "editor.action.insertFinalNewLine",
+                true,
+            ),
+            (
+                "zpad.edit.indentation-spaces",
+                "Convert Indentation to Spaces",
+                "editor.action.indentationToSpaces",
+                true,
+            ),
+            (
+                "zpad.edit.indentation-tabs",
+                "Convert Indentation to Tabs",
+                "editor.action.indentationToTabs",
+                true,
+            ),
+            (
+                "zpad.edit.detect-indentation",
+                "Detect Indentation from Content",
+                "editor.action.detectIndentation",
+                true,
+            ),
+            (
+                "zpad.edit.add-line-comment",
+                "Add Line Comment",
+                "editor.action.addCommentLine",
+                true,
+            ),
+            (
+                "zpad.edit.remove-line-comment",
+                "Remove Line Comment",
+                "editor.action.removeCommentLine",
+                true,
+            ),
+            (
+                "zpad.edit.toggle-overtype",
+                "Toggle Overtype/Insert Mode",
+                "editor.action.toggleOvertypeInsertMode",
+                false,
+            ),
+            (
+                "zpad.edit.set-selection-anchor",
+                "Set Selection Anchor",
+                "editor.action.setSelectionAnchor",
+                false,
+            ),
+            (
+                "zpad.edit.go-to-selection-anchor",
+                "Go to Selection Anchor",
+                "editor.action.goToSelectionAnchor",
+                false,
+            ),
+            (
+                "zpad.edit.select-from-anchor",
+                "Select from Anchor to Cursor",
+                "editor.action.selectFromAnchorToCursor",
+                false,
+            ),
+            (
+                "zpad.edit.cancel-selection-anchor",
+                "Cancel Selection Anchor",
+                "editor.action.cancelSelectionAnchor",
+                false,
+            ),
+            (
+                "zpad.edit.in-place-previous",
+                "Replace with Previous Value",
+                "editor.action.inPlaceReplace.up",
+                true,
+            ),
+            (
+                "zpad.edit.in-place-next",
+                "Replace with Next Value",
+                "editor.action.inPlaceReplace.down",
+                true,
+            ),
+            (
+                "zpad.edit.inline-find",
+                "Find in File (Inline)...",
+                "actions.find",
+                false,
+            ),
+            (
+                "zpad.edit.inline-replace",
+                "Replace in File (Inline)...",
+                "editor.action.startFindReplaceAction",
+                false,
+            ),
+            (
+                "zpad.edit.inline-find-selection",
+                "Find Selection (Inline)",
+                "actions.findWithSelection",
+                false,
+            ),
+        ];
+        for (index, (id, label, action_id, writable)) in editing_actions.iter().copied().enumerate()
+        {
+            let action_id = action_id.to_string();
+            let mut descriptor =
+                gpui_monaco::EditorActionDescriptor::new(id, label, move |editor, window, cx| {
+                    editor.run_action(&action_id, window, cx);
+                })
+                .context_menu("2_editing", index as f32);
+            if writable {
+                descriptor = descriptor.precondition(|editor, _cx| !editor.options().read_only);
+            }
+            let _ = gpui_monaco::add_editor_action(cx, descriptor);
         }
         register_bundled_fonts(cx);
         init_editor_fonts(cx, &settings);
@@ -41202,7 +42430,16 @@ fn main() {
             )),
             ..Default::default()
         };
+        let snippet_completions = completion::SnippetCompletionStore::default();
+        completion::register_snippet_completion_provider(cx, snippet_completions.clone());
+        let navigation = navigation::NavigationContext::default();
+        navigation::register_providers(cx, navigation.clone());
+        gpui_monaco::set_model_resolver(cx, navigation::resolve_model_for_uri);
+        let snippet_completions_for_window = snippet_completions;
+        let navigation_for_window = navigation;
         cx.open_window(options, move |window, cx| {
+            let snippet_completions = snippet_completions_for_window.clone();
+            let navigation = navigation_for_window.clone();
             let view = cx.new(|cx| {
                 ZPad::new(
                     settings.clone(),
@@ -41211,6 +42448,8 @@ fn main() {
                     restored.clone(),
                     initial.clone(),
                     instance_rx.take(),
+                    snippet_completions,
+                    navigation,
                     window,
                     cx,
                 )
@@ -41280,12 +42519,6 @@ fn main() {
                 }
                 if keys.update(cx, |this, cx| {
                     this.quick_open_key(&event.keystroke, window, cx)
-                }) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if keys.update(cx, |this, cx| {
-                    this.definition_peek_key(&event.keystroke, window, cx)
                 }) {
                     cx.stop_propagation();
                     return;
@@ -41840,6 +43073,25 @@ mod tests {
             show_minimap: true,
             ..Default::default()
         };
+        let defaults = editor_options_for(&Settings::default(), false, false);
+        assert!(defaults.folding);
+        assert_eq!(defaults.show_folding_controls, ShowFoldingControls::Always);
+        assert!(defaults.folding_highlight);
+        assert_eq!(defaults.guides.bracket_pairs, BracketPairGuides::Off);
+        assert_eq!(
+            defaults.guides.bracket_pairs_horizontal,
+            BracketPairGuides::Off
+        );
+        assert!(defaults.color_decorators);
+        assert!(!defaults.smooth_scrolling);
+        assert!(defaults.overtype_on_paste);
+        assert_eq!(defaults.overtype_cursor_style, CursorStyle::Block);
+        assert_eq!(defaults.render_final_newline, RenderFinalNewline::Dimmed);
+        assert!(defaults.render_control_characters);
+        assert!(!defaults.unicode_highlight.ambiguous_characters);
+        assert!(!defaults.auto_indent_on_paste);
+        assert!(defaults.selection_clipboard);
+
         let options = editor_options_for(&settings, false, false);
         assert!(matches!(
             options.word_based_suggestions,
@@ -41875,6 +43127,52 @@ mod tests {
         assert!(matches!(options.tab_completion, TabCompletion::Off));
         assert!(options.quick_suggestions.is_all_off());
         assert!(!options.minimap.enabled);
+
+        let settings = Settings {
+            folding: false,
+            folding_controls: "never".into(),
+            folding_highlight: false,
+            ..Default::default()
+        };
+        let options = editor_options_for(&settings, false, false);
+        assert!(!options.folding);
+        assert_eq!(options.show_folding_controls, ShowFoldingControls::Never);
+        assert!(!options.folding_highlight);
+        let options = editor_options_for(&settings, true, false);
+        assert!(!options.folding, "read-only text can still disable folding");
+
+        let settings = Settings {
+            bracket_pair_guides: "on".into(),
+            color_decorators: false,
+            smooth_scrolling: true,
+            overtype_on_paste: false,
+            overtype_cursor_style: "underline".into(),
+            render_final_newline: "off".into(),
+            render_control_characters: false,
+            highlight_ambiguous: true,
+            auto_indent_on_paste: true,
+            selection_clipboard: false,
+            ..Default::default()
+        };
+        let options = editor_options_for(&settings, false, false);
+        assert_eq!(options.guides.bracket_pairs, BracketPairGuides::On);
+        assert_eq!(
+            options.guides.bracket_pairs_horizontal,
+            BracketPairGuides::On
+        );
+        assert!(!options.color_decorators);
+        assert!(options.smooth_scrolling);
+        assert!(!options.overtype_on_paste);
+        assert_eq!(options.overtype_cursor_style, CursorStyle::Underline);
+        assert_eq!(options.render_final_newline, RenderFinalNewline::Off);
+        assert!(!options.render_control_characters);
+        assert!(options.unicode_highlight.ambiguous_characters);
+        assert!(options.auto_indent_on_paste);
+        assert!(!options.selection_clipboard);
+
+        let degraded = editor_options_for(&settings, false, true);
+        assert!(!degraded.color_decorators);
+        assert!(!degraded.unicode_highlight.ambiguous_characters);
     }
 
     #[test]
@@ -43397,6 +44695,160 @@ mod tests {
     }
 
     #[test]
+    fn folding_commands_map_to_editor_actions() {
+        let cases = [
+            (CommandId::Fold, "editor.fold"),
+            (CommandId::Unfold, "editor.unfold"),
+            (CommandId::ToggleFold, "editor.toggleFold"),
+            (CommandId::FoldRecursively, "editor.foldRecursively"),
+            (CommandId::UnfoldRecursively, "editor.unfoldRecursively"),
+            (
+                CommandId::ToggleFoldRecursively,
+                "editor.toggleFoldRecursively",
+            ),
+            (CommandId::FoldAll, "editor.foldAll"),
+            (CommandId::UnfoldAll, "editor.unfoldAll"),
+            (
+                CommandId::FoldAllBlockComments,
+                "editor.foldAllBlockComments",
+            ),
+            (
+                CommandId::FoldAllMarkerRegions,
+                "editor.foldAllMarkerRegions",
+            ),
+            (
+                CommandId::UnfoldAllMarkerRegions,
+                "editor.unfoldAllMarkerRegions",
+            ),
+            (CommandId::FoldLevel1, "editor.foldLevel1"),
+            (CommandId::FoldLevel7, "editor.foldLevel7"),
+            (CommandId::GoToParentFold, "editor.gotoParentFold"),
+            (CommandId::GoToPreviousFold, "editor.gotoPreviousFold"),
+            (CommandId::GoToNextFold, "editor.gotoNextFold"),
+            (
+                CommandId::CreateFoldFromSelection,
+                "editor.createFoldingRangeFromSelection",
+            ),
+            (
+                CommandId::RemoveManualFoldingRanges,
+                "editor.removeManualFoldingRanges",
+            ),
+            (CommandId::ToggleImportFold, "editor.toggleImportFold"),
+        ];
+        for (command, action) in cases {
+            assert_eq!(command.action_name(), Some(action), "{}", command.label());
+        }
+    }
+
+    #[test]
+    fn remaining_editor_commands_map_to_engine_actions() {
+        let cases = [
+            (
+                CommandId::TransformToSnakeCase,
+                "editor.action.transformToSnakecase",
+            ),
+            (
+                CommandId::TransformToCamelCase,
+                "editor.action.transformToCamelcase",
+            ),
+            (
+                CommandId::TransformToPascalCase,
+                "editor.action.transformToPascalcase",
+            ),
+            (
+                CommandId::TransformToKebabCase,
+                "editor.action.transformToKebabcase",
+            ),
+            (CommandId::ReverseLines, "editor.action.reverseLines"),
+            (
+                CommandId::ShrinkSelection,
+                "editor.action.smartSelect.shrink",
+            ),
+            (CommandId::CursorUndo, "cursorUndo"),
+            (CommandId::CursorRedo, "cursorRedo"),
+            (CommandId::AddCursorsToTop, "editor.action.addCursorsToTop"),
+            (
+                CommandId::AddCursorsToBottom,
+                "editor.action.addCursorsToBottom",
+            ),
+            (CommandId::FocusNextCursor, "editor.action.focusNextCursor"),
+            (
+                CommandId::FocusPreviousCursor,
+                "editor.action.focusPreviousCursor",
+            ),
+            (
+                CommandId::InsertLineBefore,
+                "editor.action.insertLineBefore",
+            ),
+            (CommandId::InsertLineAfter, "editor.action.insertLineAfter"),
+            (CommandId::DeleteAllLeft, "deleteAllLeft"),
+            (CommandId::DeleteAllRight, "deleteAllRight"),
+            (CommandId::DeleteInsideWord, "deleteInsideWord"),
+            (CommandId::RemoveBrackets, "editor.action.removeBrackets"),
+            (
+                CommandId::InsertFinalNewLine,
+                "editor.action.insertFinalNewLine",
+            ),
+            (
+                CommandId::IndentationToSpaces,
+                "editor.action.indentationToSpaces",
+            ),
+            (
+                CommandId::IndentationToTabs,
+                "editor.action.indentationToTabs",
+            ),
+            (
+                CommandId::DetectIndentation,
+                "editor.action.detectIndentation",
+            ),
+            (CommandId::AddLineComment, "editor.action.addCommentLine"),
+            (
+                CommandId::RemoveLineComment,
+                "editor.action.removeCommentLine",
+            ),
+            (
+                CommandId::ToggleOvertype,
+                "editor.action.toggleOvertypeInsertMode",
+            ),
+            (
+                CommandId::SetSelectionAnchor,
+                "editor.action.setSelectionAnchor",
+            ),
+            (
+                CommandId::CancelSelectionAnchor,
+                "editor.action.cancelSelectionAnchor",
+            ),
+            (
+                CommandId::GoToSelectionAnchor,
+                "editor.action.goToSelectionAnchor",
+            ),
+            (
+                CommandId::SelectFromAnchorToCursor,
+                "editor.action.selectFromAnchorToCursor",
+            ),
+            (CommandId::ChangeAllOccurrences, "editor.action.changeAll"),
+            (
+                CommandId::InPlaceReplacePrevious,
+                "editor.action.inPlaceReplace.up",
+            ),
+            (
+                CommandId::InPlaceReplaceNext,
+                "editor.action.inPlaceReplace.down",
+            ),
+            (CommandId::GoToSymbolInFile, "editor.action.quickOutline"),
+            (CommandId::InlineFind, "actions.find"),
+            (
+                CommandId::InlineReplace,
+                "editor.action.startFindReplaceAction",
+            ),
+            (CommandId::InlineFindSelection, "actions.findWithSelection"),
+        ];
+        for (command, action) in cases {
+            assert_eq!(command.action_name(), Some(action), "{}", command.label());
+        }
+    }
+
+    #[test]
     fn command_metadata_and_default_shortcuts_are_valid() {
         let mut ids = HashSet::new();
         for command in CommandId::ALL {
@@ -43825,27 +45277,49 @@ mod tests {
     }
 
     #[test]
-    fn identifier_and_definition_candidates_use_utf16_and_exact_names() {
-        assert_eq!(
-            identifier_at_utf16_column("alpha beta", 5),
-            Some(("alpha".into(), 0))
+    fn fast_definition_scan_finds_declarations_without_comments() {
+        let text = "fn big_func_05000(x: usize) -> usize { x + 5000 }\n\
+                    fn main() {\n\
+                        big_func_05000();\n\
+                        // fn shadow() {}\n\
+                        let s = \"def shadow\";\n\
+                    }\n";
+        let found = fast_definition_candidates(
+            Path::new("/work/big.rs"),
+            text,
+            "big_func_05000",
+            Some(2),
+            "rust",
+            8,
         );
-        assert_eq!(
-            identifier_at_utf16_column("alpha beta", 2),
-            Some(("alpha".into(), 0))
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].line, found[0].column), (0, 3));
+        assert_eq!(found[0].kind, "function");
+        assert!(
+            fast_definition_candidates(
+                Path::new("/work/big.py"),
+                "x = 1  # def shadow():\n",
+                "shadow",
+                None,
+                "python",
+                8,
+            )
+            .is_empty()
         );
-        assert_eq!(
-            identifier_at_utf16_column("alpha beta", 6),
-            Some(("beta".into(), 6))
+        let found = fast_definition_candidates(
+            Path::new("/work/big.go"),
+            "func (r *Receiver) Helper(x int) {}\n",
+            "Helper",
+            None,
+            "go",
+            8,
         );
-        assert_eq!(identifier_at_utf16_column("alpha  ", 6), None);
-        let line = "let 中文 = alpha;";
-        let start = line[..line.find("alpha").unwrap()].encode_utf16().count() as u32;
-        assert_eq!(
-            identifier_at_utf16_column(line, start + 2),
-            Some(("alpha".into(), start))
-        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "method");
+    }
 
+    #[test]
+    fn definition_candidates_use_utf16_and_exact_names() {
         let text = "fn one() {}\n\nfn target() {\n    call();\n}\n";
         let record = |name: &str, line: u32, column: u32| languages::WorkspaceSymbolRecord {
             name: name.into(),
