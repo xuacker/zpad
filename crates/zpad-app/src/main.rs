@@ -38,6 +38,7 @@ use gpui_monaco::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use zpad_core::encoding::{self, Encoding};
+use zpad_core::qem_diff;
 use zpad_core::settings::{self, Settings};
 use zpad_core::{
     atomic, case, data_dir, draft, editorconfig, file, files, formatter, git, history, search,
@@ -64,7 +65,10 @@ use hex_tools::{
 };
 use large_file::{LargeFileState, build_large_index, invalid_utf8_sample, utf8_prefix_ok};
 use persist::Persist;
-use qem_engine::{CursorMove, QemState, SharedQem};
+use qem_engine::{
+    CursorMove, QemEvent, QemSaveStartError, QemState, SharedQem, archive_qem_editlog,
+    spawn_apply_diff_job, spawn_export_diff_job,
+};
 use zpad_theme::Theme;
 
 actions!(
@@ -1085,6 +1089,20 @@ struct Prompt {
     error: String,
 }
 
+struct QemReplacePreviewPlan {
+    request_id: u64,
+    doc_id: u64,
+    query: String,
+    replacement: String,
+    regex: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QemRecoveryMode {
+    Recovered,
+    StaleSidecar,
+}
+
 /// Decisions that used to open a synchronous GTK dialog on the UI thread.
 /// They now render as an in-app modal; the action carries the document or
 /// tab it applies to so it survives while the dialog is open.
@@ -1123,6 +1141,28 @@ enum DialogKind {
         count: usize,
         sample: String,
         new_text: String,
+    },
+    QemSaveConflict {
+        doc_id: u64,
+        path: PathBuf,
+        reason: String,
+    },
+    QemReplace {
+        doc_id: u64,
+        revision: u64,
+        query: String,
+        replacement: String,
+        regex: bool,
+        count: u64,
+        sample: String,
+    },
+    QemRecovery {
+        doc_id: u64,
+        path: PathBuf,
+        mode: QemRecoveryMode,
+    },
+    InterruptedSave {
+        message: String,
     },
 }
 
@@ -2835,6 +2875,9 @@ enum CommandId {
     SaveSessionAs,
     LoadSession,
     SaveAll,
+    SaveOnlyChanges,
+    ApplyDiff,
+    QemMaintenance,
     RecentFiles,
     CloseTab,
     CloseAll,
@@ -3012,7 +3055,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 182] = [
+    const ALL: [CommandId; 185] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -3021,6 +3064,9 @@ impl CommandId {
         CommandId::SaveSessionAs,
         CommandId::LoadSession,
         CommandId::SaveAll,
+        CommandId::SaveOnlyChanges,
+        CommandId::ApplyDiff,
+        CommandId::QemMaintenance,
         CommandId::RecentFiles,
         CommandId::CloseTab,
         CommandId::CloseAll,
@@ -3207,6 +3253,9 @@ impl CommandId {
             CommandId::SaveSessionAs => "File: Save Session As…",
             CommandId::LoadSession => "File: Load Session…",
             CommandId::SaveAll => "File: Save All",
+            CommandId::SaveOnlyChanges => "File: Save Only Changes…",
+            CommandId::ApplyDiff => "File: Apply ZPad Diff…",
+            CommandId::QemMaintenance => "File: Compact Qem Huge File Now",
             CommandId::RecentFiles => "File: Open Recent…",
             CommandId::CloseTab => "File: Close Tab",
             CommandId::CloseAll => "File: Close All",
@@ -3394,6 +3443,9 @@ impl CommandId {
             CommandId::SaveSessionAs => "save-session-as",
             CommandId::LoadSession => "load-session",
             CommandId::SaveAll => "save-all",
+            CommandId::SaveOnlyChanges => "save-only-changes",
+            CommandId::ApplyDiff => "apply-diff",
+            CommandId::QemMaintenance => "qem-compact",
             CommandId::RecentFiles => "recent-files",
             CommandId::CloseTab => "close-tab",
             CommandId::CloseAll => "close-all",
@@ -3783,6 +3835,9 @@ impl CommandId {
             CommandId::InlineFind => "Ctrl+Alt+F",
             CommandId::InlineReplace => "Ctrl+Alt+R",
             CommandId::InlineFindSelection => "Ctrl+Alt+E",
+            CommandId::SaveOnlyChanges => "No shortcut",
+            CommandId::ApplyDiff => "No shortcut",
+            CommandId::QemMaintenance => "No shortcut",
             _ => "",
         }
     }
@@ -6564,6 +6619,10 @@ struct ZPad {
     search_generation: u64,
     search_live_generation: u64,
     search_cancel: Option<Arc<AtomicBool>>,
+    /// Qem background poll loops already spawned per document id.
+    qem_polling: HashSet<u64>,
+    qem_request_next: u64,
+    qem_replace_preview: Option<QemReplacePreviewPlan>,
     replace_preview: Option<ReplacePreview>,
     replace_checked: HashSet<PathBuf>,
     replace_busy: bool,
@@ -7060,6 +7119,9 @@ impl ZPad {
             search_generation: 0,
             search_live_generation: 0,
             search_cancel: None,
+            qem_polling: HashSet::new(),
+            qem_request_next: 1,
+            qem_replace_preview: None,
             replace_preview: None,
             replace_checked: HashSet::new(),
             replace_busy: false,
@@ -9853,40 +9915,521 @@ impl ZPad {
             window.focus(&focus, cx);
         }
         let doc_id = self.docs[doc_index].id;
-        self.spawn_qem_index_poll(doc_id, cx);
+        self.ensure_qem_poll(doc_id, cx);
     }
 
-    fn spawn_qem_index_poll(&mut self, doc_id: u64, cx: &mut Context<Self>) {
+    fn next_qem_request(&mut self) -> u64 {
+        let id = self.qem_request_next;
+        self.qem_request_next = self.qem_request_next.wrapping_add(1).max(1);
+        id
+    }
+
+    fn ensure_qem_poll(&mut self, doc_id: u64, cx: &mut Context<Self>) {
+        if !self.qem_polling.insert(doc_id) {
+            return;
+        }
+        let window_handle = self.window_handle;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let keep = this
-                    .update(cx, |this, cx| {
-                        let Some(index) = this.docs.iter().position(|doc| doc.id == doc_id) else {
-                            return false;
-                        };
-                        let Some(qem) = this.docs[index].qem() else {
-                            return false;
-                        };
-                        let (lines, indexing) = {
-                            let qem = qem.borrow();
-                            (qem.line_count(), qem.is_indexing())
-                        };
-                        if this.docs[index].line_count != lines {
-                            this.docs[index].line_count = lines;
-                            cx.notify();
-                        }
-                        indexing
-                    })
-                    .unwrap_or(false);
-                if !keep {
+                let mut keep = false;
+                let mut fast = false;
+                let updated = window_handle.update(cx, |_, window, cx| {
+                    keep = this
+                        .update(cx, |this, cx| {
+                            let keep = this.poll_qem_doc(doc_id, window, cx);
+                            fast = this
+                                .doc_index_by_id(doc_id)
+                                .and_then(|index| this.docs[index].qem())
+                                .is_some_and(|qem| qem.borrow().needs_fast_poll());
+                            keep
+                        })
+                        .unwrap_or(false);
+                });
+                if updated.is_err() || !keep {
                     break;
                 }
+                cx.background_executor()
+                    .timer(Duration::from_millis(if fast { 50 } else { 250 }))
+                    .await;
             }
         })
         .detach();
+    }
+
+    fn poll_qem_doc(&mut self, doc_id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.doc_index_by_id(doc_id) else {
+            self.qem_polling.remove(&doc_id);
+            return false;
+        };
+        let Some(shared) = self.docs[index].qem().cloned() else {
+            self.qem_polling.remove(&doc_id);
+            return false;
+        };
+        let now = Instant::now();
+        let events = {
+            let mut qem = shared.borrow_mut();
+            qem.poll(now);
+            qem.take_events()
+        };
+        let had_events = !events.is_empty();
+        let mut keep = true;
+        for event in events {
+            keep = self.handle_qem_event(doc_id, event, window, cx);
+            if !keep {
+                break;
+            }
+        }
+        if keep && let Some(index) = self.doc_index_by_id(doc_id) {
+            let lines = self.docs[index]
+                .qem()
+                .map(|qem| qem.borrow().line_count())
+                .unwrap_or(1);
+            if self.docs[index].line_count != lines {
+                self.docs[index].line_count = lines;
+                cx.notify();
+            }
+        }
+        if had_events && keep {
+            cx.notify();
+        }
+        if !keep {
+            self.qem_polling.remove(&doc_id);
+        }
+        keep
+    }
+
+    fn handle_orphan_qem_event(&mut self, event: QemEvent, cx: &mut Context<Self>) {
+        if let QemEvent::SaveFinished(done) = event {
+            self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
+            if done.batch {
+                self.complete_batch_save(false, cx);
+            }
+            self.maybe_finish_pending_quit(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_qem_event(
+        &mut self,
+        doc_id: u64,
+        event: QemEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.doc_index_by_id(doc_id) else {
+            self.handle_orphan_qem_event(event, cx);
+            return false;
+        };
+        let Some(shared) = self.docs[index].qem().cloned() else {
+            self.handle_orphan_qem_event(event, cx);
+            return false;
+        };
+        match event {
+            QemEvent::LoadFinished(load) => match load.result {
+                Ok(()) => {
+                    let (lines, path, dirty_focus) = {
+                        let qem = shared.borrow();
+                        (
+                            qem.line_count(),
+                            qem.path().to_path_buf(),
+                            qem.focus.clone(),
+                        )
+                    };
+                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    let modified = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    self.docs[index].line_count = lines;
+                    self.docs[index].size = size;
+                    self.docs[index].modified = modified;
+                    let active_is_doc = self
+                        .focused_index()
+                        .and_then(|focused| self.tabs.get(focused))
+                        .is_some_and(|tab| tab.doc == index);
+                    if active_is_doc {
+                        window.focus(&dirty_focus, cx);
+                    }
+                    if load.recovered {
+                        self.status = "Recovered unsaved Qem edits".into();
+                        self.show_decision(
+                            DialogKind::QemRecovery {
+                                doc_id,
+                                path: path.clone(),
+                                mode: QemRecoveryMode::Recovered,
+                            },
+                            "Qem recovery",
+                            format!(
+                                "Qem restored unsaved edits for {}.\n\nKeep them, save a recovered copy, or open a clean copy (the recovery sidecar is archived, not deleted).",
+                                path.display()
+                            ),
+                            vec!["Keep Recovered", "Save As…", "Open Clean"],
+                            cx,
+                        );
+                    } else if load.stale_sidecar {
+                        self.status = "Opened with Qem huge-file engine".into();
+                        self.show_decision(
+                            DialogKind::QemRecovery {
+                                doc_id,
+                                path: path.clone(),
+                                mode: QemRecoveryMode::StaleSidecar,
+                            },
+                            "Stale Qem recovery data",
+                            format!(
+                                "A Qem recovery sidecar exists for {}, but the base file changed since it was written, so Qem did not apply it. Archive the sidecar to ZPad's recovery folder or keep it in place?",
+                                path.display()
+                            ),
+                            vec!["Archive Sidecar", "Keep Sidecar"],
+                            cx,
+                        );
+                    } else {
+                        self.status = "Opened with Qem huge-file engine".into();
+                    }
+                    self.save_session(cx);
+                    cx.notify();
+                    true
+                }
+                Err(err) => {
+                    self.status = format!("Qem open failed ({err}); opening read-only view");
+                    tracing::warn!(path = %self.docs[index].path.as_deref().unwrap_or(Path::new("")).display(), %err, "qem open failed; falling back");
+                    let path = self.docs[index].path.clone();
+                    self.docs[index].qem = None;
+                    self.docs[index].line_count = 0;
+                    if let Some(path) = path {
+                        let generation = self.next_open;
+                        self.next_open += 1;
+                        self.docs[index].pending = Some(PendingOpen {
+                            generation,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                        });
+                        self.start_open(index, path, true, false, window, cx);
+                    }
+                    cx.notify();
+                    false
+                }
+            },
+            QemEvent::SaveProgress { written, total } => {
+                if self.save_batch_remaining.is_none() {
+                    let pct = written
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100) as u32;
+                    self.status = format!("Saving Qem huge file… {pct}%");
+                    cx.notify();
+                }
+                true
+            }
+            QemEvent::SaveFinished(done) => {
+                self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
+                let save_ok = done.result.is_ok();
+                tracing::info!(
+                    document = doc_id,
+                    path = %done.path.display(),
+                    batch = done.batch,
+                    ok = save_ok,
+                    "qem save finished"
+                );
+                let Some(index) = self.doc_index_by_id(doc_id) else {
+                    if done.batch {
+                        self.complete_batch_save(false, cx);
+                    }
+                    self.maybe_finish_pending_quit(cx);
+                    cx.notify();
+                    return true;
+                };
+                match done.result {
+                    Ok(()) => {
+                        let path_changed =
+                            self.docs[index].path.as_deref() != Some(done.path.as_path());
+                        if path_changed {
+                            let doc = &mut self.docs[index];
+                            doc.display_name = None;
+                            doc.language_path = None;
+                            doc.history_entry_id = None;
+                            doc.path = Some(done.path.clone());
+                            self.refresh_docs_watch(cx);
+                            self.settings.record_recent(&done.path);
+                            self.persist.settings(&self.settings);
+                        }
+                        let size = std::fs::metadata(&done.path)
+                            .map(|meta| meta.len())
+                            .unwrap_or(0);
+                        let modified = std::fs::metadata(&done.path)
+                            .and_then(|meta| meta.modified())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        self.docs[index].size = size;
+                        self.docs[index].modified = modified;
+                        self.docs[index].read_only = false;
+                        self.docs[index].line_count = if let Some(qem) = self.docs[index].qem() {
+                            qem.borrow().line_count()
+                        } else {
+                            1
+                        };
+                        let active_is_doc = self
+                            .focused_index()
+                            .and_then(|focused| self.tabs.get(focused))
+                            .is_some_and(|tab| tab.doc == index);
+                        if active_is_doc {
+                            if let Some(qem) = self.docs[index].qem() {
+                                let focus = qem.borrow().focus.clone();
+                                window.focus(&focus, cx);
+                            }
+                            if path_changed {
+                                window.set_window_title(&format!(
+                                    "{} — ZPad",
+                                    done.path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "ZPad".into())
+                                ));
+                            }
+                        }
+                        if done.batch {
+                            self.complete_batch_save(true, cx);
+                        } else {
+                            self.status = format!("Saved {}", done.path.display());
+                            self.save_session(cx);
+                            self.flash_saved(cx);
+                        }
+                        if let Some(tab_id) = self.take_pending_close(doc_id)
+                            && let Some(tab_index) =
+                                self.tabs.iter().position(|tab| tab.id == tab_id)
+                        {
+                            self.finish_close_tab(tab_index, window, cx);
+                        }
+                        self.maybe_finish_pending_quit(cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(document = doc_id, %err, "qem save failed");
+                        self.clear_pending_close_for(doc_id);
+                        if done.batch {
+                            self.complete_batch_save(false, cx);
+                        } else if self.pending_quit {
+                            self.pending_quit = false;
+                            self.status = format!("Quit cancelled: {err}");
+                            self.save_session(cx);
+                        } else {
+                            self.status = format!("Save failed: {err}");
+                            self.show_decision(
+                                DialogKind::SaveFailed {
+                                    doc_id,
+                                    error: err.clone(),
+                                },
+                                "Save failed",
+                                format!("{err}\n\nSave a copy instead?"),
+                                vec!["Save a copy…", "Cancel"],
+                                cx,
+                            );
+                        }
+                        self.maybe_finish_pending_quit(cx);
+                    }
+                }
+                cx.notify();
+                true
+            }
+            QemEvent::SearchFinished(result) => {
+                if !self.search_busy || self.search_generation != result.request_id {
+                    return true;
+                }
+                tracing::info!(
+                    document = doc_id,
+                    request = result.request_id,
+                    matches = result.total_matches,
+                    shown = result.hits.len(),
+                    truncated = result.truncated,
+                    cancelled = result.cancelled,
+                    error = ?result.error.as_deref(),
+                    "qem search finished"
+                );
+                self.search_busy = false;
+                self.search_cancel = None;
+                if let Some(err) = result.error {
+                    self.search_error = err.clone();
+                    self.status = err;
+                    self.reset_search_results();
+                    cx.notify();
+                    return true;
+                }
+                let target = SearchTarget::Doc(index);
+                let mut rows = Vec::with_capacity(result.hits.len() + 1);
+                rows.push(SearchRow::header(target.clone(), result.hits.len()));
+                for hit in &result.hits {
+                    rows.push(SearchRow::hit(
+                        target.clone(),
+                        search::Hit {
+                            start: 0,
+                            end: hit.end.col0(),
+                            line: hit.start.line0(),
+                            column: hit.start.col0(),
+                        },
+                        format!(
+                            "Ln {}, Col {} → Ln {}, Col {}",
+                            hit.start.line0() + 1,
+                            hit.start.col0() + 1,
+                            hit.end.line0() + 1,
+                            hit.end.col0() + 1
+                        ),
+                    ));
+                }
+                let shown = result.hits.len();
+                self.search_rows = rows;
+                self.search_versions.clear();
+                self.search_scanned_files = 1;
+                self.search_matches = result.total_matches.min(usize::MAX as u64) as usize;
+                self.search_skipping_index = false;
+                self.bump_search_rows();
+                self.search_sel = usize::from(shown > 0);
+                self.search_truncated = result.truncated || result.total_matches > shown as u64;
+                self.search_skipped = 0;
+                self.status = if result.cancelled {
+                    format!("Search cancelled · {shown} matches")
+                } else if self.search_truncated {
+                    format!("{shown}+ matches in current file (truncated)")
+                } else {
+                    format!("{shown} matches in current file")
+                };
+                cx.notify();
+                true
+            }
+            QemEvent::ReplacePreviewReady(result) => {
+                let Some(plan) = self.qem_replace_preview.take() else {
+                    return true;
+                };
+                if plan.request_id != result.request_id {
+                    self.qem_replace_preview = Some(plan);
+                    return true;
+                }
+                tracing::info!(
+                    document = doc_id,
+                    matches = result.total_matches,
+                    affected_lines = result.affected_lines,
+                    error = ?result.error.as_deref(),
+                    "qem replace preview ready"
+                );
+                if let Some(err) = result.error {
+                    self.status = err;
+                    cx.notify();
+                    return true;
+                }
+                if result.cancelled {
+                    self.status = "Replace cancelled".into();
+                    cx.notify();
+                    return true;
+                }
+                if result.total_matches == 0 {
+                    self.status = "No matches in the current file".into();
+                    cx.notify();
+                    return true;
+                }
+                let samples = if result.samples.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{}", result.samples.join("\n"))
+                };
+                let sample = result.samples.first().cloned().unwrap_or_default();
+                self.show_decision(
+                    DialogKind::QemReplace {
+                        doc_id: plan.doc_id,
+                        revision: result.revision,
+                        query: plan.query,
+                        replacement: plan.replacement,
+                        regex: plan.regex,
+                        count: result.total_matches,
+                        sample,
+                    },
+                    "Replace in current file",
+                    format!(
+                        "{} matches · {} lines affected{samples}\n\nApply all?",
+                        result.total_matches, result.affected_lines
+                    ),
+                    vec!["Replace", "Cancel"],
+                    cx,
+                );
+                true
+            }
+            QemEvent::ReplaceApplied(result) => {
+                tracing::info!(
+                    document = doc_id,
+                    replaced = result.replaced,
+                    cancelled = result.cancelled,
+                    error = ?result.error.as_deref(),
+                    "qem replace applied"
+                );
+                if let Some(qem) = self.docs[index].qem().cloned() {
+                    self.docs[index].line_count = qem.borrow().line_count();
+                }
+                if let Some(err) = result.error {
+                    self.status = if result.cancelled {
+                        "Replace cancelled".into()
+                    } else {
+                        format!("Replace failed: {err}")
+                    };
+                } else {
+                    self.status = format!("Replaced {} Qem matches", result.replaced);
+                    // Do not immediately re-lease the session for an
+                    // automatic search: on a huge file that would block the
+                    // user's next save or edit after the replace completes.
+                    if !self.search_busy {
+                        self.search_cancel = None;
+                        self.reset_search_results();
+                    }
+                }
+                cx.notify();
+                true
+            }
+            QemEvent::MaintenanceFinished(result) => {
+                match result.result {
+                    Ok(message) => tracing::info!(document = doc_id, %message, "qem maintenance"),
+                    Err(err) => tracing::warn!(document = doc_id, %err, "qem maintenance failed"),
+                }
+                true
+            }
+            QemEvent::FlushFailed { error } => {
+                tracing::warn!(document = doc_id, %error, "qem recovery flush failed");
+                self.status = format!("Qem recovery flush failed: {error}");
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Reopens a Qem document asynchronously while keeping its view handles
+    /// and cursor position. Used by external reload and clean recovery.
+    fn reopen_qem_async(&mut self, doc_index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(old) = self.docs.get(doc_index).and_then(|doc| doc.qem()).cloned() else {
+            return false;
+        };
+        let (path, focus, scroll, cursor, anchor, horizontal, encoding) = {
+            let qem = old.borrow();
+            (
+                qem.path().to_path_buf(),
+                qem.focus.clone(),
+                qem.scroll.clone(),
+                qem.cursor,
+                qem.anchor,
+                qem.horizontal_cols,
+                self.docs[doc_index].encoding,
+            )
+        };
+        match QemState::open_async(path, encoding, focus, scroll, Some(self.data_dir.clone())) {
+            Ok(mut qem) => {
+                qem.cursor = cursor;
+                qem.anchor = anchor;
+                qem.horizontal_cols = horizontal;
+                self.docs[doc_index].qem = Some(Rc::new(RefCell::new(qem)));
+                self.docs[doc_index].line_count = 0;
+                let doc_id = self.docs[doc_index].id;
+                self.ensure_qem_poll(doc_id, cx);
+                self.status = "Reloading Qem huge file…".into();
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                false
+            }
+        }
     }
 
     fn install_hex_document(
@@ -10531,7 +11074,13 @@ impl ZPad {
         self.docs[doc_index].bookmark_subscriptions.clear();
         let focus = cx.focus_handle();
         let scroll = UniformListScrollHandle::new();
-        let qem = match QemState::open(path.to_path_buf(), encoding, focus, scroll) {
+        let qem = match QemState::open_async(
+            path.to_path_buf(),
+            encoding,
+            focus,
+            scroll,
+            Some(self.data_dir.clone()),
+        ) {
             Ok(qem) => qem,
             Err(err) => {
                 tracing::warn!(%err, path = %path.display(), "qem open failed; falling back");
@@ -10544,7 +11093,6 @@ impl ZPad {
         let modified = std::fs::metadata(path)
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let restored = qem.is_dirty();
         self.install_qem_document(
             doc_index,
             path.to_path_buf(),
@@ -10558,19 +11106,7 @@ impl ZPad {
         self.apply_pending_scroll(doc_index, cx);
         self.settings.record_recent(path);
         self.persist.settings(&self.settings);
-        // Qem keeps an append-only `.qem.editlog` sidecar; a dirty document
-        // immediately after opening means its unsaved changes were restored.
-        self.status = if restored {
-            "Recovered unsaved Qem edits".into()
-        } else {
-            "Opened with Qem huge-file engine".into()
-        };
-        tracing::info!(
-            path = %path.display(),
-            bytes = size,
-            elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
-            "opened qem document"
-        );
+        self.status = "Opening Qem huge file…".into();
         self.save_session(cx);
         true
     }
@@ -11860,12 +12396,68 @@ impl ZPad {
         self.finish_close_tab(index, window, cx);
     }
 
+    fn clear_pending_close_for(&mut self, doc_id: u64) {
+        if self
+            .close_after_save
+            .is_some_and(|(pending_doc, _)| pending_doc == doc_id)
+        {
+            self.close_after_save = None;
+        }
+    }
+
+    fn qem_dirty_sidecar_path_at(&self, doc_index: usize) -> Option<PathBuf> {
+        let doc = self.docs.get(doc_index)?;
+        let qem = doc.qem()?;
+        if !qem.borrow().is_dirty() {
+            return None;
+        }
+        doc.path.clone()
+    }
+
+    fn archive_qem_sidecar_path(&mut self, path: &Path) {
+        match archive_qem_editlog(path, &self.data_dir) {
+            Ok(Some(archived)) => {
+                tracing::info!(source = %path.display(), archived = %archived.display(), "archived qem recovery sidecar");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(source = %path.display(), %err, "archive qem recovery sidecar failed");
+            }
+        }
+    }
+
+    fn flush_qem_documents(&mut self) {
+        for doc in &self.docs {
+            if let Some(qem) = doc.qem() {
+                let mut qem = qem.borrow_mut();
+                if qem.is_dirty() {
+                    qem.flush_session_now();
+                }
+            }
+        }
+    }
+
     /// Removes a tab after its save (if any) has completed.
     fn finish_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
         let doc_index = self.tabs[index].doc;
+        let closing_last_tab_for_doc = !self
+            .tabs
+            .iter()
+            .any(|tab| tab.doc == doc_index && tab.id != self.tabs[index].id);
+        if closing_last_tab_for_doc && let Some(qem) = self.docs[doc_index].qem().cloned() {
+            if qem.borrow().is_saving() {
+                let doc_id = self.docs[doc_index].id;
+                let tab_id = self.tabs[index].id;
+                self.close_after_save = Some((doc_id, tab_id));
+                self.status = "Waiting for Qem save to finish before closing…".into();
+                cx.notify();
+                return;
+            }
+            qem.borrow_mut().cancel_background_job();
+        }
         let closed_path = self.docs[doc_index].path.clone();
         if self.focused_index() == Some(index) && self.block_mode {
             self.exit_block_mode(true, cx);
@@ -11911,6 +12503,7 @@ impl ZPad {
             );
             return;
         }
+        self.flush_qem_documents();
         self.save_session(cx);
         self.sync_window_state(window, true, cx);
         cx.quit();
@@ -11991,23 +12584,8 @@ impl ZPad {
                 continue;
             }
             if self.docs[doc_index].is_qem() {
-                let Some(shared) = self.docs[doc_index].qem().cloned() else {
-                    continue;
-                };
-                let result = shared.borrow_mut().save();
-                match result {
-                    Ok(()) => {
-                        let path = self.docs[doc_index].path.clone();
-                        if let Some(path) = path {
-                            self.docs[doc_index].size =
-                                std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                            self.docs[doc_index].modified = std::fs::metadata(&path)
-                                .and_then(|meta| meta.modified())
-                                .unwrap_or(SystemTime::UNIX_EPOCH);
-                        }
-                        self.docs[doc_index].line_count = shared.borrow().row_count();
-                        saved += 1;
-                    }
+                match self.start_qem_save_raw(doc_index, path, false, true) {
+                    Ok(()) => batch_pending += 1,
                     Err(_) => failed += 1,
                 }
                 continue;
@@ -16825,6 +17403,9 @@ impl ZPad {
             CommandId::SaveSessionAs => self.save_named_session(window, cx),
             CommandId::LoadSession => self.load_named_session(window, cx),
             CommandId::SaveAll => self.save_all(window, cx),
+            CommandId::SaveOnlyChanges => self.command_save_only_changes(window, cx),
+            CommandId::ApplyDiff => self.command_apply_diff(window, cx),
+            CommandId::QemMaintenance => self.command_qem_maintenance(cx),
             CommandId::RecentFiles => self.open_recent(cx),
             CommandId::CloseTab => self.close_active(window, cx),
             CommandId::CloseAll => self.close_all(window, cx),
@@ -17113,8 +17694,17 @@ impl ZPad {
             } => {
                 if let Some(index) = self.doc_index_by_id(doc_id) {
                     if choice == 0 {
-                        self.remove_draft(index, cx);
-                        self.queue_external_reload(index, path, cx);
+                        if self.docs[index].is_qem() {
+                            let sidecar = self.qem_dirty_sidecar_path_at(index);
+                            if let Some(sidecar) = sidecar {
+                                self.archive_qem_sidecar_path(&sidecar);
+                            }
+                            self.remove_draft(index, cx);
+                            self.reopen_qem_async(index, cx);
+                        } else {
+                            self.remove_draft(index, cx);
+                            self.queue_external_reload(index, path, cx);
+                        }
                     } else {
                         self.docs[index].size = size;
                         self.docs[index].modified = modified;
@@ -17151,6 +17741,12 @@ impl ZPad {
                     }
                 }
                 1 => {
+                    let sidecars: Vec<PathBuf> = (0..self.docs.len())
+                        .filter_map(|index| self.qem_dirty_sidecar_path_at(index))
+                        .collect();
+                    for path in sidecars {
+                        self.archive_qem_sidecar_path(&path);
+                    }
                     self.save_session(cx);
                     self.sync_window_state(window, true, cx);
                     cx.quit();
@@ -17163,7 +17759,16 @@ impl ZPad {
                 let index = self.tabs.iter().position(|tab| tab.id == tab_id);
                 match (choice, index) {
                     (0, Some(index)) => self.close_tab_save(index, window, cx),
-                    (1, Some(index)) => self.finish_close_tab(index, window, cx),
+                    (1, Some(index)) => {
+                        let doc_id = self.docs[self.tabs[index].doc].id;
+                        let sidecar = self.qem_dirty_sidecar_path_at(self.tabs[index].doc);
+                        self.finish_close_tab(index, window, cx);
+                        if let Some(sidecar) = sidecar
+                            && !self.docs.iter().any(|doc| doc.id == doc_id)
+                        {
+                            self.archive_qem_sidecar_path(&sidecar);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -17205,6 +17810,164 @@ impl ZPad {
                     self.status = format!("Replace cancelled ({count} matches · first: {sample})");
                 }
             },
+            DialogKind::QemSaveConflict {
+                doc_id,
+                path,
+                reason,
+            } => match choice {
+                0 => {
+                    tracing::info!(path = %path.display(), "qem save conflict overwrite chosen");
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        match self.start_qem_save_raw(index, path, true, false) {
+                            Ok(()) => {}
+                            Err(QemSaveStartError::Conflict { path, reason }) => {
+                                self.clear_pending_close_for(doc_id);
+                                self.status = format!(
+                                    "Save cancelled: {} changed again ({reason})",
+                                    path.display()
+                                );
+                            }
+                            Err(QemSaveStartError::Busy(err) | QemSaveStartError::Other(err)) => {
+                                self.clear_pending_close_for(doc_id);
+                                self.status = err;
+                            }
+                        }
+                    } else {
+                        self.clear_pending_close_for(doc_id);
+                    }
+                }
+                1 => {
+                    self.clear_pending_close_for(doc_id);
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        self.save_doc_as(index, window, cx);
+                    }
+                }
+                _ => {
+                    self.clear_pending_close_for(doc_id);
+                    self.status = format!(
+                        "Save cancelled: {} changed on disk ({reason})",
+                        path.display()
+                    );
+                }
+            },
+            DialogKind::QemReplace {
+                doc_id,
+                revision,
+                query,
+                replacement,
+                regex,
+                count,
+                sample,
+            } => match choice {
+                0 => {
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        let Some(shared) = self.docs[index].qem().cloned() else {
+                            self.status = "The Qem document is no longer open".into();
+                            cx.notify();
+                            return;
+                        };
+                        let request_id = self.next_qem_request();
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        match shared.borrow_mut().start_replace_apply(
+                            request_id,
+                            query,
+                            replacement,
+                            regex,
+                            revision,
+                            cancel,
+                        ) {
+                            Ok(()) => {
+                                self.status = format!("Replacing {count} Qem matches…");
+                            }
+                            Err(err) => self.status = err,
+                        }
+                    }
+                }
+                _ => {
+                    self.status = if sample.is_empty() {
+                        format!("Replace cancelled ({count} matches)")
+                    } else {
+                        format!("Replace cancelled ({count} matches · first: {sample})")
+                    };
+                }
+            },
+            DialogKind::QemRecovery { doc_id, path, mode } => match (mode, choice) {
+                (QemRecoveryMode::Recovered, 0) => {
+                    self.status = "Keeping recovered Qem edits".into();
+                }
+                (QemRecoveryMode::Recovered, 1) => {
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        self.save_doc_as(index, window, cx);
+                    }
+                }
+                (QemRecoveryMode::Recovered, _) => {
+                    let archived = archive_qem_editlog(&path, &self.data_dir);
+                    match archived {
+                        Ok(Some(archived)) => {
+                            self.status =
+                                format!("Archived Qem recovery data to {}", archived.display());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.status = format!("Could not archive recovery sidecar: {err}");
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if let Some(index) = self.doc_index_by_id(doc_id) {
+                        self.reopen_qem_async(index, cx);
+                    }
+                }
+                (QemRecoveryMode::StaleSidecar, 0) => {
+                    match archive_qem_editlog(&path, &self.data_dir) {
+                        Ok(Some(archived)) => {
+                            self.status = format!(
+                                "Archived stale Qem recovery data to {}",
+                                archived.display()
+                            );
+                        }
+                        Ok(None) => self.status = "No stale Qem sidecar to archive".into(),
+                        Err(err) => {
+                            self.status = format!("Could not archive Qem sidecar: {err}");
+                        }
+                    }
+                }
+                (QemRecoveryMode::StaleSidecar, _) => {
+                    self.status = "Kept stale Qem recovery sidecar".into();
+                }
+            },
+            DialogKind::InterruptedSave { message } => {
+                if choice == 0 {
+                    let log = zpad_core::transaction::TransactionLog::new(&self.data_dir);
+                    let recovery_dir = self.data_dir.join("recovery").join("transactions");
+                    let mut archived = 0usize;
+                    if let Ok(records) = log.list() {
+                        if !records.is_empty() {
+                            let _ = std::fs::create_dir_all(&recovery_dir);
+                        }
+                        for record in records {
+                            if record.phase != zpad_core::transaction::TransactionPhase::Conflict {
+                                continue;
+                            }
+                            let source = log.dir().join(format!("{}.json", record.id));
+                            let target = recovery_dir.join(format!("{}.json", record.id));
+                            if std::fs::rename(source, target).is_ok() {
+                                archived += 1;
+                            }
+                        }
+                    }
+                    self.status = if archived > 0 {
+                        format!(
+                            "Archived {archived} interrupted transaction record(s) to {}",
+                            recovery_dir.display()
+                        )
+                    } else {
+                        message
+                    };
+                } else {
+                    self.status = message;
+                }
+            }
         }
         cx.notify();
     }
@@ -17257,14 +18020,59 @@ impl ZPad {
             return;
         }
         let doc_index = self.tabs[index].doc;
-        let deferrable = self.docs[doc_index].path.is_some()
-            && self.docs[doc_index].model().is_some()
-            && !self.docs[doc_index].is_hex()
-            && !self.docs[doc_index].is_qem()
-            && !self.docs[doc_index].is_large();
         let pane = self.tabs[index].pane;
         self.focused_pane = pane;
         self.set_pane_active(pane, index);
+        if self.docs[doc_index].is_qem() {
+            let doc_id = self.docs[doc_index].id;
+            let tab_id = self.tabs[index].id;
+            if self.docs[doc_index].read_only {
+                self.save_doc(doc_index, window, cx);
+                return;
+            }
+            let Some(path) = self.docs[doc_index].path.clone() else {
+                self.save_qem_document(doc_index, None, window, cx);
+                return;
+            };
+            self.close_after_save = Some((doc_id, tab_id));
+            match self.start_qem_save_raw(doc_index, path.clone(), false, false) {
+                Ok(()) => {
+                    self.status = "Saving before close…".into();
+                    cx.notify();
+                }
+                Err(QemSaveStartError::Conflict { path, reason }) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %reason,
+                        "qem save conflict before close"
+                    );
+                    self.show_decision(
+                        DialogKind::QemSaveConflict {
+                            doc_id,
+                            path: path.clone(),
+                            reason: reason.clone(),
+                        },
+                        "File changed on disk",
+                        format!(
+                            "{} changed on disk since it was opened ({reason}).\n\nOverwrite it, save a copy, or cancel?",
+                            path.display()
+                        ),
+                        vec!["Overwrite", "Save As…", "Cancel"],
+                        cx,
+                    );
+                }
+                Err(QemSaveStartError::Busy(message) | QemSaveStartError::Other(message)) => {
+                    self.close_after_save = None;
+                    self.status = message;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let deferrable = self.docs[doc_index].path.is_some()
+            && self.docs[doc_index].model().is_some()
+            && !self.docs[doc_index].is_hex()
+            && !self.docs[doc_index].is_large();
         if deferrable {
             self.close_after_save = Some((self.docs[doc_index].id, self.tabs[index].id));
             self.save_active(window, cx);
@@ -20339,7 +21147,21 @@ impl ZPad {
         let border = t.border;
         let accent = t.accent;
         let active_line = t.active_line;
-        let (rows, cursor, anchor, horizontal, dirty, indexing, encoding, file_len, top_line) = {
+        let (
+            rows,
+            cursor,
+            anchor,
+            horizontal,
+            dirty,
+            indexing,
+            encoding,
+            file_len,
+            top_line,
+            loading,
+            job_label,
+            load_progress,
+            save_progress,
+        ) = {
             let qem = shared.borrow();
             (
                 qem.row_count(),
@@ -20351,6 +21173,10 @@ impl ZPad {
                 qem.encoding_label(),
                 qem.file_len(),
                 qem.top_line(row_height),
+                qem.is_loading(),
+                qem.job_label(),
+                qem.loading_progress(),
+                qem.save_progress(),
             )
         };
         let scroll = shared.borrow().scroll.clone();
@@ -20359,15 +21185,42 @@ impl ZPad {
         let gutter_width = digits as f32 * font_size * 0.64 + 22.0;
         let selection_start = anchor.line0().min(cursor.line0());
         let selection_end = anchor.line0().max(cursor.line0());
-        let header = format!(
-            "Qem huge file · editable{} · {} · {} lines · {} · Ln {}{}",
-            if dirty { " · unsaved" } else { "" },
-            format_bytes(file_len as u64),
-            rows,
-            encoding,
-            top_line + 1,
-            if indexing { " · indexing…" } else { "" }
-        );
+        let header = if loading {
+            let progress = load_progress
+                .map(|(done, total)| {
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    format!(" {pct}% · {} / {}", format_bytes(done), format_bytes(total))
+                })
+                .unwrap_or_else(|| "…".into());
+            format!("Qem huge file · opening{progress}")
+        } else {
+            let activity = match job_label {
+                Some("saving") => {
+                    let pct = save_progress
+                        .as_ref()
+                        .map(|progress| {
+                            progress
+                                .written
+                                .saturating_mul(100)
+                                .checked_div(progress.total)
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    format!(" · saving {pct}%")
+                }
+                Some(label) => format!(" · {label}…"),
+                None if indexing => " · indexing…".to_string(),
+                None => String::new(),
+            };
+            format!(
+                "Qem huge file · editable{} · {} · {} lines · {} · Ln {}{activity}",
+                if dirty { " · unsaved" } else { "" },
+                format_bytes(file_len as u64),
+                rows,
+                encoding,
+                top_line + 1,
+            )
+        };
         let mut outer = div()
             .flex()
             .flex_col()
@@ -20388,6 +21241,30 @@ impl ZPad {
                     .text_color(rgba(muted))
                     .child(header),
             );
+        if loading {
+            let progress = load_progress
+                .map(|(done, total)| {
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    format!(
+                        "Opening huge file… {pct}% ({} / {})",
+                        format_bytes(done),
+                        format_bytes(total)
+                    )
+                })
+                .unwrap_or_else(|| "Opening huge file…".into());
+            return outer
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(rgba(muted))
+                        .child(progress),
+                )
+                .into_any_element();
+        }
         if rows == 0 {
             return outer
                 .child(
@@ -20409,7 +21286,7 @@ impl ZPad {
             let font_family = font_family.clone();
             move |range, _window, _cx| {
                 let lines = {
-                    let qem = shared.borrow();
+                    let mut qem = shared.borrow_mut();
                     qem.viewport_lines(range.start, range.len())
                 };
                 let mut items = Vec::with_capacity(lines.len());
@@ -20593,7 +21470,9 @@ impl ZPad {
                     return true;
                 }
                 "z" if modifiers.shift => {
-                    if let Err(err) = shared.borrow_mut().redo() {
+                    let result = shared.borrow_mut().redo();
+                    tracing::debug!(document = doc_index, ok = result.is_ok(), error = ?result.as_ref().err(), "qem redo key");
+                    if let Err(err) = result {
                         self.status = err;
                     } else {
                         self.docs[doc_index].line_count = shared.borrow().row_count();
@@ -20602,7 +21481,9 @@ impl ZPad {
                     return true;
                 }
                 "z" => {
-                    if let Err(err) = shared.borrow_mut().undo() {
+                    let result = shared.borrow_mut().undo();
+                    tracing::debug!(document = doc_index, ok = result.is_ok(), error = ?result.as_ref().err(), "qem undo key");
+                    if let Err(err) = result {
                         self.status = err;
                     } else {
                         self.docs[doc_index].line_count = shared.borrow().row_count();
@@ -20611,7 +21492,9 @@ impl ZPad {
                     return true;
                 }
                 "y" => {
-                    if let Err(err) = shared.borrow_mut().redo() {
+                    let result = shared.borrow_mut().redo();
+                    tracing::debug!(document = doc_index, ok = result.is_ok(), error = ?result.as_ref().err(), "qem redo key");
+                    if let Err(err) = result {
                         self.status = err;
                     } else {
                         self.docs[doc_index].line_count = shared.borrow().row_count();
@@ -20693,11 +21576,207 @@ impl ZPad {
         true
     }
 
+    fn start_qem_save_raw(
+        &mut self,
+        doc_index: usize,
+        path: PathBuf,
+        overwrite: bool,
+        batch: bool,
+    ) -> Result<(), QemSaveStartError> {
+        let Some(shared) = self
+            .docs
+            .get(doc_index)
+            .and_then(DocumentState::qem)
+            .cloned()
+        else {
+            return Err(QemSaveStartError::Other(
+                "The Qem document is no longer open".into(),
+            ));
+        };
+        let saved_as = shared.borrow().path() != path.as_path();
+        let request_id = self.next_qem_request();
+        shared
+            .borrow_mut()
+            .start_save(request_id, path.clone(), saved_as, batch, overwrite)?;
+        self.saves_in_flight += 1;
+        if !batch {
+            self.status = format!("Saving {}…", path.display());
+        }
+        Ok(())
+    }
+
+    fn command_qem_maintenance(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a Qem huge file first".into();
+            cx.notify();
+            return;
+        };
+        let Some(shared) = self.docs.get(index).and_then(DocumentState::qem).cloned() else {
+            self.status = "Compact Qem Huge File needs an active Qem document".into();
+            cx.notify();
+            return;
+        };
+        let request_id = self.next_qem_request();
+        match shared.borrow_mut().start_manual_maintenance(request_id) {
+            Ok(()) => {
+                self.status = "Compacting Qem huge file…".into();
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
+    fn command_save_only_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
+            self.status = "Open a Qem huge file first".into();
+            cx.notify();
+            return;
+        };
+        let Some(shared) = self
+            .docs
+            .get(doc_index)
+            .and_then(DocumentState::qem)
+            .cloned()
+        else {
+            self.status = "Save Only Changes is available for Qem huge files".into();
+            cx.notify();
+            return;
+        };
+        let snapshot = match shared.borrow().diff_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                return;
+            }
+        };
+        let source_path = self.docs[doc_index].path.clone();
+        let default_name = source_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| format!("{}.zpad-diff", name.to_string_lossy()))
+            .unwrap_or_else(|| "changes.zpad-diff".into());
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("ZPad diff", &["zpad-diff"])
+            .set_file_name(default_name);
+        if let Some(parent) = source_path.as_ref().and_then(|path| path.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+        self.spawn_file_dialog(
+            window,
+            cx,
+            move || dialog.save_file(),
+            move |this, picked, _window, cx| {
+                let Some(target) = picked else {
+                    return;
+                };
+                let request_id = this.next_qem_request();
+                let rx = spawn_export_diff_job(snapshot.clone(), target.clone(), request_id);
+                this.status = format!("Exporting Qem diff to {}…", target.display());
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let outcome = rx.recv().await;
+                    let _ = this.update(cx, |this, cx| {
+                        match outcome {
+                            Ok(outcome) => match outcome.result {
+                                Ok(()) => {
+                                    this.status = format!(
+                                        "Saved diff {} ({} operations)",
+                                        outcome.path.display(),
+                                        outcome.ops
+                                    );
+                                }
+                                Err(err) => this.status = format!("Diff export failed: {err}"),
+                            },
+                            Err(_) => this.status = "Diff export cancelled".into(),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    fn command_apply_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_file_dialog(
+            window,
+            cx,
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("ZPad diff", &["zpad-diff"])
+                    .pick_file()
+            },
+            move |this, picked, window, cx| {
+                let Some(diff_path) = picked else {
+                    return;
+                };
+                let manifest = match qem_diff::read_manifest(&diff_path) {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        this.status = format!("Cannot read diff: {err}");
+                        cx.notify();
+                        return;
+                    }
+                };
+                let Some(base_path) = manifest.base.path.clone() else {
+                    this.status = "Diff file does not record a base path".into();
+                    cx.notify();
+                    return;
+                };
+                let default_name = base_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "patched.txt".into());
+                let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
+                if let Some(parent) = base_path.parent() {
+                    dialog = dialog.set_directory(parent);
+                }
+                this.spawn_file_dialog(
+                    window,
+                    cx,
+                    move || dialog.save_file(),
+                    move |this, target, _window, cx| {
+                        let Some(target) = target else {
+                            return;
+                        };
+                        let request_id = this.next_qem_request();
+                        let rx =
+                            spawn_apply_diff_job(diff_path.clone(), target.clone(), request_id);
+                        this.status = format!("Applying ZPad diff to {}…", target.display());
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let outcome = rx.recv().await;
+                            let _ = this.update(cx, |this, cx| {
+                                match outcome {
+                                    Ok(outcome) => match outcome.result {
+                                        Ok(()) => {
+                                            this.status = format!(
+                                                "Applied diff to {}",
+                                                outcome.target.display()
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.status = format!("Apply diff failed: {err}");
+                                        }
+                                    },
+                                    Err(_) => this.status = "Apply diff cancelled".into(),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    },
+                );
+            },
+        );
+    }
+
     fn save_qem_document(
         &mut self,
         doc_index: usize,
         path: Option<PathBuf>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(shared) = self
@@ -20715,7 +21794,7 @@ impl ZPad {
                 None => {
                     let doc_id = self.docs[doc_index].id;
                     self.spawn_file_dialog(
-                        window,
+                        _window,
                         cx,
                         || rfd::FileDialog::new().save_file(),
                         move |this, picked, window, cx| {
@@ -20730,40 +21809,38 @@ impl ZPad {
                 }
             },
         };
-        let result = {
-            let mut qem = shared.borrow_mut();
-            if qem.path() == path {
-                qem.save()
-            } else {
-                qem.save_as(path.clone())
-            }
-        };
-        match result {
+        let doc_id = self.docs[doc_index].id;
+        match self.start_qem_save_raw(doc_index, path.clone(), false, false) {
             Ok(()) => {
-                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let modified = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                if self.docs[doc_index].path.as_ref() != Some(&path) {
-                    self.docs[doc_index].display_name = None;
-                    self.docs[doc_index].language_path = None;
-                    self.docs[doc_index].history_entry_id = None;
-                    self.refresh_docs_watch(cx);
-                }
-                self.docs[doc_index].path = Some(path.clone());
-                self.docs[doc_index].size = size;
-                self.docs[doc_index].modified = modified;
-                self.docs[doc_index].line_count = shared.borrow().row_count();
-                self.settings.record_recent(&path);
-                self.persist.settings(&self.settings);
-                self.status = format!("Saved {}", path.display());
-                self.save_session(cx);
-                self.flash_saved(cx);
+                cx.notify();
             }
-            Err(err) => self.status = err,
+            Err(QemSaveStartError::Conflict { path, reason }) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %reason,
+                    "qem save conflict"
+                );
+                self.show_decision(
+                    DialogKind::QemSaveConflict {
+                        doc_id,
+                        path: path.clone(),
+                        reason: reason.clone(),
+                    },
+                    "File changed on disk",
+                    format!(
+                        "{} changed on disk since it was opened ({reason}).\n\nOverwrite it, save a copy, or cancel?",
+                        path.display()
+                    ),
+                    vec!["Overwrite", "Save As…", "Cancel"],
+                    cx,
+                );
+            }
+            Err(QemSaveStartError::Busy(message) | QemSaveStartError::Other(message)) => {
+                self.status = message;
+                cx.notify();
+            }
         }
-        window.focus(&shared.borrow().focus.clone(), cx);
-        cx.notify();
+        let _ = shared;
     }
 
     fn hex_view(
@@ -24450,6 +25527,9 @@ impl ZPad {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(qem) = self.active_doc().and_then(DocumentState::qem).cloned() {
+            qem.borrow_mut().cancel_background_job();
+        }
     }
 
     fn bump_search_rows(&mut self) {
@@ -24836,50 +25916,38 @@ impl ZPad {
             let Some(shared) = self.docs[doc_index].qem().cloned() else {
                 return true;
             };
-            if self.search_regex || self.search_hex {
+            if self.search_hex {
                 self.search_busy = false;
-                self.search_error = "Qem huge files support literal text search only".into();
+                self.search_error = "Hex search is available for binary documents".into();
                 self.status = self.search_error.clone();
                 cx.notify();
                 return true;
             }
-            let hits = shared.borrow().find_all(&query, 2000);
-            let hit_count = hits.len();
-            let mut rows = Vec::with_capacity(hits.len() + 1);
-            rows.push(SearchRow::header(target.clone(), hits.len()));
-            for (start, end) in hits {
-                rows.push(SearchRow::hit(
-                    target.clone(),
-                    search::Hit {
-                        start: 0,
-                        end: start.col0(),
-                        line: start.line0(),
-                        column: start.col0(),
-                    },
-                    format!(
-                        "Ln {}, Col {} → Ln {}, Col {}",
-                        start.line0() + 1,
-                        start.col0() + 1,
-                        end.line0() + 1,
-                        end.col0() + 1
-                    ),
-                ));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let generation = self.search_generation;
+            shared.borrow_mut().find_query = query.clone();
+            match shared.borrow_mut().start_search(
+                generation,
+                query.clone(),
+                self.search_regex,
+                2000,
+                cancel.clone(),
+            ) {
+                Ok(()) => {
+                    self.search_cancel = Some(cancel);
+                    self.search_busy = true;
+                    self.search_error.clear();
+                    self.search_skipping_index = false;
+                    self.search_scanned_files = 0;
+                    self.search_matches = 0;
+                    self.status = "Searching…".into();
+                }
+                Err(err) => {
+                    self.search_busy = false;
+                    self.search_error = err.clone();
+                    self.status = err;
+                }
             }
-            self.search_busy = false;
-            self.search_cancel = None;
-            self.search_rows = rows;
-            self.search_versions.clear();
-            self.search_scanned_files = 1;
-            self.search_matches = hit_count;
-            self.search_skipping_index = false;
-            self.bump_search_rows();
-            self.search_sel = usize::from(self.search_rows.len() > 1);
-            self.search_truncated = hit_count >= 2000;
-            self.search_skipped = 0;
-            self.status = format!(
-                "{} matches in current file",
-                self.search_rows.len().saturating_sub(1)
-            );
             cx.notify();
             return true;
         }
@@ -25258,106 +26326,107 @@ impl ZPad {
             return Ok(());
         }
         if self.docs[doc_index].is_qem() {
-            if options.regex || self.search_hex {
-                return Err("Qem huge files support literal replacement only".into());
+            if self.search_hex {
+                return Err("Hex search is not available for Qem documents".into());
             }
             let Some(shared) = self.docs[doc_index].qem().cloned() else {
                 return Err("The Qem document is no longer open".into());
             };
-            let hits = shared.borrow().find_all(&query, 20_000);
-            if hits.is_empty() {
-                return Err("No matches in the current file".into());
-            }
-            let sample = format!(
-                "First match at Ln {}, Col {}",
-                hits[0].0.line0() + 1,
-                hits[0].0.col0() + 1
-            );
-            let answer = rfd::MessageDialog::new()
-                .set_title("Replace in current file")
-                .set_description(format!(
-                    "{} literal matches\n\n{sample}\n\nApply all?",
-                    hits.len()
-                ))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .set_level(rfd::MessageLevel::Info)
-                .show();
-            if !matches!(answer, rfd::MessageDialogResult::Yes) {
-                return Err("Replace cancelled".into());
-            }
-            let count = shared
-                .borrow_mut()
-                .replace_all_literal(&query, &replacement, 20_000)?;
-            self.docs[doc_index].line_count = shared.borrow().row_count();
-            self.status = format!("Replaced {count} Qem matches");
-            cx.notify();
-            self.run_search(cx);
-            return Ok(());
-        }
-        if self.docs[doc_index].is_large() || self.docs[doc_index].read_only {
-            return Err("This view is read-only; use Qem for editable huge files".into());
-        }
-        let Some(model) = self.docs[doc_index].model().cloned() else {
-            return Err("This document cannot be replaced".into());
-        };
-        let snapshot = model.read(cx).buffer().snapshot();
-        let version = model.read(cx).version();
-        let doc_id = self.docs[doc_index].id;
-        let query_for_worker = query.clone();
-        let replacement_for_worker = replacement.clone();
-        let preserve_case = self.search_preserve_case;
-        self.status = "Preparing replace…".into();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let computed = tasks::run(tasks::TaskLane::Interactive, move || {
-                compute_text_replace(
-                    snapshot,
-                    &query_for_worker,
-                    &replacement_for_worker,
-                    options,
-                    preserve_case,
-                )
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                match computed {
-                    Ok(computed) => {
-                        let still_same = this
-                            .docs
-                            .iter()
-                            .position(|doc| doc.id == doc_id)
-                            .and_then(|index| this.docs[index].model())
-                            .map(|model| model.read(cx).version() == version)
-                            .unwrap_or(false);
-                        if !still_same {
-                            this.status = "The document changed while preparing the replace".into();
-                        } else {
-                            let sample = computed.sample;
-                            this.show_decision(
-                                DialogKind::ReplaceText {
-                                    doc_id,
-                                    version,
-                                    count: computed.count,
-                                    sample: sample.clone(),
-                                    new_text: computed.new_text,
-                                },
-                                "Replace in current file",
-                                format!(
-                                    "{} matches\n\nFirst: {sample}\n\nApply all?",
-                                    computed.count
-                                ),
-                                vec!["Replace", "Cancel"],
-                                cx,
-                            );
-                        }
-                    }
-                    Err(err) => this.status = err,
+            let regex = options.regex;
+            let request_id = self.next_qem_request();
+            let doc_id = self.docs[doc_index].id;
+            let cancel = Arc::new(AtomicBool::new(false));
+            match shared.borrow_mut().start_replace_preview(
+                request_id,
+                query.clone(),
+                replacement.clone(),
+                regex,
+                cancel,
+            ) {
+                Ok(()) => {
+                    self.qem_replace_preview = Some(QemReplacePreviewPlan {
+                        request_id,
+                        doc_id,
+                        query,
+                        replacement,
+                        regex,
+                    });
+                    self.status = "Preparing replace…".into();
+                    cx.notify();
+                    Ok(())
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        Ok(())
+                Err(err) => {
+                    self.status = err.clone();
+                    cx.notify();
+                    Err(err)
+                }
+            }
+        } else if self.docs[doc_index].is_large() || self.docs[doc_index].read_only {
+            Err("This view is read-only; use Qem for editable huge files".into())
+        } else {
+            let Some(model) = self.docs[doc_index].model().cloned() else {
+                return Err("This document cannot be replaced".into());
+            };
+            let snapshot = model.read(cx).buffer().snapshot();
+            let version = model.read(cx).version();
+            let doc_id = self.docs[doc_index].id;
+            let query_for_worker = query.clone();
+            let replacement_for_worker = replacement.clone();
+            let preserve_case = self.search_preserve_case;
+            self.status = "Preparing replace…".into();
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let computed = tasks::run(tasks::TaskLane::Interactive, move || {
+                    compute_text_replace(
+                        snapshot,
+                        &query_for_worker,
+                        &replacement_for_worker,
+                        options,
+                        preserve_case,
+                    )
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    match computed {
+                        Ok(computed) => {
+                            let still_same = this
+                                .docs
+                                .iter()
+                                .position(|doc| doc.id == doc_id)
+                                .and_then(|index| this.docs[index].model())
+                                .map(|model| model.read(cx).version() == version)
+                                .unwrap_or(false);
+                            if !still_same {
+                                this.status =
+                                    "The document changed while preparing the replace".into();
+                            } else {
+                                let sample = computed.sample;
+                                this.show_decision(
+                                    DialogKind::ReplaceText {
+                                        doc_id,
+                                        version,
+                                        count: computed.count,
+                                        sample: sample.clone(),
+                                        new_text: computed.new_text,
+                                    },
+                                    "Replace in current file",
+                                    format!(
+                                        "{} matches\n\nFirst: {sample}\n\nApply all?",
+                                        computed.count
+                                    ),
+                                    vec!["Replace", "Cancel"],
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => this.status = err,
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            Ok(())
+        }
     }
 
     fn start_workspace_replace(&mut self, replacement: String, cx: &mut Context<Self>) {
@@ -25810,10 +26879,13 @@ impl ZPad {
         }
         self.activate_tab(tab_index, pane, window, cx);
         if let Some(shared) = self.docs[doc_index].qem().cloned() {
-            let mut qem = shared.borrow_mut();
-            qem.set_cursor(qem_engine::QemPosition::new(line, end), false);
-            qem.scroll_to_line(line);
-            drop(qem);
+            let focus = {
+                let mut qem = shared.borrow_mut();
+                qem.set_cursor(qem_engine::QemPosition::new(line, end), false);
+                qem.scroll_to_line(line);
+                qem.focus.clone()
+            };
+            window.focus(&focus, cx);
             self.docs[doc_index].line_count = shared.borrow().row_count();
             self.search_open = false;
             self.status = format!("Line {}, Col {}", line + 1, end + 1);
@@ -26387,7 +27459,7 @@ impl ZPad {
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
                 cx.background_executor()
-                    .timer(Duration::from_millis(220))
+                    .timer(Duration::from_millis(500))
                     .await;
                 while rx.try_recv().is_ok() {}
                 let _ = this.update(cx, |this, cx| {
@@ -26445,14 +27517,48 @@ impl ZPad {
         changed: Vec<(u64, PathBuf, u64, SystemTime)>,
         cx: &mut Context<Self>,
     ) {
-        for (doc_id, path, size, modified) in changed {
+        for (doc_id, path, _, _) in changed {
             let Some(index) = self.doc_index_by_id(doc_id) else {
                 continue;
             };
             if self.docs[index].is_pending() || self.docs[index].is_deferred() {
                 continue;
             }
+            // Keep an active decision modal stable; the periodic watcher will
+            // re-check external changes after the user resolves it.
+            if self.dialog.is_some() {
+                continue;
+            }
+            // The save worker writes the target before the UI polls its
+            // completion; never mistake our own in-flight save for an
+            // external modification.
+            if self.docs[index]
+                .qem()
+                .is_some_and(|qem| qem.borrow().is_saving())
+            {
+                continue;
+            }
+            // A stat snapshot can race with our own saves completing. Compare
+            // against the live metadata before showing a reload/conflict so a
+            // stale snapshot from an earlier save never reloads a clean tab.
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let live_size = meta.len();
+            let live_modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if live_size == self.docs[index].size && live_modified == self.docs[index].modified {
+                continue;
+            }
+            let (size, modified) = (live_size, live_modified);
             let dirty = self.doc_is_dirty(&self.docs[index], cx);
+            tracing::debug!(
+                doc_id,
+                path = %path.display(),
+                size,
+                doc_size = self.docs[index].size,
+                dirty,
+                "external change detected"
+            );
             if !dirty {
                 self.reload_external(index, cx);
                 continue;
@@ -26496,44 +27602,12 @@ impl ZPad {
             return;
         };
         if self.docs[index].is_qem() {
-            let doc_id = self.docs[index].id;
-            let old = self.docs[index].qem().cloned();
-            let (focus, scroll, scroll_y, cursor, anchor, horizontal) = match old {
-                Some(qem) => {
-                    let qem = qem.borrow();
-                    (
-                        qem.focus.clone(),
-                        qem.scroll.clone(),
-                        qem.scroll_y(),
-                        qem.cursor,
-                        qem.anchor,
-                        qem.horizontal_cols,
-                    )
-                }
-                None => return,
-            };
-            let encoding = self.docs[index].encoding;
-            match QemState::open(path.clone(), encoding, focus, scroll) {
-                Ok(mut qem) => {
-                    // The file may be shorter after the external change.
-                    qem.cursor = qem.session.clamp_position(cursor);
-                    qem.anchor = qem.session.clamp_position(anchor);
-                    qem.horizontal_cols = horizontal;
-                    qem.restore_scroll_y(scroll_y, self.large_row_height());
-                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    let modified = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    self.docs[index].line_count = qem.row_count();
-                    self.docs[index].qem = Some(Rc::new(RefCell::new(qem)));
-                    self.docs[index].size = size;
-                    self.docs[index].modified = modified;
-                    self.status = "Reloaded Qem huge file".into();
-                    self.spawn_qem_index_poll(doc_id, cx);
-                }
-                Err(err) => self.status = err,
+            tracing::debug!(doc_index = index, path = %path.display(), "reload_external qem");
+            let sidecar = self.qem_dirty_sidecar_path_at(index);
+            if let Some(sidecar) = sidecar {
+                self.archive_qem_sidecar_path(&sidecar);
             }
-            cx.notify();
+            self.reopen_qem_async(index, cx);
             return;
         }
         if self.docs[index].is_hex() {
@@ -27539,6 +28613,40 @@ impl Render for ZPad {
         }
         if self.startup_maintenance {
             self.startup_maintenance = false;
+            match zpad_core::transaction::TransactionLog::new(&self.data_dir).recover_interrupted()
+            {
+                Ok(records) if !records.is_empty() => {
+                    let targets: Vec<String> = records
+                        .iter()
+                        .take(5)
+                        .map(|record| record.target.display().to_string())
+                        .collect();
+                    let message = format!(
+                        "{} interrupted Qem save transaction(s) need inspection: {}{}",
+                        records.len(),
+                        targets.join(", "),
+                        if records.len() > targets.len() {
+                            "…"
+                        } else {
+                            ""
+                        }
+                    );
+                    tracing::warn!(count = records.len(), %message, "interrupted save transactions");
+                    self.show_decision(
+                        DialogKind::InterruptedSave {
+                            message: message.clone(),
+                        },
+                        "Interrupted save recovery",
+                        message,
+                        vec!["Archive Records", "Keep"],
+                        cx,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "recover interrupted transaction journal");
+                }
+            }
             let image_cache_dir = self.data_dir.join("images").join("cache");
             let large_cache_dir = self.data_dir.join("cache").join("large-utf8");
             let _ = tasks::submit(tasks::TaskLane::Blocking, move || {
@@ -42980,6 +44088,7 @@ fn main() {
                         this.request_quit(window, cx);
                         return false;
                     }
+                    this.flush_qem_documents();
                     this.sync_window_state(window, true, cx);
                     true
                 })

@@ -71,3 +71,4 @@ simdutf8 = "0.1"
 qem = "=1.1.1"
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
