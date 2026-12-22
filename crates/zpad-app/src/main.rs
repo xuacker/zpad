@@ -46,6 +46,7 @@ use zpad_core::{
 use zpad_text::{DocumentSnapshot, LineIndex, MmapDocument};
 
 mod completion;
+mod frame_log;
 mod hex_tools;
 mod icons;
 mod image_cache;
@@ -87,6 +88,24 @@ enum Keys {
 }
 
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// Logs one startup milestone with both absolute elapsed time and the delta
+/// since the previous milestone, so startup work can be attributed without
+/// scraping unrelated log lines.
+fn startup_phase(phase: &'static str) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Instant>> = std::sync::OnceLock::new();
+    let now = Instant::now();
+    let last = LAST.get_or_init(|| std::sync::Mutex::new(*START));
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let delta_ms = now.duration_since(*last).as_secs_f64() * 1000.0;
+    *last = now;
+    tracing::info!(
+        phase,
+        elapsed_ms = now.duration_since(*START).as_secs_f64() * 1000.0,
+        delta_ms,
+        "startup phase"
+    );
+}
 
 /// Returns free heap pages to the OS after a large file left its decode
 /// buffers behind. glibc keeps them in the arena otherwise, which shows up
@@ -6293,6 +6312,93 @@ impl InlineRename {
     }
 }
 
+type DeferredUiWork = Box<dyn FnOnce(&mut ZPad, &mut Context<ZPad>)>;
+
+/// Compiled `settings.shortcuts` lookup: one small bucket per exact modifier
+/// mask. A plain unmodified character hits an empty bucket and returns
+/// without parsing any accelerator or allocating a lowercased key.
+struct CompiledShortcuts {
+    by_modifiers: Vec<Vec<(String, CommandId)>>,
+    /// True only if a hand-edited settings file maps a bare character key to
+    /// a command; normal defaults never do, so plain typing returns early.
+    has_unmodified_char_shortcut: bool,
+}
+
+impl CompiledShortcuts {
+    fn compile(settings: &Settings) -> Self {
+        let mut by_modifiers: Vec<Vec<(String, CommandId)>> = (0..32).map(|_| Vec::new()).collect();
+        let mut has_unmodified_char_shortcut = false;
+        for command in CommandId::ALL {
+            let Some(accelerator) = effective_shortcut_for(settings, command) else {
+                continue;
+            };
+            let Ok(parsed) = gpui::Keystroke::parse(&accelerator) else {
+                continue;
+            };
+            let mask = Self::mask(parsed.modifiers);
+            if mask == 0 && parsed.key.chars().count() == 1 {
+                has_unmodified_char_shortcut = true;
+            }
+            by_modifiers[mask].push((parsed.key.to_lowercase(), command));
+        }
+        Self {
+            by_modifiers,
+            has_unmodified_char_shortcut,
+        }
+    }
+
+    fn mask(modifiers: gpui::Modifiers) -> usize {
+        usize::from(modifiers.control)
+            | (usize::from(modifiers.alt) << 1)
+            | (usize::from(modifiers.shift) << 2)
+            | (usize::from(modifiers.platform) << 3)
+            | (usize::from(modifiers.function) << 4)
+    }
+
+    fn entries(&self, key: &gpui::Keystroke) -> &[(String, CommandId)] {
+        &self.by_modifiers[Self::mask(key.modifiers)]
+    }
+
+    fn lookup(&self, key: &gpui::Keystroke) -> Option<CommandId> {
+        if Self::mask(key.modifiers) == 0
+            && !self.has_unmodified_char_shortcut
+            && key.key.chars().count() == 1
+        {
+            return None;
+        }
+        let entries = self.entries(key);
+        if entries.is_empty() {
+            return None;
+        }
+        let lowered = key.key.to_lowercase();
+        entries
+            .iter()
+            .find(|(stored, _)| {
+                stored == &lowered || (key.modifiers.shift && stored == shortcut_base_key(&lowered))
+            })
+            .map(|(_, command)| *command)
+    }
+
+    fn matches_command(&self, command: CommandId, key: &gpui::Keystroke) -> bool {
+        if Self::mask(key.modifiers) == 0
+            && !self.has_unmodified_char_shortcut
+            && key.key.chars().count() == 1
+        {
+            return false;
+        }
+        let entries = self.entries(key);
+        if entries.is_empty() {
+            return false;
+        }
+        let lowered = key.key.to_lowercase();
+        entries.iter().any(|(stored, candidate)| {
+            *candidate == command
+                && (stored == &lowered
+                    || (key.modifiers.shift && stored == shortcut_base_key(&lowered)))
+        })
+    }
+}
+
 struct ZPad {
     docs: Vec<DocumentState>,
     tabs: Vec<Tab>,
@@ -6344,6 +6450,7 @@ struct ZPad {
     tree_visible: Vec<PathBuf>,
     tree_visible_source: Option<Rc<Vec<Rc<TreeRow>>>>,
     last_window_title: String,
+    window_title_key: Option<u64>,
     status_bar_view: Entity<StatusBarView>,
     sidebar_view: Entity<SidebarView>,
     toolbar_view: Entity<ToolbarView>,
@@ -6588,6 +6695,28 @@ struct ZPad {
     stats_pending: Option<(u64, usize)>,
     stats_generation: u64,
     status_cache: Option<(u64, String)>,
+    /// Opt-in frame pacing log (`ZPAD_FRAME_LOG=1`).
+    frame_log: frame_log::FrameLog,
+    /// At most one scroll-driven root notify per rendered frame.
+    wheel_notify_pending: bool,
+    /// Compiled shortcut lookup; invalidated whenever shortcuts change.
+    shortcut_cache: Option<CompiledShortcuts>,
+    /// Background UI installs held back while keys/scroll are active.
+    deferred_ui_work: Vec<DeferredUiWork>,
+    deferred_ui_flush_scheduled: bool,
+    /// Status-bar static strings cache key; symbol head has its own cache.
+    status_bar_static_key: Option<u64>,
+    symbol_context_cache: Option<(u64, Option<String>)>,
+    /// Bumped when the full background language registry is installed.
+    language_registry_epoch: u64,
+    window_active: bool,
+    /// Watchers are created just after the first presented frame so their
+    /// inotify setup never delays initial paint.
+    pending_workspace_watch: bool,
+    pending_external_watch: bool,
+    /// A startup open needed the full tree-sitter registry; start building
+    /// it just after the first frame instead of competing with initial paint.
+    pending_bundled_languages: bool,
     preview_cache: HashMap<u64, Rc<PreviewCache>>,
     preview_pending: HashMap<u64, PreviewPendingJob>,
     preview_generation: u64,
@@ -6821,6 +6950,7 @@ impl ZPad {
             tree_visible: Vec::new(),
             tree_visible_source: None,
             last_window_title: String::new(),
+            window_title_key: None,
             status_bar_view,
             sidebar_view,
             toolbar_view,
@@ -7035,6 +7165,18 @@ impl ZPad {
             stats_pending: None,
             stats_generation: 0,
             status_cache: None,
+            frame_log: frame_log::FrameLog::new(),
+            wheel_notify_pending: false,
+            shortcut_cache: None,
+            deferred_ui_work: Vec::new(),
+            deferred_ui_flush_scheduled: false,
+            status_bar_static_key: None,
+            symbol_context_cache: None,
+            language_registry_epoch: 0,
+            window_active: true,
+            pending_workspace_watch: true,
+            pending_external_watch: true,
+            pending_bundled_languages: false,
             preview_cache: HashMap::new(),
             preview_pending: HashMap::new(),
             preview_generation: 0,
@@ -7065,7 +7207,8 @@ impl ZPad {
         this.sync_snippet_completions();
         let restored_root = this.workspace.clone();
         this.set_workspace_root(restored_root, cx);
-        this.watch_workspace(cx);
+        // Watcher setup is deferred past the first presented frame; see
+        // `startup_gate` in render.
         if restore_session {
             let missing_names = this.restore_session_tabs(&restored, true, window, cx);
             if !missing_names.is_empty() {
@@ -7128,6 +7271,7 @@ impl ZPad {
             // first frame.
             this.pending_focus_tab = this.focused_index();
         }
+        startup_phase("zpad_new");
         this
     }
 
@@ -7330,6 +7474,7 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.frame_log.note_input();
         if !self.perf.enabled
             || self.search_open
             || self.prompt.is_some()
@@ -7345,6 +7490,61 @@ impl ZPad {
         if self.active_doc().is_some_and(|doc| doc.model().is_some()) {
             self.perf.record(kind);
             self.schedule_perf_frame(window, cx);
+        }
+    }
+
+    /// Runs non-critical background UI updates now, or holds them until the
+    /// active typing/scroll burst has been idle for 120ms.
+    fn run_or_defer_ui(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        if !self.frame_log.interaction_busy() {
+            work(self, cx);
+            return;
+        }
+        self.frame_log.note_deferred_job();
+        self.deferred_ui_work.push(Box::new(work));
+        self.schedule_deferred_ui_flush(cx);
+    }
+
+    fn schedule_deferred_ui_flush(&mut self, cx: &mut Context<Self>) {
+        if self.deferred_ui_flush_scheduled {
+            return;
+        }
+        self.deferred_ui_flush_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep_waiting = this
+                    .update(cx, |this, cx| {
+                        if this.frame_log.interaction_busy() {
+                            return true;
+                        }
+                        this.deferred_ui_flush_scheduled = false;
+                        let pending = std::mem::take(&mut this.deferred_ui_work);
+                        for work in pending {
+                            work(this, cx);
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Coalesces root notifications caused by wheel input to one per frame.
+    fn notify_scroll_frame(&mut self, cx: &mut Context<Self>) {
+        if !self.wheel_notify_pending {
+            self.wheel_notify_pending = true;
+            cx.notify();
         }
     }
 
@@ -7687,6 +7887,23 @@ impl ZPad {
                 ""
             }
         )
+    }
+
+    fn active_language_label(&self, cx: &App) -> Option<String> {
+        self.active_doc()
+            .and_then(DocumentState::model)
+            .map(|model| {
+                model
+                    .read(cx)
+                    .language_id()
+                    .map(|id| {
+                        gpui_monaco::language_registry(cx)
+                            .language_for_id(id)
+                            .map(|language| language.name.to_string())
+                            .unwrap_or_else(|| id.to_string())
+                    })
+                    .unwrap_or_else(|| "Plain Text".into())
+            })
     }
 
     fn doc_name(&self, doc: &DocumentState) -> String {
@@ -9384,6 +9601,7 @@ impl ZPad {
             if let Ok(registry) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     gpui_monaco::set_language_registry(cx, registry);
+                    this.language_registry_epoch = this.language_registry_epoch.wrapping_add(1);
                     // A Function List opened during the startup window saw
                     // Monarch languages (no tags). They all need re-resolving
                     // now that the tree-sitter grammars are installed.
@@ -9816,7 +10034,11 @@ impl ZPad {
         // disk; the worker canonicalizes (and resolves symlinks) off-thread.
         let path = std::path::absolute(&path).unwrap_or(path);
         if languages::needs_bundled_language(&path) {
-            self.ensure_bundled_languages(cx);
+            if self.startup_gate {
+                self.pending_bundled_languages = true;
+            } else {
+                self.ensure_bundled_languages(cx);
+            }
         }
         if let Some(doc) = self.find_open_doc(&path) {
             let pane = self.focused_pane;
@@ -13888,30 +14110,32 @@ impl ZPad {
         cx.spawn(async move |this, cx| {
             let symbols = task.await;
             let _ = this.update(cx, |this, cx| {
-                // A newer edit or tab switch owns the Function List now.
-                if this.code_outline_request_gen != request_generation {
-                    return;
-                }
-                let active_tab_id = this.focused_index().map(|index| this.tabs[index].id);
-                if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    tab.code_outline = symbols;
-                    tab.flat_outline = Rc::new(flatten_symbol_items(&tab.code_outline));
-                    if this.function_list_loading == Some(tab_id) {
+                this.run_or_defer_ui(cx, move |this, cx| {
+                    // A newer edit or tab switch owns the Function List now.
+                    if this.code_outline_request_gen != request_generation {
+                        return;
+                    }
+                    let active_tab_id = this.focused_index().map(|index| this.tabs[index].id);
+                    if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.code_outline = symbols;
+                        tab.flat_outline = Rc::new(flatten_symbol_items(&tab.code_outline));
+                        if this.function_list_loading == Some(tab_id) {
+                            this.function_list_loading = None;
+                        }
+                        let sidebar_current = this.sidebar_open
+                            && this.sidebar_tab == SidebarTab::FunctionList
+                            && active_tab_id == Some(tab_id);
+                        if tab.show_code_outline || sidebar_current {
+                            this.function_list_loaded = Some(tab_id);
+                        } else if this.function_list_loaded == Some(tab_id) {
+                            this.function_list_loaded = None;
+                        }
+                        cx.notify();
+                    } else if this.function_list_loading == Some(tab_id) {
+                        // The tab was closed while its symbols were loading.
                         this.function_list_loading = None;
                     }
-                    let sidebar_current = this.sidebar_open
-                        && this.sidebar_tab == SidebarTab::FunctionList
-                        && active_tab_id == Some(tab_id);
-                    if tab.show_code_outline || sidebar_current {
-                        this.function_list_loaded = Some(tab_id);
-                    } else if this.function_list_loaded == Some(tab_id) {
-                        this.function_list_loaded = None;
-                    }
-                    cx.notify();
-                } else if this.function_list_loading == Some(tab_id) {
-                    // The tab was closed while its symbols were loading.
-                    this.function_list_loading = None;
-                }
+                });
             });
         })
         .detach();
@@ -13932,6 +14156,7 @@ impl ZPad {
         let replace_history = std::mem::take(&mut self.settings.replace_history);
         let recent_commands = std::mem::take(&mut self.settings.recent_commands);
         self.settings = Settings::default();
+        self.invalidate_shortcut_cache();
         self.settings.recent_files = recent;
         self.settings.search_history = history;
         self.settings.replace_history = replace_history;
@@ -16042,6 +16267,7 @@ impl ZPad {
                 self.settings
                     .shortcuts
                     .insert(command.id().to_string(), String::new());
+                self.invalidate_shortcut_cache();
                 self.persist.settings(&self.settings);
                 self.recording_shortcut = None;
                 self.status = format!("{} disabled", command.label());
@@ -16068,6 +16294,7 @@ impl ZPad {
         self.settings
             .shortcuts
             .insert(command.id().to_string(), accelerator.clone());
+        self.invalidate_shortcut_cache();
         self.persist.settings(&self.settings);
         self.recording_shortcut = None;
         self.status = format!("{}: {}", command.label(), accelerator_label(&accelerator));
@@ -16075,10 +16302,21 @@ impl ZPad {
         true
     }
 
-    fn shortcut_matches(&self, command: CommandId, key: &gpui::Keystroke) -> bool {
-        self.effective_shortcut(command)
-            .and_then(|accelerator| gpui::Keystroke::parse(&accelerator).ok())
-            .is_some_and(|parsed| shortcut_key_matches(&parsed, key))
+    fn ensure_shortcut_cache(&mut self) {
+        if self.shortcut_cache.is_none() {
+            self.shortcut_cache = Some(CompiledShortcuts::compile(&self.settings));
+        }
+    }
+
+    fn invalidate_shortcut_cache(&mut self) {
+        self.shortcut_cache = None;
+    }
+
+    fn shortcut_matches(&mut self, command: CommandId, key: &gpui::Keystroke) -> bool {
+        self.ensure_shortcut_cache();
+        self.shortcut_cache
+            .as_ref()
+            .is_some_and(|shortcuts| shortcuts.matches_command(command, key))
     }
 
     fn shortcut_key(
@@ -16098,23 +16336,21 @@ impl ZPad {
         {
             return false;
         }
-        for command in CommandId::ALL {
-            let Some(accelerator) = self.effective_shortcut(command) else {
-                continue;
-            };
-            let Ok(parsed) = gpui::Keystroke::parse(&accelerator) else {
-                continue;
-            };
-            if shortcut_key_matches(&parsed, key) {
-                self.run_command(command, window, cx);
-                return true;
-            }
+        self.ensure_shortcut_cache();
+        let command = self
+            .shortcut_cache
+            .as_ref()
+            .and_then(|shortcuts| shortcuts.lookup(key));
+        if let Some(command) = command {
+            self.run_command(command, window, cx);
+            return true;
         }
         false
     }
 
     fn reset_shortcut(&mut self, command: CommandId, cx: &mut Context<Self>) {
         self.settings.shortcuts.remove(command.id());
+        self.invalidate_shortcut_cache();
         self.persist.settings(&self.settings);
         self.status = format!("{} reset to default", command.label());
         cx.notify();
@@ -16145,8 +16381,11 @@ impl ZPad {
         hasher.finish()
     }
 
-    fn cached_tab_rows(&mut self, cx: &App) -> (Rc<Vec<TabRowData>>, [Rc<Vec<TabBarItem>>; 4]) {
-        let key = self.tabs_cache_key(cx);
+    fn cached_tab_rows(
+        &mut self,
+        key: u64,
+        cx: &App,
+    ) -> (Rc<Vec<TabRowData>>, [Rc<Vec<TabBarItem>>; 4]) {
         if let Some(cache) = self.tab_rows_cache.as_ref()
             && cache.key == key
         {
@@ -16525,6 +16764,11 @@ impl ZPad {
     /// The editor that owns keyboard focus decides which pane subsequent
     /// commands act on. Tab clicks also set the pane explicitly.
     fn sync_focused_pane(&mut self, window: &Window, cx: &App) {
+        // Single-pane windows cannot change the focused pane; skip the
+        // window focus query and per-tab focus-handle scan on every render.
+        if self.layout.leaf_panes().len() <= 1 {
+            return;
+        }
         let Some(focused) = window.focused(cx) else {
             return;
         };
@@ -18137,79 +18381,81 @@ impl ZPad {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.git_generation != generation {
-                    return;
-                }
-                let repo_missing = result
-                    .repo_lookup
-                    .as_ref()
-                    .is_some_and(|repo| repo.is_none());
-                if let Some(repo_lookup) = result.repo_lookup {
-                    if this.git_repo_cache.len() >= 64
-                        && !this.git_repo_cache.contains_key(&result.path)
-                    {
-                        this.git_repo_cache.clear();
+                this.run_or_defer_ui(cx, move |this, cx| {
+                    if this.git_generation != generation {
+                        return;
                     }
-                    this.git_repo_cache.insert(
-                        result.path.clone(),
-                        CachedGitRepo {
-                            repo: repo_lookup,
-                            checked: Instant::now(),
-                        },
-                    );
-                }
-                if let Some(head_update) = result.head_update {
-                    if this.git_head_cache.len() >= 32
-                        && !this.git_head_cache.contains_key(&result.path)
-                    {
-                        this.git_head_cache.clear();
+                    let repo_missing = result
+                        .repo_lookup
+                        .as_ref()
+                        .is_some_and(|repo| repo.is_none());
+                    if let Some(repo_lookup) = result.repo_lookup {
+                        if this.git_repo_cache.len() >= 64
+                            && !this.git_repo_cache.contains_key(&result.path)
+                        {
+                            this.git_repo_cache.clear();
+                        }
+                        this.git_repo_cache.insert(
+                            result.path.clone(),
+                            CachedGitRepo {
+                                repo: repo_lookup,
+                                checked: Instant::now(),
+                            },
+                        );
                     }
-                    this.git_head_cache.insert(result.path.clone(), head_update);
-                }
-                let mut shell_changed = false;
-                if result.status_refreshed {
-                    if this.git_status != result.status {
-                        this.git_status = result.status;
+                    if let Some(head_update) = result.head_update {
+                        if this.git_head_cache.len() >= 32
+                            && !this.git_head_cache.contains_key(&result.path)
+                        {
+                            this.git_head_cache.clear();
+                        }
+                        this.git_head_cache.insert(result.path.clone(), head_update);
+                    }
+                    let mut shell_changed = false;
+                    if result.status_refreshed {
+                        if this.git_status != result.status {
+                            this.git_status = result.status;
+                            shell_changed = true;
+                        }
+                    } else if repo_missing && this.git_status.is_some() {
+                        this.git_status = None;
                         shell_changed = true;
                     }
-                } else if repo_missing && this.git_status.is_some() {
-                    this.git_status = None;
-                    shell_changed = true;
-                }
-                let Some(index) = this.doc_index_by_id(doc_id) else {
+                    let Some(index) = this.doc_index_by_id(doc_id) else {
+                        if shell_changed {
+                            cx.notify();
+                        }
+                        return;
+                    };
+                    if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
+                        if shell_changed {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    match (result.hunks, result.marker_specs, result.model_version) {
+                        (Some(hunks), Some(specs), Some(version)) => {
+                            this.apply_git_markers(doc_id, hunks, specs, version, cx);
+                        }
+                        _ => this.clear_git_markers(doc_id, cx),
+                    }
+                    if let Some(preview) = &this.git_hunk_preview
+                        && preview.doc_id == doc_id
+                    {
+                        let current_version = this.docs[index]
+                            .model()
+                            .map(|model| model.read(cx).version());
+                        if current_version != Some(preview.version) {
+                            this.git_hunk_preview = None;
+                            shell_changed = true;
+                        }
+                    }
+                    // Gutter decorations repaint inside the editor themselves; a
+                    // full shell render is only needed when status text changed.
                     if shell_changed {
                         cx.notify();
                     }
-                    return;
-                };
-                if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
-                    if shell_changed {
-                        cx.notify();
-                    }
-                    return;
-                }
-                match (result.hunks, result.marker_specs, result.model_version) {
-                    (Some(hunks), Some(specs), Some(version)) => {
-                        this.apply_git_markers(doc_id, hunks, specs, version, cx);
-                    }
-                    _ => this.clear_git_markers(doc_id, cx),
-                }
-                if let Some(preview) = &this.git_hunk_preview
-                    && preview.doc_id == doc_id
-                {
-                    let current_version = this.docs[index]
-                        .model()
-                        .map(|model| model.read(cx).version());
-                    if current_version != Some(preview.version) {
-                        this.git_hunk_preview = None;
-                        shell_changed = true;
-                    }
-                }
-                // Gutter decorations repaint inside the editor themselves; a
-                // full shell render is only needed when status text changed.
-                if shell_changed {
-                    cx.notify();
-                }
+                });
             });
         })
         .detach();
@@ -22349,7 +22595,7 @@ impl ZPad {
         }
         let max = 4096.0 * self.settings.font_size * 0.7;
         large.horizontal_offset = (large.horizontal_offset + delta * 36.0).clamp(0.0, max);
-        cx.notify();
+        self.notify_scroll_frame(cx);
         true
     }
 
@@ -22413,15 +22659,17 @@ impl ZPad {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.prepared_images.insert(
-                        key,
-                        match result {
-                            Some(cached) => PreparedImage::Ready(cached),
-                            None => PreparedImage::Rejected,
-                        },
-                    );
-                    this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
-                    cx.notify();
+                    this.run_or_defer_ui(cx, move |this, cx| {
+                        this.prepared_images.insert(
+                            key,
+                            match result {
+                                Some(cached) => PreparedImage::Ready(cached),
+                                None => PreparedImage::Rejected,
+                            },
+                        );
+                        this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
+                        cx.notify();
+                    });
                 });
             })
             .detach();
@@ -22451,17 +22699,19 @@ impl ZPad {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.remote_images.insert(
-                        key,
-                        match path {
-                            Some(path) => RemoteImage::Ready(path),
-                            None => RemoteImage::Failed,
-                        },
-                    );
-                    // The preview cache is keyed on this so a finished
-                    // download replaces the alt text with the local image.
-                    this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
-                    cx.notify();
+                    this.run_or_defer_ui(cx, move |this, cx| {
+                        this.remote_images.insert(
+                            key,
+                            match path {
+                                Some(path) => RemoteImage::Ready(path),
+                                None => RemoteImage::Failed,
+                            },
+                        );
+                        // The preview cache is keyed on this so a finished
+                        // download replaces the alt text with the local image.
+                        this.remote_image_revision = this.remote_image_revision.wrapping_add(1);
+                        cx.notify();
+                    });
                 });
             })
             .detach();
@@ -22699,67 +22949,68 @@ impl ZPad {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                let current = this
-                    .preview_pending
-                    .get(&tab_id)
-                    .is_some_and(|pending| pending.generation == generation && pending.key == key);
-                if !current || cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                this.preview_pending.remove(&tab_id);
-                let Some(tab_index) = this.tab_index_by_id(tab_id) else {
-                    return;
-                };
-                let Some(tab_doc) = this.tabs.get(tab_index).map(|tab| tab.doc) else {
-                    return;
-                };
-                if this.docs.get(tab_doc).map(|doc| doc.id) != Some(doc_id) {
-                    return;
-                }
-                this.queue_prepared_images(parsed.missing_local_images, &cache_dir, cx);
-                this.queue_remote_images(parsed.remote_urls, cx);
-                let block_count = parsed.block_count;
-                this.preview_cache.insert(
-                    tab_id,
-                    PreviewCache {
-                        doc_id,
-                        version,
-                        remote_revision,
-                        markdown: parsed.markdown,
-                        ast: Rc::new(parsed.ast),
-                        headings: Rc::new(parsed.headings),
-                        outline_blocks: Rc::new(parsed.outline_blocks),
-                        block_count,
+                this.run_or_defer_ui(cx, move |this, cx| {
+                    let current = this.preview_pending.get(&tab_id).is_some_and(|pending| {
+                        pending.generation == generation && pending.key == key
+                    });
+                    if !current || cancel.load(Ordering::Relaxed) {
+                        return;
                     }
-                    .into(),
-                );
-                let (outline, outline_blocks) = this
-                    .preview_cache
-                    .get(&tab_id)
-                    .map(|cache| {
-                        (
-                            cache.headings.as_ref().clone(),
-                            cache.outline_blocks.as_ref().clone(),
-                        )
-                    })
-                    .unwrap_or_default();
-                if let Some(tab) = this.tabs.get_mut(tab_index) {
-                    let old_count = tab.markdown_list.item_count();
-                    if old_count == 0 {
-                        tab.markdown_list.reset(block_count);
-                    } else if old_count != block_count {
-                        tab.markdown_list.splice(0..old_count, block_count);
-                    } else {
-                        tab.markdown_list.remeasure();
+                    this.preview_pending.remove(&tab_id);
+                    let Some(tab_index) = this.tab_index_by_id(tab_id) else {
+                        return;
+                    };
+                    let Some(tab_doc) = this.tabs.get(tab_index).map(|tab| tab.doc) else {
+                        return;
+                    };
+                    if this.docs.get(tab_doc).map(|doc| doc.id) != Some(doc_id) {
+                        return;
                     }
-                    tab.markdown_handler_blocks = 0;
-                    tab.outline = outline;
-                    tab.outline_blocks = outline_blocks;
-                    tab.outline_anchors.clear();
-                }
-                if this.tabs.get(tab_index).is_some_and(|tab| tab.preview) {
-                    cx.notify();
-                }
+                    this.queue_prepared_images(parsed.missing_local_images, &cache_dir, cx);
+                    this.queue_remote_images(parsed.remote_urls, cx);
+                    let block_count = parsed.block_count;
+                    this.preview_cache.insert(
+                        tab_id,
+                        PreviewCache {
+                            doc_id,
+                            version,
+                            remote_revision,
+                            markdown: parsed.markdown,
+                            ast: Rc::new(parsed.ast),
+                            headings: Rc::new(parsed.headings),
+                            outline_blocks: Rc::new(parsed.outline_blocks),
+                            block_count,
+                        }
+                        .into(),
+                    );
+                    let (outline, outline_blocks) = this
+                        .preview_cache
+                        .get(&tab_id)
+                        .map(|cache| {
+                            (
+                                cache.headings.as_ref().clone(),
+                                cache.outline_blocks.as_ref().clone(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    if let Some(tab) = this.tabs.get_mut(tab_index) {
+                        let old_count = tab.markdown_list.item_count();
+                        if old_count == 0 {
+                            tab.markdown_list.reset(block_count);
+                        } else if old_count != block_count {
+                            tab.markdown_list.splice(0..old_count, block_count);
+                        } else {
+                            tab.markdown_list.remeasure();
+                        }
+                        tab.markdown_handler_blocks = 0;
+                        tab.outline = outline;
+                        tab.outline_blocks = outline_blocks;
+                        tab.outline_anchors.clear();
+                    }
+                    if this.tabs.get(tab_index).is_some_and(|tab| tab.preview) {
+                        cx.notify();
+                    }
+                });
             });
         })
         .detach();
@@ -22847,6 +23098,10 @@ impl ZPad {
     }
 
     fn pump_mermaid(&mut self, cx: &mut Context<Self>) {
+        // Hidden/minimized windows keep queued work until activation.
+        if !self.window_active {
+            return;
+        }
         while self.mermaid_inflight < 2 {
             let Some(job) = self.mermaid_queue.pop_front() else {
                 break;
@@ -22860,11 +23115,13 @@ impl ZPad {
                 })
                 .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.mermaid_inflight = this.mermaid_inflight.saturating_sub(1);
-                    this.mermaid_cache.borrow_mut().insert_result(key, result);
-                    this.mermaid_revision = this.mermaid_revision.wrapping_add(1);
-                    this.pump_mermaid(cx);
-                    cx.notify();
+                    this.run_or_defer_ui(cx, move |this, cx| {
+                        this.mermaid_inflight = this.mermaid_inflight.saturating_sub(1);
+                        this.mermaid_cache.borrow_mut().insert_result(key, result);
+                        this.mermaid_revision = this.mermaid_revision.wrapping_add(1);
+                        this.pump_mermaid(cx);
+                        cx.notify();
+                    });
                 });
             })
             .detach();
@@ -27199,8 +27456,19 @@ impl ZPad {
 impl Render for ZPad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
+        if self.frame_log.begin_render(render_start) {
+            let view = cx.entity();
+            window.on_next_frame(move |window, cx| {
+                let active = window.is_window_active();
+                let now = Instant::now();
+                view.update(cx, |this, _| {
+                    this.frame_log.finish_boundary(now, active);
+                });
+            });
+        }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
+            startup_phase("first_render");
             tracing::info!(
                 elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
                 rss_kb = process_rss_kb().unwrap_or(0),
@@ -27210,6 +27478,7 @@ impl Render for ZPad {
             // and painted. This one fires after the first presented frame and
             // is the metric users actually perceive.
             window.on_next_frame(|_, _| {
+                startup_phase("first_present");
                 tracing::info!(
                     elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
                     "first present"
@@ -27242,14 +27511,29 @@ impl Render for ZPad {
         }
         if self.startup_gate {
             // Opens queued during construction (session restore and CLI
-            // files) start after the first presented frame, so decoding does
-            // not compete with GPUI/wgpu initialization.
+            // files) and filesystem watchers start after the first presented
+            // frame, so setup does not compete with GPUI/wgpu initialization.
             self.startup_gate = false;
             let queued = std::mem::take(&mut self.startup_queue);
-            if !queued.is_empty() {
+            let start_languages = self.pending_bundled_languages;
+            let start_watchers = self.pending_workspace_watch || self.pending_external_watch;
+            if !queued.is_empty() || start_watchers || start_languages {
                 let view = cx.entity();
                 window.on_next_frame(move |window, cx| {
-                    view.update(cx, |this, cx| this.start_queued_opens(queued, window, cx));
+                    view.update(cx, |this, cx| {
+                        if std::mem::take(&mut this.pending_bundled_languages) {
+                            this.ensure_bundled_languages(cx);
+                        }
+                        if std::mem::take(&mut this.pending_workspace_watch) {
+                            this.watch_workspace(cx);
+                        }
+                        if std::mem::take(&mut this.pending_external_watch) {
+                            this.start_external_watch(cx);
+                        }
+                        if !queued.is_empty() {
+                            this.start_queued_opens(queued, window, cx);
+                        }
+                    });
                 });
             }
         }
@@ -27341,14 +27625,32 @@ impl Render for ZPad {
             self.ensure_effective_settings(cx);
         }
         let t = self.palette();
-        let title = self
-            .active_doc()
-            .map(|doc| self.doc_name(doc))
-            .unwrap_or_else(|| "ZPad".into());
-        let window_title = format!("{title} — ZPad");
-        if self.last_window_title != window_title {
-            window.set_window_title(&window_title);
-            self.last_window_title = window_title;
+        let title_key = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            match self.active_doc() {
+                Some(doc) => {
+                    1u8.hash(&mut hasher);
+                    doc.id.hash(&mut hasher);
+                    doc.untitled.hash(&mut hasher);
+                    doc.display_name.hash(&mut hasher);
+                    doc.path.hash(&mut hasher);
+                }
+                None => 0u8.hash(&mut hasher),
+            }
+            hasher.finish()
+        };
+        if self.window_title_key != Some(title_key) {
+            let title = self
+                .active_doc()
+                .map(|doc| self.doc_name(doc))
+                .unwrap_or_else(|| "ZPad".into());
+            let window_title = format!("{title} — ZPad");
+            if self.last_window_title != window_title {
+                window.set_window_title(&window_title);
+                self.last_window_title = window_title;
+            }
+            self.window_title_key = Some(title_key);
         }
 
         let distraction_free = self.distraction_free;
@@ -27441,7 +27743,7 @@ impl Render for ZPad {
         };
         let active_doc_id = self.active_doc().map(|doc| doc.id);
         let tabs_key = self.tabs_cache_key(cx);
-        let (tab_rows, pane_tabs) = self.cached_tab_rows(cx);
+        let (tab_rows, pane_tabs) = self.cached_tab_rows(tabs_key, cx);
         let open_docs = self.cached_open_docs(tabs_key, &tab_rows, active_doc_id);
         let rename_info = self
             .inline_rename
@@ -27475,8 +27777,6 @@ impl Render for ZPad {
         } else {
             self.cached_active_status(cx)
         };
-        let startup_ms = self.startup_ms.round() as u64;
-        let version = env!("CARGO_PKG_VERSION");
         let active_encoding = self
             .active_doc()
             .filter(|doc| !doc.is_hex())
@@ -27490,24 +27790,14 @@ impl Render for ZPad {
             .active_doc()
             .and_then(DocumentState::model)
             .map(|model| model.read(cx).line_ending());
-        let active_language = self
-            .active_doc()
-            .and_then(DocumentState::model)
-            .map(|model| {
-                model
-                    .read(cx)
-                    .language_id()
-                    .map(|id| {
-                        gpui_monaco::language_registry(cx)
-                            .language_for_id(id)
-                            .map(|language| language.name.to_string())
-                            .unwrap_or_else(|| id.to_string())
-                    })
-                    .unwrap_or_else(|| "Plain Text".into())
-            });
         let show_encoding_menu = self.show_encoding_menu;
         let show_eol_menu = self.show_eol_menu;
         let show_language_menu = self.show_language_menu;
+        let menu_language = if show_language_menu {
+            self.active_language_label(cx)
+        } else {
+            None
+        };
         let zoom_view = cx.entity();
         let tab_menu = self.tab_context.and_then(|menu| {
             let index = self.tab_index_by_id(menu.tab_id)?;
@@ -27658,15 +27948,11 @@ impl Render for ZPad {
             });
         }
         {
+            use std::hash::{Hash as _, Hasher as _};
             let status_bar_width = f32::from(window.viewport_size().width);
             let active_cursor = self.active_cursor_position(cx);
-            self.status_selected_count = Some(self.active_selected_count(cx));
-            let active_path = self.active_doc().map(|doc| {
-                doc.path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| self.doc_name(doc))
-            });
+            let selected_count = self.active_selected_count(cx);
+            self.status_selected_count = Some(selected_count);
             let saved_flash = self
                 .saved_flash_until
                 .is_some_and(|until| Instant::now() < until);
@@ -27688,59 +27974,233 @@ impl Render for ZPad {
                 .git_status
                 .as_ref()
                 .is_some_and(|status| status.file_status.is_dirty());
-            let git_label = self.git_status.as_ref().map(|git_status| {
-                let status_text = if git_file_dirty {
-                    git_status.file_status.label()
-                } else if active_git_dirty {
-                    "Unsaved"
-                } else {
-                    ""
-                };
-                let branch = clip_text(&git_status.branch, 18);
-                if status_text.is_empty() {
-                    format!("Git: {branch}")
-                } else {
-                    format!("Git: {branch} · {status_text}")
+            let active_model = self.active_doc().and_then(DocumentState::model).cloned();
+            let model_version = active_model.as_ref().map(|model| model.read(cx).version());
+
+            // Everything that affects the slow-to-build static strings
+            // (path, git label, language, encoding, EOL, version). Cursor
+            // movement does not invalidate this cache.
+            let mut static_hasher = std::collections::hash_map::DefaultHasher::new();
+            match self.active_doc() {
+                Some(doc) => {
+                    1u8.hash(&mut static_hasher);
+                    doc.id.hash(&mut static_hasher);
+                    doc.untitled.hash(&mut static_hasher);
+                    doc.display_name.hash(&mut static_hasher);
+                    doc.path.hash(&mut static_hasher);
+                    doc.encoding.id().hash(&mut static_hasher);
+                    (
+                        doc.is_pending(),
+                        doc.is_deferred(),
+                        doc.is_hex(),
+                        doc.is_large(),
+                        doc.is_qem(),
+                    )
+                        .hash(&mut static_hasher);
                 }
-            });
-            let symbol_context = self.active_editor().and_then(|editor| {
-                let parts = editor.read(cx).current_symbol_context(cx);
-                (!parts.is_empty()).then(|| parts.join(" › "))
-            });
-            let props = StatusBarProps {
-                surface: t.surface,
-                border: t.border,
-                muted: t.muted,
-                text: t.text,
-                accent: t.accent,
-                hover: t.surface_hover,
-                status: status.clone(),
-                active_cursor,
-                active_path,
-                symbol_context,
-                counts: active_counts,
-                saved_flash,
-                font_size: self.settings.font_size,
-                indent: (indent_spaces, indent_size),
-                soft_wrap: self.settings.soft_wrap,
-                line_numbers: self.settings.line_numbers != "off",
-                preview_active,
-                auto_save: self.settings.auto_save,
-                git_label,
-                git_highlight: git_file_dirty || active_git_dirty,
-                language: active_language.clone(),
-                encoding: active_encoding.map(|encoding| encoding.label().to_string()),
-                eol: active_line_ending.map(|ending| format!("{} ▾", line_ending_label(ending))),
-                version_text: format!("v{version} · {startup_ms} ms"),
-                distraction_free,
-                width: status_bar_width,
+                None => 0u8.hash(&mut static_hasher),
+            }
+            if let Some(model) = active_model.as_ref() {
+                let model = model.read(cx);
+                if let Some(language) = model.language_id() {
+                    let language: &str = language.as_ref();
+                    Some(language).hash(&mut static_hasher);
+                } else {
+                    None::<&str>.hash(&mut static_hasher);
+                }
+                match model.line_ending() {
+                    gpui_monaco::text::LineEnding::Lf => 0u8,
+                    gpui_monaco::text::LineEnding::Crlf => 1,
+                    gpui_monaco::text::LineEnding::Cr => 2,
+                }
+                .hash(&mut static_hasher);
+            } else {
+                None::<&str>.hash(&mut static_hasher);
+            }
+            self.language_registry_epoch.hash(&mut static_hasher);
+            active_git_dirty.hash(&mut static_hasher);
+            git_file_dirty.hash(&mut static_hasher);
+            if let Some(git) = &self.git_status {
+                git.branch.hash(&mut static_hasher);
+                git.file_status.label().hash(&mut static_hasher);
+            }
+            indent_spaces.hash(&mut static_hasher);
+            indent_size.hash(&mut static_hasher);
+            let static_key = static_hasher.finish();
+            let static_changed = self.status_bar_static_key != Some(static_key);
+
+            // The breadcrumb only depends on the document, cursor row and
+            // sticky-outline revision; column moves and shell-only renders
+            // reuse the cached label.
+            let symbol_revision = self
+                .active_editor()
+                .map(|editor| editor.read(cx).symbol_context_revision())
+                .unwrap_or(0);
+            let mut symbol_hasher = std::collections::hash_map::DefaultHasher::new();
+            self.active_doc().map(|doc| doc.id).hash(&mut symbol_hasher);
+            model_version.hash(&mut symbol_hasher);
+            active_cursor.map(|(line, _)| line).hash(&mut symbol_hasher);
+            symbol_revision.hash(&mut symbol_hasher);
+            let symbol_key = symbol_hasher.finish();
+            let symbol_updated = if self
+                .symbol_context_cache
+                .as_ref()
+                .is_some_and(|(key, _)| *key == symbol_key)
+            {
+                None
+            } else {
+                let symbol_context = self.active_editor().and_then(|editor| {
+                    let parts = editor.read(cx).current_symbol_context(cx);
+                    (!parts.is_empty()).then(|| parts.join(" › "))
+                });
+                self.symbol_context_cache = Some((symbol_key, symbol_context.clone()));
+                Some(symbol_context)
             };
-            self.status_bar_view.update(cx, |view, cx| {
-                if view.props != props {
-                    view.props = props;
-                    cx.notify();
-                }
-            });
+
+            if static_changed {
+                let active_path = self.active_doc().map(|doc| {
+                    doc.path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| self.doc_name(doc))
+                });
+                let git_label = self.git_status.as_ref().map(|git_status| {
+                    let status_text = if git_file_dirty {
+                        git_status.file_status.label()
+                    } else if active_git_dirty {
+                        "Unsaved"
+                    } else {
+                        ""
+                    };
+                    let branch = clip_text(&git_status.branch, 18);
+                    if status_text.is_empty() {
+                        format!("Git: {branch}")
+                    } else {
+                        format!("Git: {branch} · {status_text}")
+                    }
+                });
+                let symbol_context = match symbol_updated {
+                    Some(value) => value,
+                    None => self
+                        .symbol_context_cache
+                        .as_ref()
+                        .and_then(|(_, value)| value.clone()),
+                };
+                let props = StatusBarProps {
+                    surface: t.surface,
+                    border: t.border,
+                    muted: t.muted,
+                    text: t.text,
+                    accent: t.accent,
+                    hover: t.surface_hover,
+                    status,
+                    active_cursor,
+                    active_path,
+                    symbol_context,
+                    counts: active_counts,
+                    saved_flash,
+                    font_size: self.settings.font_size,
+                    indent: (indent_spaces, indent_size),
+                    soft_wrap: self.settings.soft_wrap,
+                    line_numbers: self.settings.line_numbers != "off",
+                    preview_active,
+                    auto_save: self.settings.auto_save,
+                    git_label,
+                    git_highlight: git_file_dirty || active_git_dirty,
+                    language: self.active_language_label(cx),
+                    encoding: active_encoding.map(|encoding| encoding.label().to_string()),
+                    eol: active_line_ending
+                        .map(|ending| format!("{} ▾", line_ending_label(ending))),
+                    version_text: format!(
+                        "v{} · {} ms",
+                        env!("CARGO_PKG_VERSION"),
+                        self.startup_ms.round() as u64
+                    ),
+                    distraction_free,
+                    width: status_bar_width,
+                };
+                self.status_bar_view.update(cx, |view, cx| {
+                    if view.props != props {
+                        view.props = props;
+                        cx.notify();
+                    }
+                });
+                self.status_bar_static_key = Some(static_key);
+            } else {
+                let font_size = self.settings.font_size;
+                let soft_wrap = self.settings.soft_wrap;
+                let line_numbers = self.settings.line_numbers != "off";
+                let auto_save = self.settings.auto_save;
+                self.status_bar_view.update(cx, move |view, cx| {
+                    let p = &mut view.props;
+                    let mut changed = false;
+                    let mut set_px = |slot: &mut u32, value: u32| {
+                        if *slot != value {
+                            *slot = value;
+                            changed = true;
+                        }
+                    };
+                    set_px(&mut p.surface, t.surface);
+                    set_px(&mut p.border, t.border);
+                    set_px(&mut p.muted, t.muted);
+                    set_px(&mut p.text, t.text);
+                    set_px(&mut p.accent, t.accent);
+                    set_px(&mut p.hover, t.surface_hover);
+                    if p.status != status {
+                        p.status = status;
+                        changed = true;
+                    }
+                    if p.active_cursor != active_cursor {
+                        p.active_cursor = active_cursor;
+                        changed = true;
+                    }
+                    if p.counts != active_counts {
+                        p.counts = active_counts;
+                        changed = true;
+                    }
+                    if p.saved_flash != saved_flash {
+                        p.saved_flash = saved_flash;
+                        changed = true;
+                    }
+                    if p.font_size != font_size {
+                        p.font_size = font_size;
+                        changed = true;
+                    }
+                    if p.soft_wrap != soft_wrap {
+                        p.soft_wrap = soft_wrap;
+                        changed = true;
+                    }
+                    if p.line_numbers != line_numbers {
+                        p.line_numbers = line_numbers;
+                        changed = true;
+                    }
+                    if p.preview_active != preview_active {
+                        p.preview_active = preview_active;
+                        changed = true;
+                    }
+                    if p.auto_save != auto_save {
+                        p.auto_save = auto_save;
+                        changed = true;
+                    }
+                    if p.distraction_free != distraction_free {
+                        p.distraction_free = distraction_free;
+                        changed = true;
+                    }
+                    if p.width != status_bar_width {
+                        p.width = status_bar_width;
+                        changed = true;
+                    }
+                    if let Some(symbol_context) = symbol_updated
+                        && p.symbol_context != symbol_context
+                    {
+                        p.symbol_context = symbol_context;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
         }
         {
             let panel_props = if self.search_open {
@@ -27884,8 +28344,9 @@ impl Render for ZPad {
                         let view = zoom_view.clone();
                         window.on_mouse_event(
                             move |event: &ScrollWheelEvent, phase, _window, cx| {
-                                if phase == DispatchPhase::Capture
-                                    && view.update(cx, |this, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let handled = view.update(cx, |this, cx| {
+                                        this.frame_log.note_input();
                                         // The palette is modal: the wheel
                                         // belongs to its list, not to zoom or
                                         // the large-file view underneath.
@@ -27894,9 +28355,10 @@ impl Render for ZPad {
                                         }
                                         this.zoom_font_wheel(event, cx)
                                             || this.large_h_scroll_wheel(event, cx)
-                                    })
-                                {
-                                    cx.stop_propagation();
+                                    });
+                                    if handled {
+                                        cx.stop_propagation();
+                                    }
                                 }
                             },
                         );
@@ -28120,7 +28582,7 @@ impl Render for ZPad {
             })
             .when(show_language_menu, |el| {
                 el.child(language_menu_overlay(
-                    active_language.as_deref(),
+                    menu_language.as_deref(),
                     t.surface,
                     t.surface_hover,
                     t.border,
@@ -28417,7 +28879,18 @@ impl Render for ZPad {
         if self.perf.enabled {
             self.perf.shell_renders = self.perf.shell_renders.wrapping_add(1);
         }
-        self.note_frame(render_start.elapsed());
+        self.wheel_notify_pending = false;
+        let render_elapsed = render_start.elapsed();
+        if self.frame_count == 0 {
+            startup_phase("first_render_built");
+            tracing::info!(
+                elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
+                render_ms = render_elapsed.as_secs_f64() * 1000.0,
+                "first frame built"
+            );
+        }
+        self.frame_log.finish_render(render_elapsed);
+        self.note_frame(render_elapsed);
         root
     }
 }
@@ -42008,6 +42481,21 @@ fn main() {
     if let Some(icd) = &gpu_icd {
         tracing::info!(icd = %icd, "restricted Vulkan drivers to the display GPU");
     }
+    startup_phase("prologue");
+    // Build the lightweight Monarch registry on a worker while settings,
+    // drafts, fonts and GPUI initialize; only the remaining wait sits on the
+    // startup critical path before the window opens.
+    let startup_registry_rx = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("zpad-languages-startup".into())
+            .spawn(move || {
+                let _ = tx.send(languages::startup_registry());
+            }) {
+            Ok(_) => Some(rx),
+            Err(_) => None,
+        }
+    };
 
     let data_dir = match data_dir::resolve() {
         Ok(dir) => dir,
@@ -42017,7 +42505,6 @@ fn main() {
         }
     };
     let settings = settings::load(&data_dir);
-    let _ = settings::ensure(&data_dir, &settings);
     let restored = if settings.restore_session && session::exists(&data_dir) {
         session::load(&data_dir)
     } else {
@@ -42033,12 +42520,17 @@ fn main() {
     // so the final flush can run after the event loop returns.
     let persist = Arc::new(persist::Persist::spawn(data_dir.clone()));
     let persist_for_ui = persist.clone();
+    // First-run default settings file creation is a disk write; let the
+    // persistence worker do it while the window is already starting up.
+    persist_for_ui.ensure_settings_defaults(&settings);
     tracing::info!(
         elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
         "settings and session loaded"
     );
+    startup_phase("settings_session");
 
     gpui_platform::application().run(move |cx: &mut App| {
+        startup_phase("application_run");
         tracing::info!(
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
             "application run"
@@ -42403,13 +42895,19 @@ fn main() {
             }
             let _ = gpui_monaco::add_editor_action(cx, descriptor);
         }
+        startup_phase("monaco_actions");
         register_bundled_fonts(cx);
         init_editor_fonts(cx, &settings);
         tracing::info!(
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
             "monaco initialized"
         );
-        gpui_monaco::set_language_registry(cx, languages::startup_registry());
+        startup_phase("fonts");
+        let registry = startup_registry_rx
+            .and_then(|rx| rx.recv().ok())
+            .unwrap_or_else(languages::startup_registry);
+        gpui_monaco::set_language_registry(cx, registry);
+        startup_phase("language_registry");
         tracing::info!(
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
             "startup language registry ready"
@@ -42417,6 +42915,7 @@ fn main() {
         let active = zpad_theme::resolve(&settings.theme, dark);
         define_monaco_theme(cx, active);
         gpui_monaco::set_theme(cx, &active.id);
+        startup_phase("theme");
 
         let options = WindowOptions {
             titlebar: Some(gpui::TitlebarOptions {
@@ -42456,13 +42955,16 @@ fn main() {
             });
             view.update(cx, |this, cx| {
                 this.start_instance_listener(cx);
-                this.start_external_watch(cx);
+                // External-change watchers start just after the first frame;
+                // see `startup_gate` in render.
                 // Coming back to the window is the cheapest moment to notice
                 // edits made while another application had focus.
                 let activation = cx.observe_window_activation(window, |this, window, cx| {
                     let active = window.is_window_active();
+                    this.window_active = active;
                     this.sync_window_state(window, !active, cx);
                     if active {
+                        this.pump_mermaid(cx);
                         this.check_external_changes(cx);
                     }
                 });
@@ -42486,6 +42988,7 @@ fn main() {
                 elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
                 "view created"
             );
+            startup_phase("view_created");
             let keys = view.clone();
             cx.intercept_keystrokes(move |event, window, cx| {
                 keys.update(cx, |this, cx| {
@@ -42868,6 +43371,7 @@ fn main() {
                 elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
                 "window opened"
             );
+            startup_phase("window_opened");
             view
         })
         .expect("open ZPad window");
@@ -43475,6 +43979,94 @@ mod tests {
         assert_eq!(with_override.override_soft_wrap, None);
         let manual = effective_settings_key(&settings, Some(path), Some("rust"), Some(6));
         assert_ne!(with_override, manual);
+    }
+
+    #[test]
+    fn compiled_shortcuts_match_legacy_dispatch() {
+        use gpui::Keystroke;
+
+        fn legacy_lookup(settings: &Settings, key: &Keystroke) -> Option<CommandId> {
+            for command in CommandId::ALL {
+                let Some(accelerator) = effective_shortcut_for(settings, command) else {
+                    continue;
+                };
+                let Ok(parsed) = Keystroke::parse(&accelerator) else {
+                    continue;
+                };
+                if shortcut_key_matches(&parsed, key) {
+                    return Some(command);
+                }
+            }
+            None
+        }
+
+        let mut settings = Settings::default();
+        settings
+            .shortcuts
+            .insert("goto-line".into(), "ctrl-alt-shift-z".into());
+        settings
+            .shortcuts
+            .insert("toggle-sidebar".into(), "".into());
+        let shortcuts = CompiledShortcuts::compile(&settings);
+
+        let keys = [
+            "a",
+            "Z",
+            "space",
+            "f2",
+            "ctrl-shift-p",
+            "ctrl-shift-f",
+            "ctrl-alt-shift-o",
+            "ctrl-alt-shift-z",
+            "ctrl-g",
+            "shift-alt-t",
+            "ctrl-shift-\\",
+            "secondary-shift-p",
+        ];
+        for accelerator in keys {
+            let Ok(key) = Keystroke::parse(accelerator) else {
+                panic!("test accelerator {accelerator:?} did not parse");
+            };
+            assert_eq!(
+                shortcuts.lookup(&key),
+                legacy_lookup(&settings, &key),
+                "lookup differs for {accelerator:?}"
+            );
+            for command in [
+                CommandId::CommandPalette,
+                CommandId::GoToLine,
+                CommandId::ToggleSidebar,
+            ] {
+                assert_eq!(
+                    shortcuts.matches_command(command, &key),
+                    legacy_lookup(&settings, &key) == Some(command),
+                    "command match differs for {} with {accelerator:?}",
+                    command.id()
+                );
+            }
+        }
+        assert_eq!(
+            shortcuts.lookup(&Keystroke::parse("ctrl-alt-shift-z").unwrap()),
+            Some(CommandId::GoToLine)
+        );
+        assert_eq!(
+            shortcuts.lookup(&Keystroke::parse("ctrl-b").unwrap()),
+            legacy_lookup(&settings, &Keystroke::parse("ctrl-b").unwrap())
+        );
+    }
+
+    #[test]
+    fn unmodified_plain_character_skips_compiled_shortcut_buckets() {
+        let settings = Settings::default();
+        let shortcuts = CompiledShortcuts::compile(&settings);
+        assert!(!shortcuts.has_unmodified_char_shortcut);
+        let key = gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "a".into(),
+            key_char: Some("a".into()),
+        };
+        assert_eq!(shortcuts.lookup(&key), None);
+        assert!(!shortcuts.matches_command(CommandId::CommandPalette, &key));
     }
 
     #[test]

@@ -139,6 +139,43 @@ visible rows take 0.45 ms p95, so the text/index work is well below a
 correct rows. Screenshots: `screenshots/1gb-virtual-view.png` and
 `screenshots/1gb-search.png`.
 
+## Responsiveness instrumentation
+
+Two opt-in environment switches expose the complete input-to-present path
+without affecting normal builds:
+
+- `ZPAD_PERF=1` keeps the existing input probes (`input latency`,
+  `input state update`, `perf phase: editor phase="prepaint|paint"`, line
+  cache hit rates and `render frame time`).
+- `ZPAD_FRAME_LOG=1` adds a winc-style frame pacing summary (`frame log`)
+  every 300 rendered frames, plus one-shot `startup phase` records during
+  launch. `ZPAD_FRAME_BUDGET_MS` sets the target frame interval (default
+  16.7; use 8.3 for 120 Hz displays).
+
+A `frame log` record reports:
+
+| Field | Meaning |
+| --- | --- |
+| `shell_p50_ms`, `shell_p95_ms`, `shell_max_ms` | `ZPad::render` tree build/prepaint time |
+| `cycle_p50_ms`, `cycle_p95_ms`, `cycle_max_ms` | render start to the next GPUI frame boundary (layout, paint, present wait, scheduling) |
+| `interval_p50_ms`, `interval_p95_ms`, `interval_max_ms` | time between consecutive frame boundaries |
+| `slow_frames` | window samples whose cycle exceeded the budget + 3 ms vsync tolerance |
+| `skipped_estimate`, `inactive_skipped_estimate` | missed frame intervals estimated from boundary spacing, active vs inactive window |
+| `inactive_boundaries` | boundaries observed while the window was unfocused (GPUI caps these to 30 fps) |
+| `input_events`, `coalesced_inputs` | key/wheel events received and extras coalesced into one frame |
+| `unrendered_input_frames`, `unrendered_no_draw`, `unrendered_inactive` | inputs that reached a frame boundary without a render, split by focus state |
+| `deferred_jobs` | background preview/Git/outline/image installs held back while typing or scrolling |
+
+Boundary callbacks are one-shot and never re-arm themselves; the probe does
+not keep an idle window drawing. `startup phase` lines report `delta_ms`
+between `prologue`, `settings_session`, `application_run`, `monaco_actions`,
+`fonts`, `language_registry`, `theme`, `zpad_new`, `window_opened`,
+`first_render`, `first_render_built` and `first_present`.
+
+```
+ZPAD_PERF=1 ZPAD_FRAME_LOG=1 ZPAD_DATA_DIR=/tmp/zpad-data target/release/zpad file.rs
+```
+
 ## Targets vs current
 
 | Target | Current | Status |

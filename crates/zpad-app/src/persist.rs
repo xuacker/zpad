@@ -60,6 +60,7 @@ pub struct HistoryWrite {
 }
 
 enum Job {
+    EnsureSettingsDefaults(Box<Settings>),
     Settings(Box<Settings>),
     Session(Box<session::Session>),
     DraftText {
@@ -127,6 +128,10 @@ impl Persist {
         if let Err(err) = self.tx.try_send(job) {
             tracing::warn!(%err, "persistence queue closed");
         }
+    }
+
+    pub fn ensure_settings_defaults(&self, settings: &Settings) {
+        self.send(Job::EnsureSettingsDefaults(Box::new(settings.clone())));
     }
 
     pub fn settings(&self, settings: &Settings) {
@@ -328,6 +333,11 @@ fn snapshot_text(snapshot: &BufferSnapshot) -> String {
 fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) {
     while let Ok(job) = rx.recv_blocking() {
         match job {
+            Job::EnsureSettingsDefaults(settings) => {
+                if let Err(err) = zpad_core::settings::ensure(&data_dir, &settings) {
+                    tracing::warn!(%err, "persist default settings");
+                }
+            }
             Job::Settings(settings) => {
                 if let Err(err) = zpad_core::settings::save(&data_dir, &settings) {
                     tracing::warn!(%err, "persist settings");

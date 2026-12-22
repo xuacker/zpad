@@ -10,6 +10,7 @@
 //! `stickyScrollController.ts` (MIT).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{Context, Task};
@@ -25,6 +26,10 @@ use crate::view::reveal::RevealType;
 
 /// Monaco's `Delayer` before recomputing after an edit.
 const UPDATE_DELAY: Duration = Duration::from_millis(300);
+
+/// Bumped whenever any editor's computed sticky outline changes, so hosts can
+/// cache the status-bar symbol breadcrumb without re-reading the rope.
+static SYMBOL_CONTEXT_REVISION: AtomicU64 = AtomicU64::new(0);
 
 /// A scope (Monaco `StickyElement`): its header row and the last row it
 /// keeps the header for, then the scopes inside it, sorted by start.
@@ -388,6 +393,9 @@ impl CodeEditor {
         let options = &self.options.sticky_scroll;
         if !options.enabled || self.options.single_line || !scrollable {
             if self.sticky.key.is_some() || self.sticky.focused.is_some() {
+                if self.sticky.elements.is_some() {
+                    SYMBOL_CONTEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+                }
                 self.sticky = StickyModelState::default();
             }
             return;
@@ -475,6 +483,7 @@ impl CodeEditor {
                 this.sticky.key = Some(key);
                 if this.sticky.elements != elements {
                     this.sticky.elements = elements;
+                    SYMBOL_CONTEXT_REVISION.fetch_add(1, Ordering::Relaxed);
                     cx.notify();
                 }
             })
@@ -718,6 +727,12 @@ impl CodeEditor {
         let mut options = self.options().clone();
         options.sticky_scroll.enabled = !options.sticky_scroll.enabled;
         self.update_options(options, cx);
+    }
+
+    /// Monotonic revision of sticky-outline content across editors. Hosts
+    /// cache symbol breadcrumbs against this value.
+    pub fn symbol_context_revision(&self) -> u64 {
+        SYMBOL_CONTEXT_REVISION.load(Ordering::Relaxed)
     }
 
     /// The outline symbol header lines enclosing the primary cursor,
