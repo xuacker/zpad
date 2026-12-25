@@ -55,6 +55,7 @@ mod languages;
 mod large_file;
 mod mermaid;
 mod navigation;
+mod perf_log;
 mod persist;
 mod qem_engine;
 mod single_instance;
@@ -66,8 +67,8 @@ use hex_tools::{
 use large_file::{LargeFileState, build_large_index, invalid_utf8_sample, utf8_prefix_ok};
 use persist::Persist;
 use qem_engine::{
-    CursorMove, QemEvent, QemSaveStartError, QemState, SharedQem, archive_qem_editlog,
-    spawn_apply_diff_job, spawn_export_diff_job,
+    CursorMove, QemEvent, QemSaveError, QemSaveStartError, QemState, SharedQem,
+    archive_qem_editlog, spawn_apply_diff_job, spawn_export_diff_job,
 };
 use zpad_theme::Theme;
 
@@ -694,7 +695,9 @@ fn document_prefs(
         }
     }
     if let Some(path) = path {
-        let resolved = editorconfig::resolve_for_file(path);
+        let started = Instant::now();
+        let resolved = editorconfig::resolve_for_file_cached(path);
+        perf_log::log_sync_io("editorconfig.resolve", started.elapsed(), path.display());
         if let Some(style) = resolved.indent_style {
             prefs.use_tabs = matches!(style, editorconfig::IndentStyle::Tabs);
         }
@@ -987,8 +990,6 @@ struct TreeRow {
     kind: TreeRowKind,
     depth: usize,
     open: bool,
-    selected: bool,
-    renaming: Option<SharedString>,
 }
 
 impl TreeRow {
@@ -3989,8 +3990,6 @@ fn collect_tree_rows(
     dir: &Path,
     depth: usize,
     open: &HashSet<PathBuf>,
-    selection: &HashSet<PathBuf>,
-    rename: Option<(&Path, &str)>,
     out: &mut Vec<TreeRow>,
 ) -> bool {
     if depth > 16 {
@@ -4003,8 +4002,6 @@ fn collect_tree_rows(
                     kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
                     depth: 0,
                     open: false,
-                    selected: false,
-                    renaming: None,
                 });
                 return true;
             }
@@ -4012,8 +4009,6 @@ fn collect_tree_rows(
                 kind: TreeRowKind::Placeholder("Loading…".into()),
                 depth: depth + usize::from(depth > 0),
                 open: false,
-                selected: false,
-                renaming: None,
             });
         }
         return false;
@@ -4024,8 +4019,6 @@ fn collect_tree_rows(
                 kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
                 depth,
                 open: false,
-                selected: false,
-                renaming: None,
             });
             return true;
         }
@@ -4037,13 +4030,8 @@ fn collect_tree_rows(
             },
             depth,
             open: expanded,
-            selected: selection.contains(&entry.path),
-            renaming: rename
-                .filter(|(renaming, _)| *renaming == entry.path.as_path())
-                .map(|(_, value)| value.to_string().into()),
         });
-        if expanded && collect_tree_rows(tree, &entry.path, depth + 1, open, selection, rename, out)
-        {
+        if expanded && collect_tree_rows(tree, &entry.path, depth + 1, open, out) {
             return true;
         }
     }
@@ -4053,8 +4041,6 @@ fn collect_tree_rows(
                 kind: TreeRowKind::Placeholder("… workspace tree truncated".into()),
                 depth,
                 open: false,
-                selected: false,
-                renaming: None,
             });
             return true;
         }
@@ -4062,11 +4048,27 @@ fn collect_tree_rows(
             kind: TreeRowKind::Placeholder("… more entries not shown".into()),
             depth: depth + 1,
             open: false,
-            selected: false,
-            renaming: None,
         });
     }
     false
+}
+
+/// Cheap identity for the sidebar's selection/rename view state. The
+/// structural row cache omits both, so `SidebarView` uses this key to notice
+/// when only highlighting or the inline rename field changed.
+fn workspace_view_key(selection: &HashSet<PathBuf>, rename: Option<&(PathBuf, String)>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    selection.len().hash(&mut hasher);
+    let mut paths = 0u64;
+    for path in selection {
+        let mut item = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut item);
+        paths ^= item.finish();
+    }
+    paths.hash(&mut hasher);
+    rename.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone)]
@@ -4373,15 +4375,25 @@ struct StatsCache {
     bytes: u64,
 }
 
-/// Flattened sidebar rows, cached until the tree listing or the filter,
-/// expansion, selection or inline rename changes.
+/// A Qem open that arrived before background interrupted-save recovery
+/// finished; replayed from `render` once the gate opens.
+struct DeferredQemOpen {
+    doc_id: u64,
+    path: PathBuf,
+    size: u64,
+    encoding: Encoding,
+}
+
+/// Flattened sidebar rows plus the keyboard-navigation path list, cached
+/// until the tree listing, filter or expansion changes. Selection and inline
+/// rename are pure view state computed per visible row at render time, so
+/// moving through the tree no longer re-flattens it.
 struct WorkspaceRowCache {
     tree_revision: u64,
     filter: String,
     open: HashSet<PathBuf>,
-    selection: HashSet<PathBuf>,
-    rename: Option<(PathBuf, String)>,
     rows: Rc<Vec<Rc<TreeRow>>>,
+    visible: Rc<Vec<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -5774,6 +5786,9 @@ struct SidebarProps {
     workspace: Option<PathBuf>,
     open_docs: Rc<Vec<(usize, SharedString, bool, bool)>>,
     workspace_rows: Option<Rc<Vec<Rc<TreeRow>>>>,
+    /// Hash of tree selection and inline-rename state; rows no longer embed
+    /// those so this key tells SidebarView when a re-render is needed.
+    workspace_view_key: u64,
     function_list: Option<(usize, Rc<Vec<Rc<FlatSymbolItem>>>)>,
     history_rows: Rc<Vec<Rc<HistoryRowView>>>,
     history_scope_all: bool,
@@ -5807,6 +5822,7 @@ impl SidebarProps {
             && self.workspace == other.workspace
             && Rc::ptr_eq(&self.open_docs, &other.open_docs)
             && workspace_same
+            && self.workspace_view_key == other.workspace_view_key
             && function_same
             && Rc::ptr_eq(&self.history_rows, &other.history_rows)
             && self.history_scope_all == other.history_scope_all
@@ -6502,8 +6518,7 @@ struct ZPad {
     tree_selection: HashSet<PathBuf>,
     tree_filter: String,
     tree_anchor: Option<PathBuf>,
-    tree_visible: Vec<PathBuf>,
-    tree_visible_source: Option<Rc<Vec<Rc<TreeRow>>>>,
+    tree_visible: Rc<Vec<PathBuf>>,
     last_window_title: String,
     window_title_key: Option<u64>,
     status_bar_view: Entity<StatusBarView>,
@@ -6714,6 +6729,10 @@ struct ZPad {
     git_status: Option<GitStatusState>,
     git_status_path: Option<PathBuf>,
     git_generation: u64,
+    /// Single-flight guard for the Git refresh worker: at most one refresh
+    /// task runs at a time; newer requests collapse into one pending flag.
+    git_refresh_running: bool,
+    git_refresh_queued: Option<bool>,
     git_repo_cache: HashMap<PathBuf, CachedGitRepo>,
     git_head_cache: HashMap<PathBuf, CachedGitHead>,
     git_docs: HashMap<u64, GitDocMarkers>,
@@ -6735,6 +6754,12 @@ struct ZPad {
     /// the first frame so startup is not waiting on readdir/stat/fsync.
     startup_maintenance: bool,
     snippet_needs_save: bool,
+    /// Set once background interrupted-save recovery finished. Qem opens are
+    /// deferred until then and Qem saves are refused while it is still false.
+    recovery_done: Arc<AtomicBool>,
+    deferred_qem_opens: Vec<DeferredQemOpen>,
+    deferred_qem_reopens: Vec<u64>,
+    deferred_qem_flush_scheduled: bool,
     /// Recent render durations in milliseconds, logged as p50/p95/max every
     /// few hundred frames.
     frame_times: VecDeque<f32>,
@@ -6892,6 +6917,7 @@ impl ZPad {
             workspace: None,
             open_docs: Rc::new(Vec::new()),
             workspace_rows: None,
+            workspace_view_key: 0,
             function_list: None,
             history_rows: Rc::new(Vec::new()),
             history_scope_all: true,
@@ -7006,8 +7032,7 @@ impl ZPad {
             tree_selection: HashSet::new(),
             tree_filter: String::new(),
             tree_anchor: None,
-            tree_visible: Vec::new(),
-            tree_visible_source: None,
+            tree_visible: Rc::new(Vec::new()),
             last_window_title: String::new(),
             window_title_key: None,
             status_bar_view,
@@ -7202,6 +7227,8 @@ impl ZPad {
             git_status: None,
             git_status_path: None,
             git_generation: 0,
+            git_refresh_running: false,
+            git_refresh_queued: None,
             git_repo_cache: HashMap::new(),
             git_head_cache: HashMap::new(),
             git_docs: HashMap::new(),
@@ -7216,6 +7243,10 @@ impl ZPad {
             startup_ms: START.elapsed().as_secs_f64() * 1000.0,
             startup_maintenance: true,
             snippet_needs_save,
+            recovery_done: Arc::new(AtomicBool::new(false)),
+            deferred_qem_opens: Vec::new(),
+            deferred_qem_reopens: Vec::new(),
+            deferred_qem_flush_scheduled: false,
             frame_times: VecDeque::with_capacity(240),
             frame_count: 0,
             perf: UiPerf::new(),
@@ -9109,7 +9140,7 @@ impl ZPad {
             pending: true,
         });
         let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let resolved = path.as_deref().map(editorconfig::resolve_for_file);
+            let resolved = path.as_deref().map(editorconfig::resolve_for_file_cached);
             effective_settings_view_with_editorconfig(
                 &settings,
                 path.as_deref(),
@@ -10035,13 +10066,9 @@ impl ZPad {
                             qem.focus.clone(),
                         )
                     };
-                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    let modified = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
                     self.docs[index].line_count = lines;
-                    self.docs[index].size = size;
-                    self.docs[index].modified = modified;
+                    self.docs[index].size = load.size;
+                    self.docs[index].modified = load.modified;
                     let active_is_doc = self
                         .focused_index()
                         .and_then(|focused| self.tabs.get(focused))
@@ -10151,14 +10178,8 @@ impl ZPad {
                             self.settings.record_recent(&done.path);
                             self.persist.settings(&self.settings);
                         }
-                        let size = std::fs::metadata(&done.path)
-                            .map(|meta| meta.len())
-                            .unwrap_or(0);
-                        let modified = std::fs::metadata(&done.path)
-                            .and_then(|meta| meta.modified())
-                            .unwrap_or(SystemTime::UNIX_EPOCH);
-                        self.docs[index].size = size;
-                        self.docs[index].modified = modified;
+                        self.docs[index].size = done.size;
+                        self.docs[index].modified = done.modified;
                         self.docs[index].read_only = false;
                         self.docs[index].line_count = if let Some(qem) = self.docs[index].qem() {
                             qem.borrow().line_count()
@@ -10202,24 +10223,55 @@ impl ZPad {
                     Err(err) => {
                         tracing::warn!(document = doc_id, %err, "qem save failed");
                         self.clear_pending_close_for(doc_id);
-                        if done.batch {
-                            self.complete_batch_save(false, cx);
-                        } else if self.pending_quit {
-                            self.pending_quit = false;
-                            self.status = format!("Quit cancelled: {err}");
-                            self.save_session(cx);
-                        } else {
-                            self.status = format!("Save failed: {err}");
-                            self.show_decision(
-                                DialogKind::SaveFailed {
-                                    doc_id,
-                                    error: err.clone(),
-                                },
-                                "Save failed",
-                                format!("{err}\n\nSave a copy instead?"),
-                                vec!["Save a copy…", "Cancel"],
-                                cx,
-                            );
+                        match err {
+                            QemSaveError::Conflict { path, reason } => {
+                                if done.batch {
+                                    self.complete_batch_save(false, cx);
+                                } else if self.pending_quit {
+                                    self.pending_quit = false;
+                                    self.status = format!(
+                                        "Quit cancelled: {} changed on disk ({reason})",
+                                        path.display()
+                                    );
+                                    self.save_session(cx);
+                                } else {
+                                    self.show_decision(
+                                        DialogKind::QemSaveConflict {
+                                            doc_id,
+                                            path: path.clone(),
+                                            reason: reason.clone(),
+                                        },
+                                        "File changed on disk",
+                                        format!(
+                                            "{} changed on disk since it was opened ({reason}).\n\nOverwrite it, save a copy, or cancel?",
+                                            path.display()
+                                        ),
+                                        vec!["Overwrite", "Save As…", "Cancel"],
+                                        cx,
+                                    );
+                                }
+                            }
+                            QemSaveError::Other(err) => {
+                                if done.batch {
+                                    self.complete_batch_save(false, cx);
+                                } else if self.pending_quit {
+                                    self.pending_quit = false;
+                                    self.status = format!("Quit cancelled: {err}");
+                                    self.save_session(cx);
+                                } else {
+                                    self.status = format!("Save failed: {err}");
+                                    self.show_decision(
+                                        DialogKind::SaveFailed {
+                                            doc_id,
+                                            error: err.clone(),
+                                        },
+                                        "Save failed",
+                                        format!("{err}\n\nSave a copy instead?"),
+                                        vec!["Save a copy…", "Cancel"],
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                         self.maybe_finish_pending_quit(cx);
                     }
@@ -10396,6 +10448,14 @@ impl ZPad {
     /// Reopens a Qem document asynchronously while keeping its view handles
     /// and cursor position. Used by external reload and clean recovery.
     fn reopen_qem_async(&mut self, doc_index: usize, cx: &mut Context<Self>) -> bool {
+        if !self.recovery_done.load(Ordering::Acquire) {
+            if let Some(doc_id) = self.docs.get(doc_index).map(|doc| doc.id) {
+                self.deferred_qem_reopens.push(doc_id);
+            }
+            self.status = "Waiting for interrupted-save recovery…".into();
+            cx.notify();
+            return true;
+        }
         let Some(old) = self.docs.get(doc_index).and_then(|doc| doc.qem()).cloned() else {
             return false;
         };
@@ -10657,6 +10717,7 @@ impl ZPad {
         };
         let generation = pending.generation;
         let cancel = pending.cancel.clone();
+        let open_cancel = cancel.clone();
         let doc_id = self.docs[doc_index].id;
         let small_local =
             std::fs::metadata(&path).is_ok_and(|meta| small_file_sync_eligible(&meta, force_large));
@@ -10705,7 +10766,10 @@ impl ZPad {
             if startup_sync {
                 self.startup_sync_opens = self.startup_sync_opens.wrapping_add(1);
             }
+            let detail = job.path.display().to_string();
+            let started = Instant::now();
             let outcome = open_worker(job);
+            perf_log::log_sync_io("open.sync", started.elapsed(), detail);
             self.finish_open(doc_id, generation, outcome, window, cx);
             return;
         }
@@ -10723,7 +10787,11 @@ impl ZPad {
             } else {
                 tasks::TaskLane::Blocking
             };
-            let outcome = tasks::run(lane, move || {
+            let options = tasks::TaskOptions::new(tasks::Priority::High)
+                .key(format!("open:{doc_id}"))
+                .cancel(open_cancel)
+                .label("open");
+            let outcome = tasks::run_with(lane, options, move || {
                 let outcome = open_worker(job);
                 if acquired {
                     release_limiter.release();
@@ -10731,9 +10799,11 @@ impl ZPad {
                 outcome
             })
             .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_open(doc_id, generation, outcome, window, cx)
-            });
+            if let Some(outcome) = outcome {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.finish_open(doc_id, generation, outcome, window, cx)
+                });
+            }
         })
         .detach();
     }
@@ -10789,6 +10859,20 @@ impl ZPad {
                 size,
                 encoding,
             } => {
+                if !self.recovery_done.load(Ordering::Acquire) {
+                    // Interrupted-save recovery still owns the transaction
+                    // journal; remember the request and replay it once the
+                    // background scan finishes.
+                    self.deferred_qem_opens.push(DeferredQemOpen {
+                        doc_id,
+                        path,
+                        size,
+                        encoding,
+                    });
+                    self.perf_open_started.remove(&doc_id);
+                    cx.notify();
+                    return;
+                }
                 if !self.open_qem_into(doc_index, &path, size, encoding, window, cx) {
                     // Qem is picky about encodings and damaged files; fall
                     // back to the read-only virtual view on the same tab.
@@ -10841,6 +10925,50 @@ impl ZPad {
                 tracing::info!(elapsed_ms, "perf phase: open");
             }
             self.perf.record_duration(InputKind::Open, elapsed_ms);
+        }
+        cx.notify();
+    }
+
+    /// Replays Qem opens that arrived while startup transaction recovery was
+    /// still running. Called from a deferred UI callback so a `Window` is
+    /// available and the work happens outside `render`.
+    fn flush_deferred_qem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opens = std::mem::take(&mut self.deferred_qem_opens);
+        for deferred in opens {
+            let Some(index) = self.doc_index_by_id(deferred.doc_id) else {
+                continue;
+            };
+            if self.docs[index].pending.is_some() || self.docs[index].qem.is_some() {
+                continue;
+            }
+            if self.docs[index].path.as_deref() != Some(deferred.path.as_path()) {
+                continue;
+            }
+            if self.open_qem_into(
+                index,
+                &deferred.path,
+                deferred.size,
+                deferred.encoding,
+                window,
+                cx,
+            ) {
+                self.apply_pending_goto(index, &deferred.path, window, cx);
+                self.finish_pending_compare_for(index, &deferred.path, window, cx);
+            } else {
+                let generation = self.next_open;
+                self.next_open += 1;
+                self.docs[index].pending = Some(PendingOpen {
+                    generation,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                });
+                self.start_open(index, deferred.path, true, false, window, cx);
+            }
+        }
+        let reopens = std::mem::take(&mut self.deferred_qem_reopens);
+        for doc_id in reopens {
+            if let Some(index) = self.doc_index_by_id(doc_id) {
+                self.reopen_qem_async(index, cx);
+            }
         }
         cx.notify();
     }
@@ -11087,12 +11215,10 @@ impl ZPad {
                 return false;
             }
         };
-        let size = std::fs::metadata(path)
-            .map(|meta| meta.len())
-            .unwrap_or(file_len);
-        let modified = std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        // The open worker already reported the size; the Qem open-info
+        // thread captures the real mtime and identity off the UI thread.
+        let size = file_len;
+        let modified = SystemTime::UNIX_EPOCH;
         self.install_qem_document(
             doc_index,
             path.to_path_buf(),
@@ -11212,9 +11338,13 @@ impl ZPad {
     {
         #[cfg(target_os = "linux")]
         {
-            let rx = tasks::submit(tasks::TaskLane::Blocking, dialog);
+            let rx = tasks::submit_with(
+                tasks::TaskLane::Blocking,
+                tasks::TaskOptions::new(tasks::Priority::High).label("file-dialog"),
+                dialog,
+            );
             cx.spawn_in(window, async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
+                let Some(result) = rx.recv().await else {
                     return;
                 };
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -11665,7 +11795,13 @@ impl ZPad {
         model: &Entity<TextModel>,
         cx: &mut Context<Self>,
     ) {
-        let resolved = editorconfig::resolve_for_file(path);
+        let started = Instant::now();
+        let resolved = editorconfig::resolve_for_file_cached(path);
+        perf_log::log_sync_io(
+            "editorconfig.resolve.save",
+            started.elapsed(),
+            path.display(),
+        );
         if resolved.trim_trailing_whitespace != Some(true)
             && resolved.insert_final_newline.is_none()
         {
@@ -11736,21 +11872,29 @@ impl ZPad {
             None
         };
         if let Some((_language, argv)) = format_command {
-            let text = {
-                let model = model.read(cx);
-                let rope = model.buffer().rope();
-                rope.text_for_range(0..rope.len())
-            };
+            // Clone the cheap rope snapshot and build the full String on the
+            // blocking worker; copying a multi-megabyte buffer on the UI
+            // thread used to happen before format-on-save even started.
+            let snapshot = model.read(cx).buffer().snapshot();
             let version = model.read(cx).version();
             let doc_id = self.docs[doc_index].id;
             let path_for_format = path.clone();
             self.status = "Formatting before save…".into();
             cx.notify();
             cx.spawn(async move |this, cx| {
-                let result = tasks::run(tasks::TaskLane::Blocking, move || {
-                    formatter::run(&argv, &text, Some(&path_for_format))
-                })
+                let result = tasks::run_with(
+                    tasks::TaskLane::Blocking,
+                    tasks::TaskOptions::new(tasks::Priority::High).label("format"),
+                    move || {
+                        let rope = snapshot.rope();
+                        let text = rope.text_for_range(0..rope.len());
+                        formatter::run(&argv, &text, Some(&path_for_format))
+                    },
+                )
                 .await;
+                let Some(result) = result else {
+                    return;
+                };
                 let _ = this.update(cx, |this, cx| {
                     if let Some(index) = this.doc_index_by_id(doc_id)
                         && let Some(model_now) = this.docs[index].model().cloned()
@@ -14444,8 +14588,11 @@ impl ZPad {
             if !still_current {
                 return;
             }
-            let (lines, words, chars, non_whitespace, bytes) =
-                tasks::run(tasks::TaskLane::Interactive, move || {
+            let stats_options = tasks::TaskOptions::new(tasks::Priority::High)
+                .key(format!("stats:{doc_id}"))
+                .label("stats");
+            let Some((lines, words, chars, non_whitespace, bytes)) =
+                tasks::run_with(tasks::TaskLane::Interactive, stats_options, move || {
                     let started = Instant::now();
                     let result = snapshot_counts(snapshot);
                     if perf {
@@ -14456,7 +14603,10 @@ impl ZPad {
                     }
                     result
                 })
-                .await;
+                .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.stats_generation == generation {
                     this.stats_cache = Some(StatsCache {
@@ -15167,20 +15317,28 @@ impl ZPad {
         self.quick_cancel = Some(cancel.clone());
         self.quick_scanning = true;
         self.quick_scan_root = Some(root.clone());
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let mut files = Vec::new();
-            let truncated = collect_search_files_limited(
-                &root,
-                show_hidden,
-                &cancel,
-                QUICK_FILE_SCAN_LIMIT,
-                &mut files,
-            );
-            let entries: Vec<QuickFileEntry> = files.into_iter().map(QuickFileEntry::new).collect();
-            (Arc::new(entries), truncated)
-        });
+        let rx = tasks::submit_with(
+            tasks::TaskLane::Interactive,
+            tasks::TaskOptions::new(tasks::Priority::Background)
+                .key("quick-scan")
+                .cancel(cancel.clone())
+                .label("quick-scan"),
+            move || {
+                let mut files = Vec::new();
+                let truncated = collect_search_files_limited(
+                    &root,
+                    show_hidden,
+                    &cancel,
+                    QUICK_FILE_SCAN_LIMIT,
+                    &mut files,
+                );
+                let entries: Vec<QuickFileEntry> =
+                    files.into_iter().map(QuickFileEntry::new).collect();
+                (Arc::new(entries), truncated)
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let Ok((files, truncated)) = rx.recv().await else {
+            let Some((files, truncated)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -15271,44 +15429,50 @@ impl ZPad {
         let doc_name = self.doc_name(&self.docs[doc_index]);
         let registry = gpui_monaco::language_registry(cx);
         self.quick_current_symbols_loading = true;
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let records = if text.is_empty() {
-                Vec::new()
-            } else if let Some(path) = key.2.as_deref() {
-                languages::workspace_symbols_for_text_with_registry(path, &text, &registry)
-            } else if let Some(language) = key.3.as_deref() {
-                languages::workspace_symbols_for_language_id(language, &text, &registry)
-            } else {
-                Vec::new()
-            };
-            let path = key.2.clone().unwrap_or_default();
-            let path_lower = path.to_string_lossy().to_lowercase();
-            let relative_lower = doc_name.to_lowercase();
-            let items: Vec<WorkspaceSymbolItem> = records
-                .into_iter()
-                .map(|record| WorkspaceSymbolItem {
-                    name: record.name,
-                    name_lower: String::new(),
-                    glyph: workspace_symbol_glyph(&record.kind),
-                    kind: record.kind,
-                    path: path.clone(),
-                    path_lower: path_lower.clone(),
-                    relative: doc_name.clone(),
-                    relative_lower: relative_lower.clone(),
-                    line: record.line,
-                    column: record.column,
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|mut item| {
-                    item.name_lower = item.name.to_lowercase();
-                    item
-                })
-                .collect();
-            items
-        });
+        let rx = tasks::submit_with(
+            tasks::TaskLane::Interactive,
+            tasks::TaskOptions::new(tasks::Priority::High)
+                .key("quick-symbols")
+                .label("quick-symbols"),
+            move || {
+                let records = if text.is_empty() {
+                    Vec::new()
+                } else if let Some(path) = key.2.as_deref() {
+                    languages::workspace_symbols_for_text_with_registry(path, &text, &registry)
+                } else if let Some(language) = key.3.as_deref() {
+                    languages::workspace_symbols_for_language_id(language, &text, &registry)
+                } else {
+                    Vec::new()
+                };
+                let path = key.2.clone().unwrap_or_default();
+                let path_lower = path.to_string_lossy().to_lowercase();
+                let relative_lower = doc_name.to_lowercase();
+                let items: Vec<WorkspaceSymbolItem> = records
+                    .into_iter()
+                    .map(|record| WorkspaceSymbolItem {
+                        name: record.name,
+                        name_lower: String::new(),
+                        glyph: workspace_symbol_glyph(&record.kind),
+                        kind: record.kind,
+                        path: path.clone(),
+                        path_lower: path_lower.clone(),
+                        relative: doc_name.clone(),
+                        relative_lower: relative_lower.clone(),
+                        line: record.line,
+                        column: record.column,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|mut item| {
+                        item.name_lower = item.name.to_lowercase();
+                        item
+                    })
+                    .collect();
+                items
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let Ok(items) = rx.recv().await else {
+            let Some(items) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -15924,115 +16088,122 @@ impl ZPad {
         self.status = "Scanning workspace symbols…".into();
         cx.notify();
         let registry = gpui_monaco::language_registry(cx);
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let mut files = Vec::new();
-            let walk_truncated = collect_search_files_limited(
-                &root,
-                show_hidden,
-                &cancel,
-                WORKSPACE_SYMBOL_FILE_LIMIT.saturating_mul(4).max(1),
-                &mut files,
-            );
-            let mut supported: Vec<PathBuf> = files
-                .into_iter()
-                .filter(|path| languages::path_has_workspace_symbols(path, &registry))
-                .collect();
-            let mut truncated = walk_truncated || supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT;
-            if supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT {
-                supported.truncate(WORKSPACE_SYMBOL_FILE_LIMIT);
-            }
-            let total_files = supported.len();
-            let mut cache = HashMap::new();
-            let mut symbols = Vec::new();
-            let mut cache_hits = 0usize;
-            'files: for path in supported {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+        let rx = tasks::submit_with(
+            tasks::TaskLane::Interactive,
+            tasks::TaskOptions::new(tasks::Priority::Background)
+                .key("workspace-symbol-scan")
+                .cancel(cancel.clone())
+                .label("workspace-symbol-scan"),
+            move || {
+                let mut files = Vec::new();
+                let walk_truncated = collect_search_files_limited(
+                    &root,
+                    show_hidden,
+                    &cancel,
+                    WORKSPACE_SYMBOL_FILE_LIMIT.saturating_mul(4).max(1),
+                    &mut files,
+                );
+                let mut supported: Vec<PathBuf> = files
+                    .into_iter()
+                    .filter(|path| languages::path_has_workspace_symbols(path, &registry))
+                    .collect();
+                let mut truncated = walk_truncated || supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT;
+                if supported.len() > WORKSPACE_SYMBOL_FILE_LIMIT {
+                    supported.truncate(WORKSPACE_SYMBOL_FILE_LIMIT);
                 }
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                let len = meta.len();
-                let modified = meta.modified().ok();
-                if let Some(old) = old_cache.get(&path)
-                    && old.len == len
-                    && old.modified == modified
-                {
-                    cache_hits += 1;
-                    cache.insert(path.clone(), old.clone());
-                    if symbols.len() + old.symbols.len() > WORKSPACE_SYMBOL_LIMIT {
+                let total_files = supported.len();
+                let mut cache = HashMap::new();
+                let mut symbols = Vec::new();
+                let mut cache_hits = 0usize;
+                'files: for path in supported {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    let len = meta.len();
+                    let modified = meta.modified().ok();
+                    if let Some(old) = old_cache.get(&path)
+                        && old.len == len
+                        && old.modified == modified
+                    {
+                        cache_hits += 1;
+                        cache.insert(path.clone(), old.clone());
+                        if symbols.len() + old.symbols.len() > WORKSPACE_SYMBOL_LIMIT {
+                            truncated = true;
+                            let room = WORKSPACE_SYMBOL_LIMIT - symbols.len();
+                            symbols.extend(old.symbols.iter().take(room).cloned());
+                            break 'files;
+                        }
+                        symbols.extend(old.symbols.iter().cloned());
+                        continue;
+                    }
+                    if len > 2 << 20 {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    let records =
+                        languages::workspace_symbols_for_text_with_registry(&path, text, &registry);
+                    let relative = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let relative_lower = relative.to_lowercase();
+                    let path_lower = path.to_string_lossy().to_lowercase();
+                    let items: Vec<WorkspaceSymbolItem> = records
+                        .into_iter()
+                        .map(|record| {
+                            let name_lower = record.name.to_lowercase();
+                            WorkspaceSymbolItem {
+                                name: record.name,
+                                name_lower,
+                                glyph: workspace_symbol_glyph(&record.kind),
+                                kind: record.kind,
+                                path: path.clone(),
+                                path_lower: path_lower.clone(),
+                                relative: relative.clone(),
+                                relative_lower: relative_lower.clone(),
+                                line: record.line,
+                                column: record.column,
+                            }
+                        })
+                        .collect();
+                    cache.insert(
+                        path.clone(),
+                        CachedWorkspaceSymbols {
+                            modified,
+                            len,
+                            symbols: items.clone(),
+                        },
+                    );
+                    if symbols.len() + items.len() > WORKSPACE_SYMBOL_LIMIT {
                         truncated = true;
                         let room = WORKSPACE_SYMBOL_LIMIT - symbols.len();
-                        symbols.extend(old.symbols.iter().take(room).cloned());
+                        symbols.extend(items.into_iter().take(room));
                         break 'files;
                     }
-                    symbols.extend(old.symbols.iter().cloned());
-                    continue;
+                    symbols.extend(items);
                 }
-                if len > 2 << 20 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                let records =
-                    languages::workspace_symbols_for_text_with_registry(&path, text, &registry);
-                let relative = path
-                    .strip_prefix(&root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
-                let relative_lower = relative.to_lowercase();
-                let path_lower = path.to_string_lossy().to_lowercase();
-                let items: Vec<WorkspaceSymbolItem> = records
-                    .into_iter()
-                    .map(|record| {
-                        let name_lower = record.name.to_lowercase();
-                        WorkspaceSymbolItem {
-                            name: record.name,
-                            name_lower,
-                            glyph: workspace_symbol_glyph(&record.kind),
-                            kind: record.kind,
-                            path: path.clone(),
-                            path_lower: path_lower.clone(),
-                            relative: relative.clone(),
-                            relative_lower: relative_lower.clone(),
-                            line: record.line,
-                            column: record.column,
-                        }
-                    })
-                    .collect();
-                cache.insert(
-                    path.clone(),
-                    CachedWorkspaceSymbols {
-                        modified,
-                        len,
-                        symbols: items.clone(),
-                    },
-                );
-                if symbols.len() + items.len() > WORKSPACE_SYMBOL_LIMIT {
-                    truncated = true;
-                    let room = WORKSPACE_SYMBOL_LIMIT - symbols.len();
-                    symbols.extend(items.into_iter().take(room));
-                    break 'files;
-                }
-                symbols.extend(items);
-            }
-            let cancelled = cancel.load(Ordering::Relaxed);
-            (
-                symbols,
-                cache,
-                total_files,
-                cache_hits,
-                cancelled,
-                truncated,
-            )
-        });
+                let cancelled = cancel.load(Ordering::Relaxed);
+                (
+                    symbols,
+                    cache,
+                    total_files,
+                    cache_hits,
+                    cancelled,
+                    truncated,
+                )
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let Ok((symbols, cache, total_files, cache_hits, cancelled, truncated)) =
+            let Some((symbols, cache, total_files, cache_hits, cancelled, truncated)) =
                 rx.recv().await
             else {
                 return;
@@ -16097,14 +16268,25 @@ impl ZPad {
         self.workspace_symbol_filtering = true;
         let symbols = self.workspace_symbols.clone();
         let query = self.workspace_symbol_query.trim().to_string();
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let results =
-                filter_workspace_symbols(&symbols, &query, WORKSPACE_SYMBOL_RESULT_LIMIT, &cancel);
-            let cancelled = cancel.load(Ordering::Relaxed);
-            (results, cancelled)
-        });
+        let rx = tasks::submit_with(
+            tasks::TaskLane::Interactive,
+            tasks::TaskOptions::new(tasks::Priority::Normal)
+                .key("workspace-symbol-filter")
+                .cancel(cancel.clone())
+                .label("workspace-symbol-filter"),
+            move || {
+                let results = filter_workspace_symbols(
+                    &symbols,
+                    &query,
+                    WORKSPACE_SYMBOL_RESULT_LIMIT,
+                    &cancel,
+                );
+                let cancelled = cancel.load(Ordering::Relaxed);
+                (results, cancelled)
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let Ok((results, cancelled)) = rx.recv().await else {
+            let Some((results, cancelled)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -16371,9 +16553,7 @@ impl ZPad {
             self.status = "Snippet created".into();
         }
         self.sync_snippet_completions();
-        if let Err(err) = self.snippet_store.save() {
-            self.status = format!("Snippet save failed: {err}");
-        }
+        self.queue_snippet_save(cx);
         self.show_snippets = true;
         self.snippet_query.clear();
         cx.notify();
@@ -16386,11 +16566,8 @@ impl ZPad {
             .is_some()
         {
             self.sync_snippet_completions();
-            if let Err(err) = self.snippet_store.save() {
-                self.status = format!("Snippet save failed: {err}");
-            } else {
-                self.status = "Snippet deleted".into();
-            }
+            self.status = "Snippet deleted".into();
+            self.queue_snippet_save(cx);
         }
         cx.notify();
     }
@@ -16472,9 +16649,7 @@ impl ZPad {
             },
         }
         self.sync_snippet_completions();
-        if let Err(err) = self.snippet_store.save() {
-            self.status = format!("Snippet save failed: {err}");
-        }
+        self.queue_snippet_save(cx);
         cx.notify();
     }
 
@@ -16517,11 +16692,8 @@ impl ZPad {
         }
         self.snippet_sel = 0;
         self.sync_snippet_completions();
-        if let Err(err) = self.snippet_store.save() {
-            self.status = format!("Snippet save failed: {err}");
-        } else {
-            self.status = "Snippet group deleted".into();
-        }
+        self.status = "Snippet group deleted".into();
+        self.queue_snippet_save(cx);
         cx.notify();
     }
 
@@ -17149,37 +17321,24 @@ impl ZPad {
         (rows, filter_label, history)
     }
 
-    /// Flattens the workspace tree into the sidebar's rows, reusing the last
-    /// result while the listing, filter, expansion, selection and rename are
-    /// unchanged. This is the largest per-frame allocation in the shell.
-    fn cached_workspace_rows(
-        &mut self,
-        rename: Option<&(PathBuf, String)>,
-    ) -> Rc<Vec<Rc<TreeRow>>> {
+    /// Flattens the workspace tree into the sidebar's rows and path list,
+    /// reusing the last result while the listing, filter and expansion are
+    /// unchanged. Selection and inline rename are applied per visible row at
+    /// render time, so moving the selection no longer re-flattens the tree.
+    fn cached_workspace_rows(&mut self) -> Rc<Vec<Rc<TreeRow>>> {
         let Some(tree) = self.workspace_tree.as_ref() else {
             return Rc::new(Vec::new());
         };
         let revision = tree.revision();
-        let rename_key = rename.map(|(path, value)| (path.clone(), value.clone()));
         let hit = self.workspace_row_cache.as_ref().is_some_and(|cache| {
             cache.tree_revision == revision
                 && cache.filter == self.tree_filter
                 && cache.open == self.open_folders
-                && cache.selection == self.tree_selection
-                && cache.rename == rename_key
         });
         if !hit {
             let root = tree.root().to_path_buf();
             let mut rows = Vec::new();
-            collect_tree_rows(
-                tree,
-                &root,
-                0,
-                &self.open_folders,
-                &self.tree_selection,
-                rename.map(|(path, value)| (path.as_path(), value.as_str())),
-                &mut rows,
-            );
+            collect_tree_rows(tree, &root, 0, &self.open_folders, &mut rows);
             if !self.tree_filter.is_empty() {
                 let filter = self.tree_filter.to_lowercase();
                 let matches = |name: &str| {
@@ -17220,13 +17379,17 @@ impl ZPad {
                 });
             }
             let rows: Vec<Rc<TreeRow>> = rows.into_iter().map(Rc::new).collect();
+            let visible = Rc::new(
+                rows.iter()
+                    .filter_map(|row| row.path().map(Path::to_path_buf))
+                    .collect::<Vec<_>>(),
+            );
             self.workspace_row_cache = Some(WorkspaceRowCache {
                 tree_revision: revision,
                 filter: self.tree_filter.clone(),
                 open: self.open_folders.clone(),
-                selection: self.tree_selection.clone(),
-                rename: rename_key,
                 rows: Rc::new(rows),
+                visible,
             });
         }
         self.workspace_row_cache
@@ -17820,13 +17983,6 @@ impl ZPad {
                     if let Some(index) = self.doc_index_by_id(doc_id) {
                         match self.start_qem_save_raw(index, path, true, false) {
                             Ok(()) => {}
-                            Err(QemSaveStartError::Conflict { path, reason }) => {
-                                self.clear_pending_close_for(doc_id);
-                                self.status = format!(
-                                    "Save cancelled: {} changed again ({reason})",
-                                    path.display()
-                                );
-                            }
                             Err(QemSaveStartError::Busy(err) | QemSaveStartError::Other(err)) => {
                                 self.clear_pending_close_for(doc_id);
                                 self.status = err;
@@ -18039,27 +18195,6 @@ impl ZPad {
                 Ok(()) => {
                     self.status = "Saving before close…".into();
                     cx.notify();
-                }
-                Err(QemSaveStartError::Conflict { path, reason }) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %reason,
-                        "qem save conflict before close"
-                    );
-                    self.show_decision(
-                        DialogKind::QemSaveConflict {
-                            doc_id,
-                            path: path.clone(),
-                            reason: reason.clone(),
-                        },
-                        "File changed on disk",
-                        format!(
-                            "{} changed on disk since it was opened ({reason}).\n\nOverwrite it, save a copy, or cancel?",
-                            path.display()
-                        ),
-                        vec!["Overwrite", "Save As…", "Cancel"],
-                        cx,
-                    );
                 }
                 Err(QemSaveStartError::Busy(message) | QemSaveStartError::Other(message)) => {
                     self.close_after_save = None;
@@ -19059,6 +19194,15 @@ impl ZPad {
     }
 
     fn refresh_git_state_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
+        // Single-flight: editing pauses used to spawn a new blocking thread
+        // plus git subprocess per refresh while stale ones kept running.
+        // At most one refresh is in flight; newer requests collapse into one
+        // pending slot (status refresh wins over marker-only).
+        if self.git_refresh_running {
+            self.git_refresh_queued =
+                Some(self.git_refresh_queued.unwrap_or(false) || refresh_status);
+            return;
+        }
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
         let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
@@ -19103,167 +19247,178 @@ impl ZPad {
         };
         let cached_head = self.git_head_cache.get(&path).cloned();
         let perf = self.perf.enabled;
-        let rx = tasks::submit(tasks::TaskLane::Blocking, move || {
-            let started = Instant::now();
-            let (repo, repo_lookup) = if repo_needs_lookup {
-                let found = git::repo_for_path(&path);
-                (found.clone(), Some(found))
-            } else {
-                (repo_seed, None)
-            };
-            let Some(repo) = repo else {
-                return GitRefreshResult {
-                    status: None,
+        let rx = tasks::submit_with(
+            tasks::TaskLane::Blocking,
+            tasks::TaskOptions::new(tasks::Priority::Normal)
+                .key("git-refresh")
+                .label("git-refresh"),
+            move || {
+                let started = Instant::now();
+                let (repo, repo_lookup) = if repo_needs_lookup {
+                    let found = git::repo_for_path(&path);
+                    (found.clone(), Some(found))
+                } else {
+                    (repo_seed, None)
+                };
+                let Some(repo) = repo else {
+                    return GitRefreshResult {
+                        status: None,
+                        status_refreshed: refresh_status,
+                        path,
+                        hunks: None,
+                        marker_specs: None,
+                        model_version,
+                        repo_lookup,
+                        head_update: None,
+                    };
+                };
+                let file_status = if refresh_status {
+                    Some(
+                        git::file_status(&repo.root, &path).unwrap_or(git::FileStatus {
+                            index: ' ',
+                            worktree: ' ',
+                        }),
+                    )
+                } else {
+                    None
+                };
+                let mut head_update = None;
+                let (hunks, marker_specs) = match snapshot {
+                    Some(snapshot) => {
+                        let rope = snapshot.rope();
+                        let text = history::normalize_lf(&rope.text_for_range(0..rope.len()));
+                        let head = match cached_head {
+                            Some(cached) if cached.head == repo.head => Some(cached.text),
+                            _ => match git::head_text(&repo.root, &path) {
+                                Ok(head) => {
+                                    let head = history::normalize_lf(head.as_deref().unwrap_or(""));
+                                    if head.len() <= 2 << 20 {
+                                        head_update = Some(CachedGitHead {
+                                            head: repo.head.clone(),
+                                            text: head.clone(),
+                                        });
+                                    }
+                                    Some(head)
+                                }
+                                Err(_) => None,
+                            },
+                        };
+                        match head {
+                            Some(head) => {
+                                let hunks = history::diff_hunks(&text, &head);
+                                let changes = history::working_line_changes(&text, &head);
+                                let specs = git_marker_specs(&snapshot, &changes);
+                                (Some(hunks), Some(specs))
+                            }
+                            None => (None, None),
+                        }
+                    }
+                    None => (None, None),
+                };
+                GitRefreshResult {
+                    status: refresh_status.then(|| GitStatusState {
+                        branch: repo.branch,
+                        file_status: file_status.unwrap_or(git::FileStatus {
+                            index: ' ',
+                            worktree: ' ',
+                        }),
+                    }),
                     status_refreshed: refresh_status,
                     path,
-                    hunks: None,
-                    marker_specs: None,
+                    hunks,
+                    marker_specs,
                     model_version,
                     repo_lookup,
-                    head_update: None,
-                };
-            };
-            let file_status = if refresh_status {
-                Some(
-                    git::file_status(&repo.root, &path).unwrap_or(git::FileStatus {
-                        index: ' ',
-                        worktree: ' ',
-                    }),
-                )
-            } else {
-                None
-            };
-            let mut head_update = None;
-            let (hunks, marker_specs) = match snapshot {
-                Some(snapshot) => {
-                    let rope = snapshot.rope();
-                    let text = history::normalize_lf(&rope.text_for_range(0..rope.len()));
-                    let head = match cached_head {
-                        Some(cached) if cached.head == repo.head => Some(cached.text),
-                        _ => match git::head_text(&repo.root, &path) {
-                            Ok(head) => {
-                                let head = history::normalize_lf(head.as_deref().unwrap_or(""));
-                                if head.len() <= 2 << 20 {
-                                    head_update = Some(CachedGitHead {
-                                        head: repo.head.clone(),
-                                        text: head.clone(),
-                                    });
-                                }
-                                Some(head)
-                            }
-                            Err(_) => None,
-                        },
-                    };
-                    match head {
-                        Some(head) => {
-                            let hunks = history::diff_hunks(&text, &head);
-                            let changes = history::working_line_changes(&text, &head);
-                            let specs = git_marker_specs(&snapshot, &changes);
-                            (Some(hunks), Some(specs))
-                        }
-                        None => (None, None),
-                    }
+                    head_update,
                 }
-                None => (None, None),
-            };
-            GitRefreshResult {
-                status: refresh_status.then(|| GitStatusState {
-                    branch: repo.branch,
-                    file_status: file_status.unwrap_or(git::FileStatus {
-                        index: ' ',
-                        worktree: ' ',
-                    }),
-                }),
-                status_refreshed: refresh_status,
-                path,
-                hunks,
-                marker_specs,
-                model_version,
-                repo_lookup,
-                head_update,
-            }
-            .with_perf_log(perf, started)
-        });
+                .with_perf_log(perf, started)
+            },
+        );
+        self.git_refresh_running = true;
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
-                this.run_or_defer_ui(cx, move |this, cx| {
-                    if this.git_generation != generation {
-                        return;
-                    }
-                    let repo_missing = result
-                        .repo_lookup
-                        .as_ref()
-                        .is_some_and(|repo| repo.is_none());
-                    if let Some(repo_lookup) = result.repo_lookup {
-                        if this.git_repo_cache.len() >= 64
-                            && !this.git_repo_cache.contains_key(&result.path)
-                        {
-                            this.git_repo_cache.clear();
+                this.git_refresh_running = false;
+                if let Some(result) = result {
+                    this.run_or_defer_ui(cx, move |this, cx| {
+                        if this.git_generation != generation {
+                            return;
                         }
-                        this.git_repo_cache.insert(
-                            result.path.clone(),
-                            CachedGitRepo {
-                                repo: repo_lookup,
-                                checked: Instant::now(),
-                            },
-                        );
-                    }
-                    if let Some(head_update) = result.head_update {
-                        if this.git_head_cache.len() >= 32
-                            && !this.git_head_cache.contains_key(&result.path)
-                        {
-                            this.git_head_cache.clear();
+                        let repo_missing = result
+                            .repo_lookup
+                            .as_ref()
+                            .is_some_and(|repo| repo.is_none());
+                        if let Some(repo_lookup) = result.repo_lookup {
+                            if this.git_repo_cache.len() >= 64
+                                && !this.git_repo_cache.contains_key(&result.path)
+                            {
+                                this.git_repo_cache.clear();
+                            }
+                            this.git_repo_cache.insert(
+                                result.path.clone(),
+                                CachedGitRepo {
+                                    repo: repo_lookup,
+                                    checked: Instant::now(),
+                                },
+                            );
                         }
-                        this.git_head_cache.insert(result.path.clone(), head_update);
-                    }
-                    let mut shell_changed = false;
-                    if result.status_refreshed {
-                        if this.git_status != result.status {
-                            this.git_status = result.status;
+                        if let Some(head_update) = result.head_update {
+                            if this.git_head_cache.len() >= 32
+                                && !this.git_head_cache.contains_key(&result.path)
+                            {
+                                this.git_head_cache.clear();
+                            }
+                            this.git_head_cache.insert(result.path.clone(), head_update);
+                        }
+                        let mut shell_changed = false;
+                        if result.status_refreshed {
+                            if this.git_status != result.status {
+                                this.git_status = result.status;
+                                shell_changed = true;
+                            }
+                        } else if repo_missing && this.git_status.is_some() {
+                            this.git_status = None;
                             shell_changed = true;
                         }
-                    } else if repo_missing && this.git_status.is_some() {
-                        this.git_status = None;
-                        shell_changed = true;
-                    }
-                    let Some(index) = this.doc_index_by_id(doc_id) else {
+                        let Some(index) = this.doc_index_by_id(doc_id) else {
+                            if shell_changed {
+                                cx.notify();
+                            }
+                            return;
+                        };
+                        if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
+                            if shell_changed {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        match (result.hunks, result.marker_specs, result.model_version) {
+                            (Some(hunks), Some(specs), Some(version)) => {
+                                this.apply_git_markers(doc_id, hunks, specs, version, cx);
+                            }
+                            _ => this.clear_git_markers(doc_id, cx),
+                        }
+                        if let Some(preview) = &this.git_hunk_preview
+                            && preview.doc_id == doc_id
+                        {
+                            let current_version = this.docs[index]
+                                .model()
+                                .map(|model| model.read(cx).version());
+                            if current_version != Some(preview.version) {
+                                this.git_hunk_preview = None;
+                                shell_changed = true;
+                            }
+                        }
+                        // Gutter decorations repaint inside the editor themselves; a
+                        // full shell render is only needed when status text changed.
                         if shell_changed {
                             cx.notify();
                         }
-                        return;
-                    };
-                    if this.docs[index].path.as_deref() != Some(result.path.as_path()) {
-                        if shell_changed {
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    match (result.hunks, result.marker_specs, result.model_version) {
-                        (Some(hunks), Some(specs), Some(version)) => {
-                            this.apply_git_markers(doc_id, hunks, specs, version, cx);
-                        }
-                        _ => this.clear_git_markers(doc_id, cx),
-                    }
-                    if let Some(preview) = &this.git_hunk_preview
-                        && preview.doc_id == doc_id
-                    {
-                        let current_version = this.docs[index]
-                            .model()
-                            .map(|model| model.read(cx).version());
-                        if current_version != Some(preview.version) {
-                            this.git_hunk_preview = None;
-                            shell_changed = true;
-                        }
-                    }
-                    // Gutter decorations repaint inside the editor themselves; a
-                    // full shell render is only needed when status text changed.
-                    if shell_changed {
-                        cx.notify();
-                    }
-                });
+                    });
+                }
+                if let Some(next_status) = this.git_refresh_queued.take() {
+                    this.refresh_git_state_inner(next_status, cx);
+                }
             });
         })
         .detach();
@@ -20067,6 +20222,22 @@ impl ZPad {
         if let Some(root) = root {
             self.request_tree_dir(root, cx);
         }
+    }
+
+    /// Hands a snapshot of the snippet store to the persistence worker. The
+    /// UI never serializes or fsyncs snippet JSON; failures surface through
+    /// the status line when they arrive.
+    fn queue_snippet_save(&mut self, cx: &mut Context<Self>) {
+        let rx = self.persist.snippets(self.snippet_store.clone());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = format!("Snippet save failed: {err}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn sync_snippet_completions(&self) {
@@ -21583,6 +21754,11 @@ impl ZPad {
         overwrite: bool,
         batch: bool,
     ) -> Result<(), QemSaveStartError> {
+        if !self.recovery_done.load(Ordering::Acquire) {
+            return Err(QemSaveStartError::Busy(
+                "Interrupted-save recovery is still running; try saving again in a moment".into(),
+            ));
+        }
         let Some(shared) = self
             .docs
             .get(doc_index)
@@ -21809,31 +21985,9 @@ impl ZPad {
                 }
             },
         };
-        let doc_id = self.docs[doc_index].id;
         match self.start_qem_save_raw(doc_index, path.clone(), false, false) {
             Ok(()) => {
                 cx.notify();
-            }
-            Err(QemSaveStartError::Conflict { path, reason }) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %reason,
-                    "qem save conflict"
-                );
-                self.show_decision(
-                    DialogKind::QemSaveConflict {
-                        doc_id,
-                        path: path.clone(),
-                        reason: reason.clone(),
-                    },
-                    "File changed on disk",
-                    format!(
-                        "{} changed on disk since it was opened ({reason}).\n\nOverwrite it, save a copy, or cancel?",
-                        path.display()
-                    ),
-                    vec!["Overwrite", "Save As…", "Cancel"],
-                    cx,
-                );
             }
             Err(QemSaveStartError::Busy(message) | QemSaveStartError::Other(message)) => {
                 self.status = message;
@@ -23498,10 +23652,18 @@ impl ZPad {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
-            let result = tasks::run(tasks::TaskLane::Interactive, move || {
-                search_large_lines(snapshot, index, &query, options, 5000, &cancel)
-            })
-            .await;
+            let task_options = tasks::TaskOptions::new(tasks::Priority::High)
+                .key("large-find")
+                .cancel(cancel.clone())
+                .label("large-find");
+            let Some(result) =
+                tasks::run_with(tasks::TaskLane::Interactive, task_options, move || {
+                    search_large_lines(snapshot, index, &query, options, 5000, &cancel)
+                })
+                .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.large_find_generation != generation {
                     return;
@@ -23955,7 +24117,11 @@ impl ZPad {
             .collect();
         let worker_cancel = cancel.clone();
         let perf = self.perf.enabled;
-        let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
+        let preview_options = tasks::TaskOptions::new(tasks::Priority::Normal)
+            .key(format!("preview:{tab_id}"))
+            .cancel(cancel.clone())
+            .label("markdown-preview");
+        let rx = tasks::submit_with(tasks::TaskLane::Interactive, preview_options, move || {
             let started = Instant::now();
             if worker_cancel.load(Ordering::Relaxed) {
                 return None;
@@ -24022,7 +24188,7 @@ impl ZPad {
         let cache_dir = self.data_dir.join("images").join("cache");
         let remote_revision = key.remote_revision;
         cx.spawn(async move |this, cx| {
-            let Ok(Some(parsed)) = rx.recv().await else {
+            let Some(Some(parsed)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -25711,7 +25877,13 @@ impl ZPad {
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = async_channel::bounded::<SearchBatch>(64);
-        tasks::spawn(tasks::TaskLane::Interactive, move || worker(tx));
+        tasks::spawn_with(
+            tasks::TaskLane::Interactive,
+            tasks::TaskOptions::new(tasks::Priority::Normal)
+                .key("search-stream")
+                .label("search-stream"),
+            move || worker(tx),
+        );
         cx.spawn(async move |this, cx| {
             while let Ok(batch) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
@@ -27483,10 +27655,17 @@ impl ZPad {
                 let Ok(docs) = docs else {
                     break;
                 };
-                let changed = tasks::run(tasks::TaskLane::Interactive, move || {
-                    stat_changed_docs(docs)
-                })
-                .await;
+                let Some(changed) = tasks::run_with(
+                    tasks::TaskLane::Interactive,
+                    tasks::TaskOptions::new(tasks::Priority::Background)
+                        .key("external-change-check")
+                        .label("external-check"),
+                    move || stat_changed_docs(docs),
+                )
+                .await
+                else {
+                    continue;
+                };
                 let updated = this.update(cx, |this, cx| {
                     this.apply_external_changes(changed, cx);
                     cx.notify();
@@ -27530,12 +27709,13 @@ impl ZPad {
                 continue;
             }
             // The save worker writes the target before the UI polls its
-            // completion; never mistake our own in-flight save for an
-            // external modification.
-            if self.docs[index]
-                .qem()
-                .is_some_and(|qem| qem.borrow().is_saving())
-            {
+            // completion, and the open-info thread supplies the initial
+            // mtime only once loading finishes; never mistake our own
+            // in-flight save/load for an external modification.
+            if self.docs[index].qem().is_some_and(|qem| {
+                let qem = qem.borrow();
+                qem.is_saving() || qem.is_loading()
+            }) {
                 continue;
             }
             // A stat snapshot can race with our own saves completing. Compare
@@ -27585,10 +27765,17 @@ impl ZPad {
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
         let docs = self.watched_docs();
         cx.spawn(async move |this, cx| {
-            let changed = tasks::run(tasks::TaskLane::Interactive, move || {
-                stat_changed_docs(docs)
-            })
-            .await;
+            let Some(changed) = tasks::run_with(
+                tasks::TaskLane::Interactive,
+                tasks::TaskOptions::new(tasks::Priority::Background)
+                    .key("external-change-check")
+                    .label("external-check"),
+                move || stat_changed_docs(docs),
+            )
+            .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 this.apply_external_changes(changed, cx);
                 cx.notify();
@@ -28613,52 +28800,105 @@ impl Render for ZPad {
         }
         if self.startup_maintenance {
             self.startup_maintenance = false;
-            match zpad_core::transaction::TransactionLog::new(&self.data_dir).recover_interrupted()
-            {
-                Ok(records) if !records.is_empty() => {
-                    let targets: Vec<String> = records
-                        .iter()
-                        .take(5)
-                        .map(|record| record.target.display().to_string())
-                        .collect();
-                    let message = format!(
-                        "{} interrupted Qem save transaction(s) need inspection: {}{}",
-                        records.len(),
-                        targets.join(", "),
-                        if records.len() > targets.len() {
-                            "…"
-                        } else {
-                            ""
+            // Interrupted-save recovery stats the transaction directory and
+            // samples target files; run it on the blocking lane so the first
+            // frame never waits for disk. `recovery_done` gates Qem opens and
+            // saves until the journal was inspected.
+            let data_dir = self.data_dir.clone();
+            let rx = tasks::submit_with(
+                tasks::TaskLane::Blocking,
+                tasks::TaskOptions::new(tasks::Priority::High)
+                    .key("startup-recovery")
+                    .label("startup-recovery"),
+                move || {
+                    let started = Instant::now();
+                    let result = zpad_core::transaction::TransactionLog::new(&data_dir)
+                        .recover_interrupted();
+                    perf_log::log_sync_io(
+                        "transaction.recover",
+                        started.elapsed(),
+                        format!("ok={}", result.is_ok()),
+                    );
+                    result
+                },
+            );
+            cx.spawn(async move |this, cx| {
+                let result = rx.recv().await;
+                let _ = this.update(cx, |this, cx| {
+                    this.recovery_done.store(true, Ordering::Release);
+                    match result {
+                        Some(Ok(records)) if !records.is_empty() => {
+                            let targets: Vec<String> = records
+                                .iter()
+                                .take(5)
+                                .map(|record| record.target.display().to_string())
+                                .collect();
+                            let message = format!(
+                                "{} interrupted Qem save transaction(s) need inspection: {}{}",
+                                records.len(),
+                                targets.join(", "),
+                                if records.len() > targets.len() {
+                                    "…"
+                                } else {
+                                    ""
+                                }
+                            );
+                            tracing::warn!(
+                                count = records.len(),
+                                %message,
+                                "interrupted save transactions"
+                            );
+                            this.show_decision(
+                                DialogKind::InterruptedSave {
+                                    message: message.clone(),
+                                },
+                                "Interrupted save recovery",
+                                message,
+                                vec!["Archive Records", "Keep"],
+                                cx,
+                            );
                         }
-                    );
-                    tracing::warn!(count = records.len(), %message, "interrupted save transactions");
-                    self.show_decision(
-                        DialogKind::InterruptedSave {
-                            message: message.clone(),
-                        },
-                        "Interrupted save recovery",
-                        message,
-                        vec!["Archive Records", "Keep"],
-                        cx,
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(%err, "recover interrupted transaction journal");
-                }
-            }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            tracing::warn!(%err, "recover interrupted transaction journal");
+                        }
+                        None => {
+                            tracing::warn!("startup transaction recovery was cancelled");
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             let image_cache_dir = self.data_dir.join("images").join("cache");
             let large_cache_dir = self.data_dir.join("cache").join("large-utf8");
-            let _ = tasks::submit(tasks::TaskLane::Blocking, move || {
-                image_cache::prune(&image_cache_dir, image_cache::MAX_CACHE_BYTES);
-                image_cache::prune(&large_cache_dir, LARGE_UTF8_CACHE_BYTES);
-            });
+            let _ = tasks::submit_priority(
+                tasks::TaskLane::Blocking,
+                tasks::Priority::Background,
+                move || {
+                    image_cache::prune(&image_cache_dir, image_cache::MAX_CACHE_BYTES);
+                    image_cache::prune(&large_cache_dir, LARGE_UTF8_CACHE_BYTES);
+                },
+            );
         }
         if self.snippet_needs_save {
             self.snippet_needs_save = false;
-            if let Err(err) = self.snippet_store.save() {
-                tracing::warn!(%err, "save starter snippets");
-            }
+            // Starter snippets are serialized and fsynced on the persistence
+            // worker instead of the first render.
+            self.persist.snippets_quiet(self.snippet_store.clone());
+        }
+        if self.recovery_done.load(Ordering::Acquire)
+            && (!self.deferred_qem_opens.is_empty() || !self.deferred_qem_reopens.is_empty())
+            && !self.deferred_qem_flush_scheduled
+        {
+            self.deferred_qem_flush_scheduled = true;
+            let view = cx.entity();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |this, cx| {
+                    this.deferred_qem_flush_scheduled = false;
+                    this.flush_deferred_qem(window, cx);
+                });
+            });
         }
         if !self.pending_reloads.is_empty() {
             let reloads = std::mem::take(&mut self.pending_reloads);
@@ -28857,27 +29097,22 @@ impl Render for ZPad {
             .inline_rename
             .as_ref()
             .map(|rename| (rename.path.clone(), rename.display()));
-        let workspace_rows = if sidebar_open && sidebar_tab == SidebarTab::Workspace {
-            Some(self.cached_workspace_rows(rename_info.as_ref()))
-        } else {
-            None
-        };
-        if let Some(rows) = &workspace_rows {
-            let changed = self
-                .tree_visible_source
-                .as_ref()
-                .is_none_or(|source| !Rc::ptr_eq(source, rows));
-            if changed {
-                self.tree_visible = rows
-                    .iter()
-                    .filter_map(|row| row.path().map(Path::to_path_buf))
-                    .collect();
-                self.tree_visible_source = Some(rows.clone());
-            }
-        } else if !self.tree_visible.is_empty() || self.tree_visible_source.is_some() {
-            self.tree_visible.clear();
-            self.tree_visible_source = None;
-        }
+        let (workspace_rows, workspace_view_key) =
+            if sidebar_open && sidebar_tab == SidebarTab::Workspace {
+                let rows = self.cached_workspace_rows();
+                if let Some(cache) = self.workspace_row_cache.as_ref()
+                    && !Rc::ptr_eq(&self.tree_visible, &cache.visible)
+                {
+                    self.tree_visible = cache.visible.clone();
+                }
+                let view_key = workspace_view_key(&self.tree_selection, rename_info.as_ref());
+                (Some(rows), view_key)
+            } else {
+                if !self.tree_visible.is_empty() {
+                    self.tree_visible = Rc::new(Vec::new());
+                }
+                (None, 0)
+            };
         let status = if !self.status.is_empty() {
             self.status.clone()
         } else if let Some(notice) = self.session_notice.clone() {
@@ -29035,6 +29270,7 @@ impl Render for ZPad {
                 workspace: workspace.clone(),
                 open_docs,
                 workspace_rows: workspace_rows.clone(),
+                workspace_view_key,
                 function_list: if sidebar_tab == SidebarTab::FunctionList {
                     self.focused_index()
                         .map(|index| (index, self.tabs[index].flat_outline.clone()))
@@ -30580,6 +30816,10 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                 "workspace-tree-list",
                 rows.len(),
                 move |range, _window, cx| {
+                    // Selection and inline rename live on ZPad, not in the
+                    // cached row data; read them once per visible-range build.
+                    let entity = view.upgrade();
+                    let state = entity.as_ref().map(|entity| entity.read(cx));
                     let mut items = Vec::with_capacity(range.len());
                     for index in range {
                         let Some(row) = rows.get(index).cloned() else {
@@ -30607,12 +30847,11 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                         let path_for_menu = path.clone();
                         let path_for_drop = path.clone();
                         let path_for_click = path.clone();
-                        let drag_view = view.clone();
-                        let drag_paths = if row.selected {
-                            drag_view
-                                .upgrade()
-                                .map(|entity| {
-                                    let state = entity.read(cx);
+                        let selected =
+                            state.is_some_and(|state| state.tree_selection.contains(&path));
+                        let drag_paths = if selected {
+                            state
+                                .map(|state| {
                                     if state.tree_selection.len() > 1 {
                                         state.tree_selection.iter().cloned().collect::<Vec<_>>()
                                     } else {
@@ -30625,8 +30864,11 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                         };
                         let is_dir = row.is_dir();
                         let open = row.open;
-                        let selected = row.selected;
-                        let renaming = row.renaming.clone();
+                        let renaming = state.and_then(|state| {
+                            state.inline_rename.as_ref().and_then(|rename| {
+                                (rename.path == path).then(|| SharedString::from(rename.display()))
+                            })
+                        });
                         let name = row.name();
                         let id = path.to_string_lossy().into_owned();
                         let click_view = view.clone();
@@ -31834,6 +32076,16 @@ fn open_worker(job: OpenJob) -> OpenOutcome {
 /// and by large files whose encoding could not be sampled (the old code fell
 /// back to the whole-file decoder for those).
 fn open_legacy(job: &OpenJob, path: PathBuf) -> OpenOutcome {
+    // Populate the EditorConfig cache from the open worker (off the UI
+    // thread for asynchronous opens) so `install_text_document` and the
+    // first save hit memory instead of reading `.editorconfig` files.
+    let ec_started = Instant::now();
+    let _ = zpad_core::editorconfig::prefetch_for_file(&path);
+    perf_log::log_sync_io(
+        "editorconfig.resolve.open",
+        ec_started.elapsed(),
+        path.display(),
+    );
     match file::open(&path, job.large_file_mb) {
         Ok(mut opened) => {
             let mut draft = DraftUse::None;
@@ -45447,9 +45699,8 @@ mod tests {
             .path
             .clone();
         let open: HashSet<PathBuf> = [sub_path.clone()].into_iter().collect();
-        let selection = HashSet::new();
         let mut loading_rows = Vec::new();
-        collect_tree_rows(&tree, &dir, 0, &open, &selection, None, &mut loading_rows);
+        collect_tree_rows(&tree, &dir, 0, &open, &mut loading_rows);
         assert!(
             loading_rows
                 .iter()
@@ -45459,7 +45710,7 @@ mod tests {
         let sub_listing = files::read_dir_entries(&sub_path, false);
         let tree = tree.with_listing(sub_path.clone(), sub_listing);
         let mut rows = Vec::new();
-        collect_tree_rows(&tree, &dir, 0, &open, &selection, None, &mut rows);
+        collect_tree_rows(&tree, &dir, 0, &open, &mut rows);
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| !row.is_placeholder()));
         let root_rows: Vec<&TreeRow> = rows.iter().filter(|row| row.depth == 0).collect();
@@ -45484,7 +45735,7 @@ mod tests {
         };
         let truncated = tree.with_listing(sub_path, truncated_listing);
         let mut rows = Vec::new();
-        collect_tree_rows(&truncated, &dir, 0, &open, &selection, None, &mut rows);
+        collect_tree_rows(&truncated, &dir, 0, &open, &mut rows);
         assert!(
             rows.iter()
                 .any(|row| row.is_placeholder() && row.name().contains("more entries"))
@@ -47243,5 +47494,35 @@ mod tests {
         let (start, end) = tool_line_bounds(text, 5);
         assert_eq!(&text[start..end], "one two");
         assert_eq!(tool_column_at_char("a中b", 2), 4);
+    }
+
+    #[test]
+    fn workspace_view_key_tracks_selection_and_rename() {
+        let empty = HashSet::new();
+        let mut one = HashSet::new();
+        one.insert(PathBuf::from("/tmp/a.txt"));
+        let mut two = HashSet::new();
+        two.insert(PathBuf::from("/tmp/b.txt"));
+        assert_ne!(
+            workspace_view_key(&empty, None),
+            workspace_view_key(&one, None)
+        );
+        assert_ne!(
+            workspace_view_key(&one, None),
+            workspace_view_key(&two, None)
+        );
+        let rename = (PathBuf::from("/tmp/a.txt"), "renamed".to_string());
+        assert_ne!(
+            workspace_view_key(&one, None),
+            workspace_view_key(&one, Some(&rename))
+        );
+        // Set iteration order must not affect the key.
+        let mut a = HashSet::new();
+        a.insert(PathBuf::from("/tmp/a.txt"));
+        a.insert(PathBuf::from("/tmp/b.txt"));
+        let mut b = HashSet::new();
+        b.insert(PathBuf::from("/tmp/b.txt"));
+        b.insert(PathBuf::from("/tmp/a.txt"));
+        assert_eq!(workspace_view_key(&a, None), workspace_view_key(&b, None));
     }
 }

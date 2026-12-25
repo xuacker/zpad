@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{FocusHandle, ScrollStrategy, UniformListScrollHandle};
 pub use qem::TextPosition as QemPosition;
@@ -66,11 +66,33 @@ pub struct QemReplaceApplied {
     pub cancelled: bool,
 }
 
+/// Save failure reported asynchronously by the Qem save worker. The
+/// conflict check and journal write used to run on the UI thread, but both
+/// touch disk and now happen on the worker before the save starts.
+#[derive(Clone, Debug)]
+pub enum QemSaveError {
+    Conflict { path: PathBuf, reason: String },
+    Other(String),
+}
+
+impl std::fmt::Display for QemSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict { path, reason } => {
+                write!(f, "{} changed on disk ({reason})", path.display())
+            }
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QemSaveFinished {
     pub path: PathBuf,
     pub batch: bool,
-    pub result: Result<(), String>,
+    pub result: Result<(), QemSaveError>,
+    pub size: u64,
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +100,8 @@ pub struct QemLoadFinished {
     pub result: Result<(), String>,
     pub recovered: bool,
     pub stale_sidecar: bool,
+    pub size: u64,
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug)]
@@ -113,7 +137,6 @@ pub enum QemEvent {
 #[derive(Clone, Debug)]
 pub enum QemSaveStartError {
     Busy(String),
-    Conflict { path: PathBuf, reason: String },
     Other(String),
 }
 
@@ -182,7 +205,6 @@ struct ReplaceApplyJob {
 
 struct SaveJob {
     rx: async_channel::Receiver<JobMessage>,
-    transaction_id: Option<String>,
 }
 
 struct MaintenanceJob {
@@ -228,6 +250,55 @@ impl BackgroundJob {
     }
 }
 
+/// Result of the background open-info probe (sidecar presence, file
+/// identity sample and metadata) started alongside `open_async`.
+struct QemOpenInfo {
+    had_sidecar: bool,
+    identity: Option<FileIdentity>,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Default for QemOpenInfo {
+    fn default() -> Self {
+        Self {
+            had_sidecar: false,
+            identity: None,
+            size: 0,
+            modified: UNIX_EPOCH,
+        }
+    }
+}
+
+fn spawn_open_info(path: PathBuf) -> Result<async_channel::Receiver<QemOpenInfo>, std::io::Error> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("zpad-qem-open-info".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let had_sidecar = qem_editlog_path(&path).is_file();
+            let identity_started = Instant::now();
+            let identity = FileIdentity::capture(&path, false).ok();
+            crate::perf_log::log_sync_io(
+                "qem.identity.capture",
+                identity_started.elapsed(),
+                path.display(),
+            );
+            let meta = std::fs::metadata(&path).ok();
+            let info = QemOpenInfo {
+                had_sidecar,
+                identity,
+                size: meta.as_ref().map(|meta| meta.len()).unwrap_or(0),
+                modified: meta
+                    .and_then(|meta| meta.modified().ok())
+                    .unwrap_or(UNIX_EPOCH),
+            };
+            crate::perf_log::log_sync_io("qem.open.info", started.elapsed(), path.display());
+            let _ = tx.send_blocking(info);
+        })?;
+    Ok(rx)
+}
+
 enum JobMessage {
     Progress {
         written: u64,
@@ -237,7 +308,10 @@ enum JobMessage {
         path: PathBuf,
         batch: bool,
         session: Option<DocumentSession>,
-        result: Result<(), String>,
+        result: Result<(), QemSaveError>,
+        new_identity: Option<FileIdentity>,
+        size: u64,
+        modified: SystemTime,
     },
     SearchDone {
         session: Option<DocumentSession>,
@@ -270,6 +344,11 @@ pub struct QemState {
     pub find_query: String,
     loading: bool,
     had_sidecar_before_load: bool,
+    /// Background open-info result: identity sampling, metadata and sidecar
+    /// stat all run on a helper thread so the UI never reads the file.
+    open_info_rx: Option<async_channel::Receiver<QemOpenInfo>>,
+    open_info_ready: Option<QemOpenInfo>,
+    pending_load_result: Option<Result<(), String>>,
     data_dir: Option<PathBuf>,
     encoding_label_cached: String,
     file_len_cached: usize,
@@ -338,15 +417,32 @@ impl QemState {
     ) -> Result<Self, String> {
         let mut session = DocumentSession::new();
         let fallback = qem_encoding(encoding);
-        let had_sidecar = qem_editlog_path(&path).is_file();
         session
             .open_file_async_with_auto_encoding_detection_and_fallback(path.clone(), fallback)
             .map_err(|error| error.to_string())?;
-        let mut state = Self::shell(path, focus, scroll, data_dir);
+        let mut state = Self::shell(path.clone(), focus, scroll, data_dir);
         state.session = Some(session);
         state.loading = true;
-        state.had_sidecar_before_load = had_sidecar;
         state.indexing_cached = true;
+        match spawn_open_info(path.clone()) {
+            Ok(rx) => state.open_info_rx = Some(rx),
+            Err(_) => {
+                // Thread creation failed: fall back to an in-place probe so
+                // the document can still open. Practically unreachable on
+                // supported systems, and not on the hot path.
+                let had_sidecar = qem_editlog_path(&path).is_file();
+                let identity = FileIdentity::capture(&path, false).ok();
+                let meta = std::fs::metadata(&path).ok();
+                state.open_info_ready = Some(QemOpenInfo {
+                    had_sidecar,
+                    identity,
+                    size: meta.as_ref().map(|meta| meta.len()).unwrap_or(0),
+                    modified: meta
+                        .and_then(|meta| meta.modified().ok())
+                        .unwrap_or(UNIX_EPOCH),
+                });
+            }
+        }
         Ok(state)
     }
 
@@ -367,6 +463,9 @@ impl QemState {
             find_query: String::new(),
             loading: false,
             had_sidecar_before_load: false,
+            open_info_rx: None,
+            open_info_ready: None,
+            pending_load_result: None,
             data_dir,
             encoding_label_cached: "UTF-8".into(),
             file_len_cached: 0,
@@ -524,6 +623,7 @@ impl QemState {
         };
     }
 
+    #[cfg(test)]
     fn capture_base_identity(&mut self) {
         self.base_identity = FileIdentity::capture(&self.path, false).ok();
     }
@@ -1158,94 +1258,141 @@ impl QemState {
         let Some(session) = self.session.take() else {
             return Err(QemSaveStartError::Busy("The huge file is busy".into()));
         };
-        if !saved_as
-            && path == self.path
-            && !overwrite
-            && let Some(identity) = self.base_identity.as_ref()
-        {
-            match identity.verify_fast(&path) {
-                Ok(Ok(())) => {}
-                Ok(Err(reason)) => {
-                    self.session = Some(session);
-                    return Err(QemSaveStartError::Conflict { path, reason });
-                }
-                Err(err) => {
-                    self.session = Some(session);
-                    return Err(QemSaveStartError::Other(format!(
+        let verify_identity = !saved_as && path == self.path && !overwrite;
+        let transaction_id = if saved_as {
+            None
+        } else {
+            Some(format!(
+                "qem-{}-{}-{}",
+                std::process::id(),
+                request_id,
+                self.edit_revision
+            ))
+        };
+        let data_dir = self.data_dir.clone();
+        let base_identity = self.base_identity.clone();
+        let edit_revision = self.edit_revision;
+        let worker_path = path;
+        let rx = match spawn_session_worker(session, "zpad-qem-save", move |mut session, tx| {
+            // The conflict check samples the target file and the journal
+            // write fsyncs a record; both used to run on the UI thread and
+            // now happen here before the save starts.
+            if verify_identity && let Some(identity) = base_identity.as_ref() {
+                let started = Instant::now();
+                let status = identity.verify_fast(&worker_path);
+                crate::perf_log::log_sync_io(
+                    "qem.verify_fast",
+                    started.elapsed(),
+                    worker_path.display(),
+                );
+                let conflict = match status {
+                    Ok(Ok(())) => None,
+                    Ok(Err(reason)) => Some(QemSaveError::Conflict {
+                        path: worker_path.clone(),
+                        reason,
+                    }),
+                    Err(err) => Some(QemSaveError::Other(format!(
                         "Cannot verify the target file: {err}"
-                    )));
+                    ))),
+                };
+                if let Some(error) = conflict {
+                    let _ = tx.send_blocking(JobMessage::SaveDone {
+                        path: worker_path,
+                        batch,
+                        session: Some(session),
+                        result: Err(error),
+                        new_identity: None,
+                        size: 0,
+                        modified: UNIX_EPOCH,
+                    });
+                    return;
                 }
             }
-        }
-        let transaction_id = self.write_save_transaction(request_id, &path, saved_as);
-        let worker_path = path.clone();
-        let rx = match spawn_session_worker(session, "zpad-qem-save", move |mut session, tx| {
-            let result = run_save_worker(&mut session, &worker_path, saved_as, &tx);
+            if let (Some(data_dir), Some(id)) = (&data_dir, transaction_id.as_deref()) {
+                let started = Instant::now();
+                qem_begin_transaction(
+                    data_dir,
+                    id,
+                    &worker_path,
+                    edit_revision,
+                    base_identity.clone(),
+                );
+                crate::perf_log::log_sync_io(
+                    "qem.transaction.write",
+                    started.elapsed(),
+                    worker_path.display(),
+                );
+            }
+            let result = run_save_worker(&mut session, &worker_path, saved_as, &tx)
+                .map_err(QemSaveError::Other);
+            let (new_identity, size, modified) = if result.is_ok() {
+                let identity_started = Instant::now();
+                let identity = FileIdentity::capture(&worker_path, false).ok();
+                crate::perf_log::log_sync_io(
+                    "qem.identity.capture",
+                    identity_started.elapsed(),
+                    worker_path.display(),
+                );
+                let meta = std::fs::metadata(&worker_path).ok();
+                let size = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+                let modified = meta
+                    .and_then(|meta| meta.modified().ok())
+                    .unwrap_or(UNIX_EPOCH);
+                if let (Some(data_dir), Some(id)) = (&data_dir, transaction_id.as_deref()) {
+                    let started = Instant::now();
+                    qem_finish_transaction(
+                        data_dir,
+                        id,
+                        TransactionPhase::Committed,
+                        identity.clone(),
+                        None,
+                    );
+                    crate::perf_log::log_sync_io(
+                        "qem.transaction.finish",
+                        started.elapsed(),
+                        worker_path.display(),
+                    );
+                }
+                (identity, size, modified)
+            } else {
+                if let (Some(data_dir), Some(id)) = (&data_dir, transaction_id.as_deref()) {
+                    let started = Instant::now();
+                    qem_finish_transaction(
+                        data_dir,
+                        id,
+                        TransactionPhase::Aborted,
+                        None,
+                        result.as_ref().err().map(|err| err.to_string()),
+                    );
+                    crate::perf_log::log_sync_io(
+                        "qem.transaction.finish",
+                        started.elapsed(),
+                        worker_path.display(),
+                    );
+                }
+                (None, 0, UNIX_EPOCH)
+            };
             let _ = tx.send_blocking(JobMessage::SaveDone {
                 path: worker_path,
                 batch,
                 session: Some(session),
                 result,
+                new_identity,
+                size,
+                modified,
             });
         }) {
             Ok(rx) => rx,
             Err(err) => {
                 let (session, err) = *err;
                 self.session = Some(session);
-                if let Some(id) = transaction_id.as_deref() {
-                    self.finish_transaction(id, TransactionPhase::Aborted, None, Some(err.clone()));
-                }
                 return Err(QemSaveStartError::Other(format!(
                     "Could not start QEM save worker: {err}"
                 )));
             }
         };
-        self.job = Some(BackgroundJob::Save(SaveJob { rx, transaction_id }));
+        self.job = Some(BackgroundJob::Save(SaveJob { rx }));
         Ok(())
-    }
-
-    fn write_save_transaction(
-        &self,
-        request_id: u64,
-        path: &Path,
-        saved_as: bool,
-    ) -> Option<String> {
-        let data_dir = self.data_dir.as_ref()?;
-        if saved_as {
-            return None;
-        }
-        let log = TransactionLog::new(data_dir);
-        let id = format!(
-            "qem-{}-{}-{}",
-            std::process::id(),
-            request_id,
-            self.edit_revision
-        );
-        let mut record = TransactionRecord::new(id.clone(), path.to_path_buf(), self.edit_revision);
-        record.old_identity = self.base_identity.clone();
-        record.phase = TransactionPhase::Preparing;
-        let _ = log.write(&record);
-        Some(id)
-    }
-
-    fn finish_transaction(
-        &self,
-        id: &str,
-        phase: TransactionPhase,
-        new_identity: Option<FileIdentity>,
-        note: Option<String>,
-    ) {
-        let Some(data_dir) = self.data_dir.as_ref() else {
-            return;
-        };
-        let log = TransactionLog::new(data_dir);
-        if let Ok(Some(mut record)) = log.load(id) {
-            record.phase = phase;
-            record.new_identity = new_identity;
-            record.note = note;
-            let _ = log.write(&record);
-        }
-        let _ = log.remove(id);
     }
 
     pub fn start_search(
@@ -1514,23 +1661,66 @@ impl QemState {
         if !self.loading {
             return;
         }
-        let Some(session) = self.session.as_mut() else {
-            self.loading = false;
-            return;
-        };
-        let Some(result) = session.poll_load_job() else {
-            return;
-        };
-        if result.is_ok() {
-            session.after_document_frame();
+        if self.pending_load_result.is_none() {
+            let Some(session) = self.session.as_mut() else {
+                self.loading = false;
+                return;
+            };
+            let Some(result) = session.poll_load_job() else {
+                return;
+            };
+            let result = match result {
+                Ok(()) => {
+                    session.after_document_frame();
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            self.pending_load_result = Some(result);
         }
+        let info = if let Some(info) = self.open_info_ready.take() {
+            Some(info)
+        } else if let Some(rx) = self.open_info_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.open_info_rx = None;
+                    Some(info)
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    self.open_info_rx = None;
+                    Some(QemOpenInfo::default())
+                }
+                Err(async_channel::TryRecvError::Empty) => None,
+            }
+        } else {
+            Some(QemOpenInfo::default())
+        };
+        let load_failed = self
+            .pending_load_result
+            .as_ref()
+            .is_some_and(|result| result.is_err());
+        let info = match info {
+            Some(info) => info,
+            None if load_failed => {
+                self.open_info_rx = None;
+                QemOpenInfo::default()
+            }
+            // Keep `loading` true until the background identity/metadata
+            // probe finishes, so callers see a fully prepared document.
+            None => return,
+        };
+        let result = self
+            .pending_load_result
+            .take()
+            .expect("load result present");
         self.loading = false;
+        self.had_sidecar_before_load = info.had_sidecar;
         match result {
             Ok(()) => {
                 self.refresh_metadata();
                 self.cursor = self.clamp_position(self.cursor);
                 self.anchor = self.clamp_position(self.anchor);
-                self.capture_base_identity();
+                self.base_identity = info.identity;
                 let recovered = self.is_dirty();
                 let stale_sidecar = self.had_sidecar_before_load && !recovered;
                 if recovered {
@@ -1552,6 +1742,8 @@ impl QemState {
                     result: Ok(()),
                     recovered,
                     stale_sidecar,
+                    size: info.size,
+                    modified: info.modified,
                 }));
                 tracing::info!(
                     path = %self.path.display(),
@@ -1567,6 +1759,8 @@ impl QemState {
                     result: Err(message),
                     recovered: false,
                     stale_sidecar: false,
+                    size: 0,
+                    modified: UNIX_EPOCH,
                 }));
             }
         }
@@ -1596,14 +1790,13 @@ impl QemState {
                     batch,
                     session,
                     result,
+                    new_identity,
+                    size,
+                    modified,
                 } => {
-                    let transaction_id = match self.job.take() {
-                        Some(BackgroundJob::Save(job)) => job.transaction_id,
-                        other => {
-                            self.job = other;
-                            None
-                        }
-                    };
+                    if matches!(self.job, Some(BackgroundJob::Save(_))) {
+                        self.job = None;
+                    }
                     if let Some(session) = session {
                         self.session = Some(session);
                     }
@@ -1620,23 +1813,8 @@ impl QemState {
                         self.diff_recording = true;
                         self.diff_unavailable_reason = None;
                         self.pending_flush = false;
-                        self.capture_base_identity();
-                        let new_identity = self.base_identity.clone();
-                        if let Some(id) = transaction_id.as_deref() {
-                            self.finish_transaction(
-                                id,
-                                TransactionPhase::Committed,
-                                new_identity,
-                                None,
-                            );
-                        }
-                    } else if let Some(id) = transaction_id.as_deref() {
-                        self.finish_transaction(
-                            id,
-                            TransactionPhase::Aborted,
-                            None,
-                            result.as_ref().err().cloned(),
-                        );
+                        // The identity sample was captured by the save worker.
+                        self.base_identity = new_identity;
                     }
                     self.refresh_metadata();
                     self.last_save_progress = None;
@@ -1644,6 +1822,8 @@ impl QemState {
                         path,
                         batch,
                         result,
+                        size,
+                        modified,
                     }));
                 }
                 JobMessage::SearchDone { session, result } => {
@@ -1910,6 +2090,42 @@ pub fn archive_qem_editlog(path: &Path, data_dir: &Path) -> Result<Option<PathBu
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
     );
     Ok(Some(destination))
+}
+
+/// Writes the `Preparing` journal record on the save worker thread.
+fn qem_begin_transaction(
+    data_dir: &Path,
+    id: &str,
+    path: &Path,
+    generation: u64,
+    old_identity: Option<FileIdentity>,
+) {
+    let log = TransactionLog::new(data_dir);
+    let mut record = TransactionRecord::new(id.to_string(), path.to_path_buf(), generation);
+    record.old_identity = old_identity;
+    record.phase = TransactionPhase::Preparing;
+    if let Err(err) = log.write(&record) {
+        tracing::warn!(%err, id, "write qem save transaction");
+    }
+}
+
+/// Rewrites the journal record with its terminal phase and removes it. Runs
+/// on the save worker thread; the old UI-thread version fsynced here.
+fn qem_finish_transaction(
+    data_dir: &Path,
+    id: &str,
+    phase: TransactionPhase,
+    new_identity: Option<FileIdentity>,
+    note: Option<String>,
+) {
+    let log = TransactionLog::new(data_dir);
+    if let Ok(Some(mut record)) = log.load(id) {
+        record.phase = phase;
+        record.new_identity = new_identity;
+        record.note = note;
+        let _ = log.write(&record);
+    }
+    let _ = log.remove(id);
 }
 
 fn run_save_worker(
@@ -2637,11 +2853,53 @@ mod tests {
 
         state.insert("x").unwrap();
         std::fs::write(&path, "changed externally\n").unwrap();
-        let err = state
+        // The conflict check now runs on the save worker; the save starts
+        // successfully and reports the conflict through SaveFinished without
+        // overwriting the file.
+        state
             .start_save(2, path.clone(), false, false, false)
-            .unwrap_err();
-        assert!(matches!(err, QemSaveStartError::Conflict { .. }));
+            .unwrap();
+        let events = wait_idle(&mut state);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                QemEvent::SaveFinished(done) if matches!(done.result, Err(QemSaveError::Conflict { .. }))
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "changed externally\n"
+        );
         assert!(state.session.is_some());
+    }
+
+    #[test]
+    fn qem_async_save_cleans_up_transaction_record() {
+        let (path, dir) = temp_path("tx.txt", "one\ntwo\n");
+        let mut state = QemState::open_async(
+            path.clone(),
+            Encoding::Utf8,
+            test_focus(),
+            UniformListScrollHandle::new(),
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let _ = wait_idle(&mut state);
+        state.insert("X").unwrap();
+        state
+            .start_save(1, path.clone(), false, false, false)
+            .unwrap();
+        let events = wait_idle(&mut state);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QemEvent::SaveFinished(done) if done.result.is_ok())),
+            "{events:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Xone\ntwo\n");
+        let log = TransactionLog::new(dir.path());
+        assert!(log.list().unwrap().is_empty());
     }
 
     #[test]

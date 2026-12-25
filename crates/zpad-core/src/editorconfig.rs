@@ -6,8 +6,10 @@
 //! real projects: `*`, `**`, `?`, character classes, brace alternation and
 //! numeric ranges. Unknown or malformed properties are ignored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -319,6 +321,58 @@ fn push_literal(out: &mut String, ch: char) {
     out.push(ch);
 }
 
+/// How long a resolved file keeps serving cached results. EditorConfig
+/// files rarely change; the TTL keeps long-running editors eventually
+/// picking up edits without statting the directory chain on every call.
+const CACHE_TTL: Duration = Duration::from_secs(5);
+const CACHE_LIMIT: usize = 512;
+
+struct CachedResolved {
+    resolved: Resolved,
+    loaded_at: Instant,
+}
+
+fn resolve_cache() -> &'static Mutex<HashMap<PathBuf, CachedResolved>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedResolved>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cached form of [`resolve_for_file`] for UI-facing callers.
+///
+/// File opens run `prefetch_for_file` on the open worker, so the first
+/// `document_prefs` lookup on the UI thread usually hits memory instead of
+/// walking and reading `.editorconfig` files from disk. Save-time and
+/// settings lookups share the same cache.
+pub fn resolve_for_file_cached(path: &Path) -> Resolved {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(cache) = resolve_cache().lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.loaded_at.elapsed() < CACHE_TTL
+    {
+        return entry.resolved.clone();
+    }
+    let resolved = resolve_for_file(&key);
+    if let Ok(mut cache) = resolve_cache().lock() {
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedResolved {
+                resolved: resolved.clone(),
+                loaded_at: Instant::now(),
+            },
+        );
+    }
+    resolved
+}
+
+/// Resolves and caches `path`'s EditorConfig properties. Intended to run on
+/// a background worker before the UI asks for the same file.
+pub fn prefetch_for_file(path: &Path) -> Resolved {
+    resolve_for_file_cached(path)
+}
+
 /// Resolves the effective EditorConfig properties for `path`.
 pub fn resolve_for_file(path: &Path) -> Resolved {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -460,6 +514,27 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn cached_resolution_reuses_recent_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("src/main.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        write(
+            &root.join(".editorconfig"),
+            "root = true\n[*.rs]\nindent_size = 3\n",
+        );
+        assert_eq!(resolve_for_file_cached(&file).indent_size, Some(3));
+        // Within the cache TTL the earlier resolution is served even after
+        // the file changes; the uncached path sees the new value at once.
+        write(
+            &root.join(".editorconfig"),
+            "root = true\n[*.rs]\nindent_size = 7\n",
+        );
+        assert_eq!(resolve_for_file_cached(&file).indent_size, Some(3));
+        assert_eq!(resolve_for_file(&file).indent_size, Some(7));
     }
 
     #[test]

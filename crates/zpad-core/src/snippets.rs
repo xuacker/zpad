@@ -252,7 +252,11 @@ pub fn path(dir: &Path) -> PathBuf {
 }
 
 /// The in-memory snippet store plus the directory its file lives in.
-#[derive(Debug)]
+/// The in-memory snippet store plus the directory its file lives in.
+///
+/// Cloning is cheap enough to hand a consistent snapshot to the persistence
+/// worker while the UI keeps editing its own copy.
+#[derive(Clone, Debug)]
 pub struct Store {
     dir: PathBuf,
     data: SnippetStore,

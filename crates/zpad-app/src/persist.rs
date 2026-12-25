@@ -18,7 +18,9 @@ use std::time::SystemTime;
 use gpui_monaco::text::{BufferSnapshot, LineEnding};
 
 use zpad_core::encoding::{self, Encoding};
-use zpad_core::{draft, encoding as text_encoding, file, history, session, settings::Settings};
+use zpad_core::{
+    draft, encoding as text_encoding, file, history, session, settings::Settings, snippets,
+};
 
 /// Result of one manual save.
 pub enum SaveOutcome {
@@ -98,6 +100,13 @@ enum Job {
         reply: async_channel::Sender<SaveOutcome>,
         history: Option<HistoryWrite>,
     },
+    /// Snippet-store snapshots are cloned on the UI thread and serialized,
+    /// fsynced and written here. The reply is optional so the startup
+    /// starter-snippet write does not need a status callback.
+    Snippets {
+        store: snippets::Store,
+        reply: Option<async_channel::Sender<Result<(), String>>>,
+    },
     /// Barrier used by `flush`: the worker acknowledges after every earlier
     /// job has reached the disk.
     Flush(SyncSender<()>),
@@ -167,6 +176,22 @@ impl Persist {
 
     pub fn draft_purge(&self, ids: Vec<String>, entries: Vec<draft::Entry>) {
         self.send(Job::DraftPurge { ids, entries });
+    }
+
+    /// Stages a snippet-store snapshot. The UI thread only clones the small
+    /// in-memory store; serialization and the atomic fsync happen here.
+    pub fn snippets(&self, store: snippets::Store) -> async_channel::Receiver<Result<(), String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.send(Job::Snippets {
+            store,
+            reply: Some(tx),
+        });
+        rx
+    }
+
+    /// Fire-and-forget form for the startup starter-snippet write.
+    pub fn snippets_quiet(&self, store: snippets::Store) {
+        self.send(Job::Snippets { store, reply: None });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -348,6 +373,21 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                     tracing::warn!(%err, "persist session");
                 }
             }
+            Job::Snippets { mut store, reply } => {
+                let started = std::time::Instant::now();
+                let result = store.save().map_err(|err| err.to_string());
+                crate::perf_log::log_sync_io(
+                    "snippet.save.persist",
+                    started.elapsed(),
+                    result.as_ref().err().cloned().unwrap_or_default(),
+                );
+                if let Err(err) = &result {
+                    tracing::warn!(%err, "persist snippets");
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send_blocking(result);
+                }
+            }
             Job::DraftText {
                 id,
                 entries,
@@ -493,5 +533,24 @@ fn worker(rx: async_channel::Receiver<Job>, data_dir: PathBuf, drafts: PathBuf) 
                 let _ = ack.send(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippets_job_writes_snippets_file_on_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = Persist::spawn(dir.path().to_path_buf());
+        let mut store = snippets::Store::empty(dir.path());
+        *store.groups_mut() = snippets::default_store().groups;
+        let rx = persist.snippets(store);
+        let result = rx.recv_blocking().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let reloaded = snippets::Store::open(dir.path()).unwrap();
+        assert!(!reloaded.groups().is_empty());
+        persist.shutdown();
     }
 }
