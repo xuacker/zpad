@@ -989,3 +989,40 @@ Proceed with `gpui-monaco 0.2.0` on `gpui-pre 0.3.8`, vendoring the crate only
 when a patch is needed. Do not use Go ZPad data formats; the rewrite owns its
 schema and data directory. Linux first; macOS and Windows follow behind a
 platform abstraction.
+
+## Remote SSH file editing
+
+- **Same architecture as Winc, independent implementation.** ZPad spawns the
+  user's `ssh` binary and speaks a framed binary protocol over stdin/stdout
+  to a `zpad-server` helper uploaded on first connect (content-addressed by
+  SHA-256 prefix, `exec`ed on the same channel). No SSH library, no remote
+  daemon, no listening port; `~/.ssh/config`, agent, ProxyJump and
+  `known_hosts` keep working. Host-key questions and password/passphrase
+  prompts go through `SSH_ASKPASS` to an in-app modal; credentials are never
+  persisted.
+- **Remote paths as synthetic URIs.** Remote documents keep
+  `ssh://<target>/<abs-path>` in `DocumentState.path` (and `DocumentState.remote`)
+  so tabs, language detection, search targets, reveal positions and tree
+  rows reuse the existing local code paths. Filesystem, save, watcher,
+  editorconfig, git and history operations branch on `is_remote_path`;
+  local-only features (local drafts, autosave, history, git markings,
+  session restore, replace-in-files, workspace symbols) are skipped or
+  refused with explicit messages.
+- **Editor keeps the local engine.** Remote opens download bytes on a
+  blocking task, run the same encoding detection/decoding and build the same
+  rope/editor; large files are capped (64 MB text, 64 MB hex). Saves snapshot
+  the rope, encode off the UI thread, chunk-upload to a temp file on the
+  host, fsync and rename atomically; conflict detection compares
+  mtime+size and offers Overwrite / Reload / Cancel. Binary files open in the
+  existing hex view and save through the same remote atomic save path.
+- **Blocking work stays off the UI thread.** Connections, deploy, listing,
+  search, exec/format and save run on the blocking task lane; results arrive
+  via an async event channel. The server multiplexes requests by id, uses
+  read-only worker threads, streams chunks for search/exec, supports cancel,
+  and debounces recursive notify events (with a rescan fallback).
+- **Watcher and reconnects.** Each remote workspace establishes a server-side
+  watch; events refresh opened tree directories and trigger off-thread stat
+  checks of open remote documents (clean → reload, dirty → prompt). On
+  unexpected connection loss, ZPad removes the connection, marks the UI
+  offline and retries the connection up to three times while preserving open
+  tabs and the workspace root.

@@ -365,13 +365,112 @@ See:
 - [`docs/parity.md`](docs/parity.md) — the full feature checklist.
 - [`docs/benchmarks.md`](docs/benchmarks.md) — startup, memory and engine benchmarks.
 
+## Remote SSH
+
+ZPad can connect to remote hosts over SSH and edit their files with the same
+editor, encoding detection, syntax highlighting, search panel, hex view,
+formatting and workspace tree as local files. The remote support ports the
+remote-SSH feature set of [Winc](https://github.com/DEEIX-AI/Winc) to ZPad's
+architecture.
+
+- **Hosts and authentication**: a saved host stores a label, `[user@]host`,
+  optional port, optional identity file (`ssh -i`), default folder and server
+  directory. Login uses the user's `ssh` binary, so `~/.ssh/config`, agents,
+  `ProxyJump`, keys and `known_hosts` keep working. Host-key confirmation,
+  passwords and key passphrases are prompted in an in-app dialog through
+  `SSH_ASKPASS`; no credentials are written to disk or to `settings.json`.
+  Hosts without a saved entry can be reached by typing `user@host[:port]` in
+  the Remote picker.
+- **Remote picker and folder browser** (`Ctrl+Alt+Shift+R`, the toolbar server
+  button, or `Remote: Connect to SSH Host…` in the command palette): filter
+  saved hosts, pick one from `~/.ssh/config`, or quick-connect; after login a
+  folder browser lists the remote directory with a path/filter input, keyboard
+  navigation, and **Open Folder** to set it as the remote workspace. The
+  remote badge in the sidebar and status bar shows the active host and
+  connection state; clicking it opens the picker.
+- **Remote workspaces**: the Workspace sidebar browses the remote tree lazily
+  over the connection, with the same context menu as local folders (new
+  file/folder, rename, duplicate, copy/cut/paste, recursive folder copy,
+  delete). Deletes use an explicit permanent-delete confirmation. Remote
+  changes are pushed by a server-side recursive watcher and refresh the tree
+  and open documents; clean documents reload automatically, dirty documents
+  prompt before overwriting. When the connection drops while a remote
+  workspace is open, ZPad tries to reconnect up to three times and refreshes
+  the tree afterwards.
+- **Editing and saving**: remote text files up to 64 MB open in the normal
+  editable editor with automatic encoding detection and EOL handling; binary
+  files up to 64 MB open in the hex view and save back through the remote
+  atomic save path. Saves are chunked, written to a temporary file on the
+  host, fsynced and renamed; a stale modification time/size is reported as a
+  conflict with **Overwrite / Reload from Remote / Cancel**. Read-only remote
+  files open read-only and Save offers **Save As on remote host**. Remote
+  files also support **Save As** to another path on the same host, save
+  encoding selection, unencodable-character substitution, external-change
+  reload and **Format Document / Format Selection** via formatters installed
+  on the remote host (including the global `formatOnSave` option). Local
+  drafts, autosave, session restore, local history and Git gutter/compare are
+  local-only and are skipped for remote documents; remote tabs are excluded
+  from `session.json`.
+- **Search and Quick Open**: the search panel's **Workspace** scope searches
+  the remote folder on the host (respecting `.gitignore`, hidden-file setting,
+  include/exclude filters, case/word/regex options and cancellation) and
+  opens or reveals results like local files. Quick Open (`Ctrl+P`) scans the
+  remote folder for files. Replace in files and Workspace Symbols are
+  deliberately refused with a clear message for remote folders; replace in
+  the current remote file (then save) works normally.
+- **Remote server**: on first connect ZPad checks the remote system/arch and
+  uploads a static `zpad-server` helper into `~/.zpad-server/<digest>/` (or
+  the host's configured server directory), then runs it over the same SSH
+  stdin/stdout channel (no listening port, no daemon, no extra login). The
+  server speaks a framed binary protocol with request multiplexing,
+  cancellation, chunked reads/saves, streaming search/exec output and
+  directory watch events. Packaged builds ship `zpad-server-Linux-<arch>` in
+  `lib/zpad/`; development builds find `target/debug/zpad-server` beside the
+  app. `ZPAD_REMOTE_SERVER=<path>` or `ZPAD_SERVER_DIR=<dir>` override lookup,
+  and additional files named `zpad-server-<System>-<arch>` enable other host
+  systems/architectures. Non-POSIX remote hosts (Windows cmd/PowerShell) are
+  not supported; POSIX shells (sh/bash/zsh/fish/csh) work.
+
+Remote host configuration lives in `settings.json`:
+
+```json
+{
+  "remoteHosts": [
+    {
+      "id": "host-1",
+      "name": "Dev server",
+      "host": "user@example.com",
+      "port": 22,
+      "identityFile": "~/.ssh/id_ed25519",
+      "defaultDir": "~/project",
+      "serverDir": "~/.zpad-server"
+    }
+  ]
+}
+```
+
+Environment knobs:
+
+- `ZPAD_REMOTE_SERVER` — path to a specific `zpad-server` binary.
+- `ZPAD_SERVER_DIR` — directory containing `zpad-server*` binaries.
+- `ZPAD_SSH` — alternate `ssh` executable (used by tests).
+- `ZPAD_ASKPASS_SOCKET` — internal, set only for the askpass helper process.
+
+Backend tests (`crates/zpad-server/tests/remote.rs`) run against the real
+`zpad-server` binary; optional real-SSH tests use `ZPAD_TEST_SSH_TARGET`,
+`ZPAD_TEST_SSH_KEY` and `ZPAD_TEST_SSH_DIR` (a writable directory on the
+target host).
+
 ## Build and run
 
 ```sh
-cargo build -p zpad-app
+cargo build -p zpad-app -p zpad-server
 ./target/debug/zpad                 # Wayland (or X11 when WAYLAND_DISPLAY is unset)
 ./target/debug/zpad path/to/file
 ```
+
+`zpad-server` is the remote helper binary deployed over SSH; keep it next to
+`zpad` (or pass `ZPAD_REMOTE_SERVER`).
 
 For X11/Xwayland:
 
@@ -412,6 +511,8 @@ scripts/bench-1gb-view.sh
 ```
 crates/zpad-app/       binary, shell, preview, search, diff, tools
 crates/zpad-core/      files, encoding, settings, session, drafts, search
+crates/zpad-remote/    SSH framing, connection, deploy, server, askpass
+crates/zpad-server/    remote helper binary (zpad-server)
 crates/zpad-text/      P1 read-only mmap document + block line index
 crates/zpad-search/    P2 literal/Aho-Corasick/regex search over snapshots
 crates/zpad-theme/     20 themes and Monaco token JSON

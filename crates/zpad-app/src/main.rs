@@ -58,6 +58,8 @@ mod navigation;
 mod perf_log;
 mod persist;
 mod qem_engine;
+mod remote_ops;
+mod remote_ui;
 mod single_instance;
 mod tasks;
 use hex_tools::{
@@ -694,7 +696,7 @@ fn document_prefs(
             prefs.soft_wrap = wrap;
         }
     }
-    if let Some(path) = path {
+    if let Some(path) = path.filter(|path| !remote_ui::is_remote_path(path)) {
         let started = Instant::now();
         let resolved = editorconfig::resolve_for_file_cached(path);
         perf_log::log_sync_io("editorconfig.resolve", started.elapsed(), path.display());
@@ -1164,6 +1166,27 @@ enum DialogKind {
     },
     InterruptedSave {
         message: String,
+    },
+    RemoteUnencodable {
+        doc_id: u64,
+        loc: remote_ui::RemoteLoc,
+        encoding: Encoding,
+        verb: String,
+        batch: bool,
+    },
+    RemoteSaveConflict {
+        doc_id: u64,
+        loc: remote_ui::RemoteLoc,
+        encoding: Encoding,
+        verb: String,
+        batch: bool,
+    },
+    RemoteSaveFailed {
+        doc_id: u64,
+        error: String,
+    },
+    RemoteDelete {
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -3053,10 +3076,13 @@ enum CommandId {
     InlineFind,
     InlineReplace,
     InlineFindSelection,
+    RemoteConnect,
+    RemoteDisconnect,
+    RemoteRefresh,
 }
 
 impl CommandId {
-    const ALL: [CommandId; 185] = [
+    const ALL: [CommandId; 188] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -3242,6 +3268,9 @@ impl CommandId {
         CommandId::InlineFind,
         CommandId::InlineReplace,
         CommandId::InlineFindSelection,
+        CommandId::RemoteConnect,
+        CommandId::RemoteDisconnect,
+        CommandId::RemoteRefresh,
     ];
 
     fn label(self) -> &'static str {
@@ -3431,6 +3460,9 @@ impl CommandId {
             CommandId::InlineFind => "Search: Inline Find…",
             CommandId::InlineReplace => "Search: Inline Replace…",
             CommandId::InlineFindSelection => "Search: Inline Find Selection",
+            CommandId::RemoteConnect => "Remote: Connect to SSH Host…",
+            CommandId::RemoteDisconnect => "Remote: Disconnect",
+            CommandId::RemoteRefresh => "Remote: Refresh Workspace",
         }
     }
 
@@ -3621,6 +3653,9 @@ impl CommandId {
             CommandId::InlineFind => "inline-find",
             CommandId::InlineReplace => "inline-replace",
             CommandId::InlineFindSelection => "inline-find-selection",
+            CommandId::RemoteConnect => "remote-connect",
+            CommandId::RemoteDisconnect => "remote-disconnect",
+            CommandId::RemoteRefresh => "remote-refresh",
         }
     }
 
@@ -3726,6 +3761,7 @@ impl CommandId {
             CommandId::InlineFind => "ctrl-alt-f",
             CommandId::InlineReplace => "ctrl-alt-r",
             CommandId::InlineFindSelection => "ctrl-alt-e",
+            CommandId::RemoteConnect => "ctrl-alt-shift-r",
             _ => "",
         }
     }
@@ -3839,6 +3875,9 @@ impl CommandId {
             CommandId::SaveOnlyChanges => "No shortcut",
             CommandId::ApplyDiff => "No shortcut",
             CommandId::QemMaintenance => "No shortcut",
+            CommandId::RemoteConnect => "Ctrl+Alt+Shift+R",
+            CommandId::RemoteDisconnect => "No shortcut",
+            CommandId::RemoteRefresh => "No shortcut",
             _ => "",
         }
     }
@@ -4257,6 +4296,9 @@ struct DocumentState {
     /// Kept here, not on the app: dropping the document releases its model.
     _subscription: Option<Subscription>,
     path: Option<PathBuf>,
+    /// Remote SSH location when this document lives on another host;
+    /// `path` then holds the synthetic `ssh://target/abs/path` URI.
+    remote: Option<remote_ui::RemoteLoc>,
     /// Custom tab/window title for virtual documents (history snapshots).
     display_name: Option<String>,
     /// Original path used for language detection when `path` is virtual.
@@ -4299,6 +4341,10 @@ struct DocumentState {
     edit_last_at: Option<Instant>,
     edit_pipeline_running: bool,
     suppress_edit_events: bool,
+    /// The model version produced by a full-document reload whose edit event
+    /// may be delivered after the reload finished; that event must not mark
+    /// the document dirty.
+    reload_suppress_version: Option<usize>,
     autosave_conflict: bool,
     /// Gutter-click subscriptions keyed by the editor that emits them.
     bookmark_subscriptions: Vec<(gpui::EntityId, Subscription)>,
@@ -5428,6 +5474,7 @@ struct ToolbarProps {
     show_diff: bool,
     show_app_menu: bool,
     show_settings: bool,
+    remote_active: bool,
     distraction_free: bool,
 }
 
@@ -5728,6 +5775,27 @@ impl Render for ToolbarView {
                 hover,
                 text,
             ))
+            .child(toolbar_button(
+                "remote",
+                p.remote_active,
+                {
+                    let view = view.clone();
+                    move |_, _window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.remote.overlay.is_some() {
+                                this.close_remote_overlay(cx);
+                            } else {
+                                this.open_remote_overlay(cx);
+                            }
+                        });
+                    }
+                },
+                icons::REMOTE,
+                "Remote SSH (Ctrl+Alt+Shift+R)",
+                tooltip_colors,
+                hover,
+                text,
+            ))
             .child(div().flex_1())
             .child(toolbar_button(
                 "app-menu",
@@ -5795,6 +5863,7 @@ struct SidebarProps {
     history_active_key: Option<String>,
     history_loading: bool,
     show_hidden: bool,
+    remote_badge: Option<(SharedString, bool)>,
     width: f32,
 }
 
@@ -5829,6 +5898,7 @@ impl SidebarProps {
             && self.history_active_key == other.history_active_key
             && self.history_loading == other.history_loading
             && self.show_hidden == other.show_hidden
+            && self.remote_badge == other.remote_badge
             && self.width == other.width
     }
 }
@@ -5870,6 +5940,7 @@ struct StatusBarProps {
     encoding: Option<String>,
     eol: Option<String>,
     version_text: String,
+    remote_badge: Option<(String, bool)>,
     distraction_free: bool,
     width: f32,
 }
@@ -5919,6 +5990,28 @@ impl Render for StatusBarView {
                     this.status = format!("Copied path: {full_path}");
                 },
             ));
+        }
+        if let Some((label, active)) = p.remote_badge.clone() {
+            let badge_view = view.clone();
+            left = left.child(
+                div()
+                    .id("status-remote")
+                    .h(px(18.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(rgba(if active { p.accent } else { p.muted }))
+                    .hover(move |style| style.bg(rgba(p.hover)))
+                    .on_click(move |_, _window, cx| {
+                        let _ = badge_view.update(cx, |this, cx| {
+                            this.open_remote_overlay(cx);
+                        });
+                    })
+                    .child(clip_text(&label, 36)),
+            );
         }
         if let Some(symbol) = p.symbol_context.clone() {
             left = left.child(status_button_weak(
@@ -6503,6 +6596,8 @@ struct ZPad {
     sidebar_resizing: bool,
     sidebar_tab: SidebarTab,
     workspace: Option<PathBuf>,
+    /// Remote SSH state: connections, overlays and the remote workspace.
+    remote: remote_ui::RemoteUi,
     workspace_tree: Option<files::Tree>,
     /// Latest background directory read per path; stale completions are
     /// discarded instead of overwriting a newer snapshot.
@@ -6924,6 +7019,7 @@ impl ZPad {
             history_active_key: None,
             history_loading: false,
             show_hidden: false,
+            remote_badge: None,
             width: 0.,
         };
         let sidebar_app = app_weak.clone();
@@ -6947,6 +7043,7 @@ impl ZPad {
             show_diff: false,
             show_app_menu: false,
             show_settings: false,
+            remote_active: false,
             distraction_free: false,
         };
         let toolbar_app = app_weak.clone();
@@ -7293,6 +7390,7 @@ impl ZPad {
             first_frame_logged: false,
             saved_flash_until: None,
             distraction_free: false,
+            remote: remote_ui::RemoteUi::default(),
             window_state_dirty: false,
             window_state_persisted_at: Instant::now(),
         };
@@ -8090,6 +8188,7 @@ impl ZPad {
             slot: doc_slot.clone(),
             _subscription: None,
             path,
+            remote: None,
             display_name: None,
             language_path: None,
             history_entry_id: None,
@@ -8113,6 +8212,7 @@ impl ZPad {
             edit_last_at: None,
             edit_pipeline_running: false,
             suppress_edit_events: false,
+            reload_suppress_version: None,
             autosave_conflict: false,
             bookmark_subscriptions: Vec::new(),
         });
@@ -8205,7 +8305,13 @@ impl ZPad {
         });
         let uri = path
             .as_ref()
-            .map(|path| navigation::file_uri(path).to_string())
+            .map(|path| {
+                if remote_ui::is_remote_path(path) {
+                    path.display().to_string()
+                } else {
+                    navigation::file_uri(path).to_string()
+                }
+            })
             .unwrap_or_else(|| {
                 if let Some(original) = &language_path {
                     format!("history://{}", history::path_key(original))
@@ -8286,9 +8392,20 @@ impl ZPad {
         let subscription = cx.subscribe(
             &model,
             move |this: &mut Self, _, event: &TextModelEvent, cx| {
-                if matches!(event, TextModelEvent::Edited { .. }) {
+                if let TextModelEvent::Edited { version, .. } = event {
                     let index = slot.get();
-                    if index < this.docs.len() && !this.docs[index].suppress_edit_events {
+                    let reloading = this
+                        .docs
+                        .get(index)
+                        .is_some_and(|doc| doc.reload_suppress_version == Some(*version));
+                    if reloading && let Some(doc) = this.docs.get_mut(index) {
+                        doc.reload_suppress_version = None;
+                        doc.draft_dirty = false;
+                    }
+                    if index < this.docs.len()
+                        && !this.docs[index].suppress_edit_events
+                        && !reloading
+                    {
                         this.docs[index].draft_gen += 1;
                         this.docs[index].draft_dirty = true;
                         if this.docs[index].draft_since.is_none() {
@@ -8323,7 +8440,7 @@ impl ZPad {
                         this.status.clear();
                     }
                     this.session_notice = None;
-                    if !suppressed {
+                    if !suppressed && !reloading {
                         // The editor repaints itself; the shell, draft,
                         // auto-save, outline and Git gutter share one idle
                         // pipeline instead of spawning a timer per keystroke.
@@ -8402,7 +8519,12 @@ impl ZPad {
     }
 
     fn schedule_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.drafts.is_none() {
+        if self.drafts.is_none()
+            || self
+                .docs
+                .get(index)
+                .is_some_and(|doc| doc.remote.is_some())
+        {
             return;
         }
         let generation = self.docs[index].draft_gen;
@@ -8417,6 +8539,13 @@ impl ZPad {
     }
 
     fn schedule_draft_max(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self
+            .docs
+            .get(index)
+            .is_some_and(|doc| doc.remote.is_some())
+        {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let _ = this.update(cx, |this, cx| {
@@ -8457,7 +8586,12 @@ impl ZPad {
     }
 
     fn schedule_autosave(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.settings.auto_save {
+        if !self.settings.auto_save
+            || self
+                .docs
+                .get(index)
+                .is_some_and(|doc| doc.remote.is_some())
+        {
             return;
         }
         let generation = self.docs[index].draft_gen;
@@ -8480,6 +8614,9 @@ impl ZPad {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
+        if doc.remote.is_some() {
+            return;
+        }
         if doc.id != doc_id
             || doc.draft_gen != generation
             || doc.read_only
@@ -9140,7 +9277,10 @@ impl ZPad {
             pending: true,
         });
         let rx = tasks::submit(tasks::TaskLane::Interactive, move || {
-            let resolved = path.as_deref().map(editorconfig::resolve_for_file_cached);
+            let resolved = path
+                .as_deref()
+                .filter(|path| !remote_ui::is_remote_path(path))
+                .map(editorconfig::resolve_for_file_cached);
             effective_settings_view_with_editorconfig(
                 &settings,
                 path.as_deref(),
@@ -9313,6 +9453,10 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if self.docs[doc_index].remote.is_some() {
+            remote_ops::format_remote_document(self, selection_only, cx);
+            return;
+        }
         if self.docs[doc_index].read_only
             || self.docs[doc_index].is_hex()
             || self.docs[doc_index].is_qem()
@@ -9440,6 +9584,9 @@ impl ZPad {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
+        if doc.remote.is_some() {
+            return;
+        }
         if doc.id != doc_id {
             return;
         }
@@ -10633,6 +10780,10 @@ impl ZPad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(loc) = remote_ui::RemoteLoc::parse_path(&path) {
+            remote_ops::open_remote_uri(self, loc, transient, window, cx);
+            return;
+        }
         // `absolute` normalizes the working directory without touching the
         // disk; the worker canonicalizes (and resolves symlinks) off-thread.
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -10926,6 +11077,9 @@ impl ZPad {
             }
             self.perf.record_duration(InputKind::Open, elapsed_ms);
         }
+        if let Some(index) = self.docs.iter().position(|doc| doc.id == doc_id) {
+            remote_ops::apply_pending_reveal(self, index, cx);
+        }
         cx.notify();
     }
 
@@ -11028,8 +11182,10 @@ impl ZPad {
             DraftUse::None => {}
         }
         self.apply_pending_scroll(doc_index, cx);
-        self.settings.record_recent(&path);
-        self.persist.settings(&self.settings);
+        if !remote_ui::is_remote_path(&path) {
+            self.settings.record_recent(&path);
+            self.persist.settings(&self.settings);
+        }
         self.scroll_active_into_view();
         tracing::info!(
             path = %path.display(),
@@ -11169,8 +11325,10 @@ impl ZPad {
             "Binary file opened in hex view".into()
         };
         self.apply_pending_scroll(doc_index, cx);
-        self.settings.record_recent(&path);
-        self.persist.settings(&self.settings);
+        if !remote_ui::is_remote_path(&path) {
+            self.settings.record_recent(&path);
+            self.persist.settings(&self.settings);
+        }
         self.scroll_active_into_view();
         tracing::info!(
             path = %path.display(),
@@ -11305,6 +11463,12 @@ impl ZPad {
     }
 
     fn open_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(loc) = remote_ui::RemoteLoc::parse_path(&path) {
+            remote_ops::open_remote_workspace(self, loc, cx);
+            return;
+        }
+        self.remote.workspace = None;
+        remote_ops::stop_remote_watch(self, cx);
         self.workspace = Some(path.clone());
         self.open_folders.clear();
         self.set_workspace_root(Some(path.clone()), cx);
@@ -11474,6 +11638,10 @@ impl ZPad {
             cx.notify();
             return;
         }
+        if self.docs[doc_index].remote.is_some() {
+            remote_ops::save_remote_doc(self, doc_index, window, cx);
+            return;
+        }
         if !self.docs[doc_index].is_large()
             && let Some(path) = self.docs[doc_index].path.clone()
         {
@@ -11588,6 +11756,10 @@ impl ZPad {
         if doc.is_pending() || doc.is_deferred() {
             self.status = "The file is still opening".into();
             cx.notify();
+            return;
+        }
+        if doc.remote.is_some() {
+            remote_ops::open_remote_save_as_prompt(self, doc_index, cx);
             return;
         }
         if self.docs[doc_index].is_hex() {
@@ -12400,6 +12572,11 @@ impl ZPad {
             return;
         };
         self.show_encoding_menu = false;
+        if self.docs[doc_index].remote.is_some() {
+            self.status = "Reopen with Encoding is not available for remote files".into();
+            cx.notify();
+            return;
+        }
         if self.docs[doc_index].is_large() {
             let Some(path) = self.docs[doc_index].path.clone() else {
                 return;
@@ -12882,6 +13059,25 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if let Some(loc) = self.docs[doc_index].remote.clone() {
+            let dirty = self.doc_is_dirty(&self.docs[doc_index], cx);
+            if dirty {
+                let doc_id = self.docs[doc_index].id;
+                self.show_decision(
+                    DialogKind::ReloadFromDisk { doc_id },
+                    "Reload from remote host?",
+                    format!(
+                        "{} has unsaved changes. Reloading replaces them with the remote content.",
+                        loc.display()
+                    ),
+                    vec!["Reload", "Cancel"],
+                    cx,
+                );
+            } else {
+                remote_ops::reload_remote_doc(self, doc_index, cx);
+            }
+            return;
+        }
         let Some(path) = self.docs[doc_index].path.clone() else {
             self.status = "Save the file before reloading it from disk".into();
             cx.notify();
@@ -15317,6 +15513,17 @@ impl ZPad {
         self.quick_cancel = Some(cancel.clone());
         self.quick_scanning = true;
         self.quick_scan_root = Some(root.clone());
+        if let Some(loc) = remote_ui::RemoteLoc::parse_path(&root) {
+            remote_ops::start_remote_quick_scan(
+                self,
+                loc,
+                generation,
+                cancel.clone(),
+                show_hidden,
+                cx,
+            );
+            return;
+        }
         let rx = tasks::submit_with(
             tasks::TaskLane::Interactive,
             tasks::TaskOptions::new(tasks::Priority::Background)
@@ -16027,6 +16234,11 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if remote_ui::is_remote_path(&root) {
+            self.status = "Workspace symbols are not available for remote folders".into();
+            cx.notify();
+            return;
+        }
         self.workspace_symbol_open = true;
         self.workspace_symbol_query.clear();
         self.workspace_symbol_sel = 0;
@@ -17740,6 +17952,35 @@ impl ZPad {
                 self.refresh_history_entries(cx);
                 self.save_session(cx);
             }
+            CommandId::RemoteConnect => self.open_remote_overlay(cx),
+            CommandId::RemoteDisconnect => {
+                let target = self
+                    .active_doc()
+                    .and_then(|doc| doc.remote.as_ref())
+                    .map(|loc| loc.target.clone())
+                    .or_else(|| {
+                        self.remote
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| workspace.target.clone())
+                    })
+                    .or_else(|| self.remote.connections.keys().next().cloned());
+                if let Some(target) = target {
+                    self.disconnect_remote(&target, cx);
+                } else {
+                    self.status = "No remote host is connected".into();
+                    cx.notify();
+                }
+            }
+            CommandId::RemoteRefresh => {
+                if self.workspace.is_some() {
+                    self.refresh_workspace(cx);
+                    self.status = "Refreshing remote workspace…".into();
+                } else {
+                    self.status = "Open a remote folder first".into();
+                }
+                cx.notify();
+            }
             _ => {
                 if let Some(action) = command.action_name() {
                     self.trigger_editor_action(action, window, cx);
@@ -17857,7 +18098,10 @@ impl ZPad {
             } => {
                 if let Some(index) = self.doc_index_by_id(doc_id) {
                     if choice == 0 {
-                        if self.docs[index].is_qem() {
+                        if self.docs[index].remote.is_some() {
+                            self.remove_draft(index, cx);
+                            remote_ops::reload_remote_doc(self, index, cx);
+                        } else if self.docs[index].is_qem() {
                             let sidecar = self.qem_dirty_sidecar_path_at(index);
                             if let Some(sidecar) = sidecar {
                                 self.archive_qem_sidecar_path(&sidecar);
@@ -17879,7 +18123,11 @@ impl ZPad {
                     && let Some(index) = self.doc_index_by_id(doc_id)
                 {
                     self.remove_draft(index, cx);
-                    self.reload_external(index, cx);
+                    if self.docs[index].remote.is_some() {
+                        remote_ops::reload_remote_doc(self, index, cx);
+                    } else {
+                        self.reload_external(index, cx);
+                    }
                 }
             }
             DialogKind::Quit => match choice {
@@ -18092,6 +18340,38 @@ impl ZPad {
                     self.status = "Kept stale Qem recovery sidecar".into();
                 }
             },
+            DialogKind::RemoteUnencodable {
+                doc_id,
+                loc,
+                encoding,
+                verb,
+                batch,
+            } => {
+                remote_ops::remote_dialog_unencodable(
+                    self, doc_id, loc, encoding, verb, batch, choice, window, cx,
+                );
+            }
+            DialogKind::RemoteSaveConflict {
+                doc_id,
+                loc,
+                encoding,
+                verb,
+                batch,
+            } => {
+                remote_ops::remote_dialog_conflict(
+                    self, doc_id, loc, encoding, verb, batch, choice, window, cx,
+                );
+            }
+            DialogKind::RemoteSaveFailed { doc_id, error } => {
+                remote_ops::remote_dialog_save_failed(self, doc_id, error, choice, window, cx);
+            }
+            DialogKind::RemoteDelete { paths } => {
+                if choice == 0 {
+                    remote_ops::perform_remote_delete(self, paths, cx);
+                } else {
+                    self.status = "Delete cancelled".into();
+                }
+            }
             DialogKind::InterruptedSave { message } => {
                 if choice == 0 {
                     let log = zpad_core::transaction::TransactionLog::new(&self.data_dir);
@@ -18619,6 +18899,17 @@ impl ZPad {
                 _ => Err("Enter a line number greater than zero".into()),
             },
             PromptKind::NewFile(dir) => {
+                if remote_ui::is_remote_path(dir) {
+                    remote_ops::create_remote_entry(
+                        self,
+                        dir.clone(),
+                        name.clone(),
+                        false,
+                        window,
+                        cx,
+                    );
+                    Ok(())
+                } else {
                 let path = dir.join(&name);
                 match std::fs::OpenOptions::new()
                     .write(true)
@@ -18633,8 +18924,20 @@ impl ZPad {
                     }
                     Err(err) => Err(err.to_string()),
                 }
+                }
             }
             PromptKind::NewFolder(dir) => {
+                if remote_ui::is_remote_path(dir) {
+                    remote_ops::create_remote_entry(
+                        self,
+                        dir.clone(),
+                        name.clone(),
+                        true,
+                        window,
+                        cx,
+                    );
+                    Ok(())
+                } else {
                 let path = dir.join(&name);
                 match std::fs::create_dir(&path) {
                     Ok(()) => {
@@ -18643,6 +18946,7 @@ impl ZPad {
                         Ok(())
                     }
                     Err(err) => Err(err.to_string()),
+                }
                 }
             }
         };
@@ -19105,6 +19409,15 @@ impl ZPad {
     }
 
     fn schedule_git_refresh_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
+        if self.active_doc().is_some_and(|doc| doc.remote.is_some())
+            || self.remote.workspace.is_some()
+        {
+            self.git_status = None;
+            self.git_status_path = None;
+            self.git_hunk_preview = None;
+            self.git_generation = self.git_generation.wrapping_add(1);
+            return;
+        }
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
         let delay = if refresh_status { 180 } else { 350 };
@@ -19194,6 +19507,15 @@ impl ZPad {
     }
 
     fn refresh_git_state_inner(&mut self, refresh_status: bool, cx: &mut Context<Self>) {
+        if self.active_doc().is_some_and(|doc| doc.remote.is_some())
+            || self.remote.workspace.is_some()
+        {
+            self.git_status = None;
+            self.git_status_path = None;
+            self.git_hunk_preview = None;
+            cx.notify();
+            return;
+        }
         // Single-flight: editing pauses used to spawn a new blocking thread
         // plus git subprocess per refresh while stale ones kept running.
         // At most one refresh is in flight; newer requests collapse into one
@@ -20212,7 +20534,11 @@ impl ZPad {
             }
         });
         gpui_monaco::set_snippet_workspace(cx, snippet_workspace);
-        self.navigation.set_workspace_root(root.clone());
+        let navigation_root = root
+            .as_ref()
+            .filter(|root| !remote_ui::is_remote_path(root))
+            .cloned();
+        self.navigation.set_workspace_root(navigation_root);
         self.tree_instance = self.tree_instance.wrapping_add(1);
         self.tree_tickets.clear();
         self.workspace_row_cache = None;
@@ -20253,6 +20579,12 @@ impl ZPad {
         self.tree_tickets.insert(dir.clone(), ticket);
         let instance = self.tree_instance;
         let show_hidden = self.settings.show_hidden;
+        if let Some(loc) = remote_ui::RemoteLoc::parse_path(&dir) {
+            remote_ops::request_remote_tree_dir(
+                self, dir, loc, ticket, instance, show_hidden, cx,
+            );
+            return;
+        }
         let work_dir = dir.clone();
         let rx = tasks::submit(tasks::TaskLane::Blocking, move || {
             files::read_dir_entries(&work_dir, show_hidden)
@@ -20343,8 +20675,14 @@ impl ZPad {
     fn watch_workspace(&mut self, cx: &mut Context<Self>) {
         self.workspace_watcher = None;
         let Some(root) = self.workspace.clone() else {
+            remote_ops::stop_remote_watch(self, cx);
             return;
         };
+        if let Some(loc) = remote_ui::RemoteLoc::parse_path(&root) {
+            remote_ops::watch_remote_workspace(self, loc, cx);
+            return;
+        }
+        remote_ops::stop_remote_watch(self, cx);
         let (tx, rx) = async_channel::bounded::<Vec<PathBuf>>(64);
         let overflow = Arc::new(AtomicBool::new(false));
         let overflow_tx = overflow.clone();
@@ -20397,6 +20735,8 @@ impl ZPad {
     }
 
     fn close_workspace(&mut self, cx: &mut Context<Self>) {
+        self.remote.workspace = None;
+        remote_ops::stop_remote_watch(self, cx);
         self.workspace = None;
         self.tree_instance = self.tree_instance.wrapping_add(1);
         self.tree_tickets.clear();
@@ -20517,6 +20857,10 @@ impl ZPad {
     }
 
     fn duplicate_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.iter().any(|path| remote_ui::is_remote_path(path)) {
+            remote_ops::duplicate_remote_paths(self, paths, cx);
+            return;
+        }
         let paths = Self::top_level_paths(paths);
         let mut duplicated = 0usize;
         let mut failed = 0usize;
@@ -20555,6 +20899,15 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if remote_ui::is_remote_path(&dir) {
+            remote_ops::paste_remote_clipboard(self, dir, cx);
+            return;
+        }
+        if clip.paths.iter().any(|path| remote_ui::is_remote_path(path)) {
+            self.status = "Remote items can only be pasted into a folder on the same remote host".into();
+            cx.notify();
+            return;
+        }
         if !dir.is_dir() {
             self.status = format!("{} is not a folder", dir.display());
             cx.notify();
@@ -20655,6 +21008,15 @@ impl ZPad {
     }
 
     fn move_paths(&mut self, paths: Vec<PathBuf>, to_dir: PathBuf, cx: &mut Context<Self>) {
+        if remote_ui::is_remote_path(&to_dir) {
+            remote_ops::move_remote_paths(self, paths, to_dir, cx);
+            return;
+        }
+        if paths.iter().any(|path| remote_ui::is_remote_path(path)) {
+            self.status = "Remote items can only be moved within the same remote host".into();
+            cx.notify();
+            return;
+        }
         let selected: HashSet<PathBuf> = paths.iter().cloned().collect();
         let mut moved = 0usize;
         let mut failed = 0usize;
@@ -20709,6 +21071,10 @@ impl ZPad {
 
     fn delete_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|path| remote_ui::is_remote_path(path)) {
+            remote_ops::request_delete_remote_paths(self, paths, cx);
             return;
         }
         let description = if paths.len() == 1 {
@@ -20793,6 +21159,10 @@ impl ZPad {
             .unwrap_or_else(|| PathBuf::from(name));
         if new == form.path {
             cx.notify();
+            return;
+        }
+        if remote_ui::is_remote_path(&form.path) {
+            remote_ops::rename_remote_path(self, form.path.clone(), new, cx);
             return;
         }
         if new.exists() {
@@ -20884,6 +21254,11 @@ impl ZPad {
     }
 
     fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if remote_ui::is_remote_path(path) {
+            self.status = "Reveal in file manager is not available for remote files".into();
+            cx.notify();
+            return;
+        }
         let dir = if path.is_dir() {
             path
         } else {
@@ -20904,7 +21279,9 @@ impl ZPad {
             let Ok(rel) = path.strip_prefix(old) else {
                 continue;
             };
-            doc.path = Some(new.join(rel));
+            let new_path = new.join(rel);
+            doc.remote = remote_ui::RemoteLoc::parse_path(&new_path);
+            doc.path = Some(new_path);
         }
         self.save_session(cx);
     }
@@ -25004,6 +25381,11 @@ impl ZPad {
             return;
         };
         let doc = &self.docs[index];
+        if doc.remote.is_some() {
+            self.status = "Compare with Saved is not available for remote files yet".into();
+            cx.notify();
+            return;
+        }
         if doc.read_only || doc.is_large() || doc.is_qem() || doc.is_hex() {
             self.status = "Compare with Saved needs an editable text document".into();
             cx.notify();
@@ -25035,6 +25417,11 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if self.docs[index].remote.is_some() {
+            self.status = "Compare with HEAD is not available for remote files".into();
+            cx.notify();
+            return;
+        }
         if self.docs[index].is_large() || self.docs[index].is_hex() || self.docs[index].is_qem() {
             self.status = "Compare with HEAD needs an editable text document".into();
             cx.notify();
@@ -26399,6 +26786,16 @@ impl ZPad {
         self.status = "Searching…".into();
         let show_hidden = self.settings.show_hidden;
         if let Some(root) = folder_root {
+            if let Some(loc) = remote_ui::RemoteLoc::parse_path(&root) {
+                let connection = self.remote_conn(&loc.target);
+                let include = self.search_include_filter.clone();
+                let exclude = self.search_exclude_filter.clone();
+                let cancel = cancel.clone();
+                remote_ops::start_remote_search(
+                    self, connection, loc, query, options, cancel, show_hidden, include, exclude,
+                    generation, cx,
+                );
+            } else {
             let cancel = cancel.clone();
             let query = query.clone();
             let path_filter = path_filter.clone();
@@ -26409,6 +26806,7 @@ impl ZPad {
                 },
                 cx,
             );
+            }
         } else {
             let cancel = cancel.clone();
             let query = query.clone();
@@ -26607,6 +27005,13 @@ impl ZPad {
             cx.notify();
             return;
         };
+        if remote_ui::is_remote_path(&root) {
+            self.status =
+                "Replace in files is not available for remote folders; replace in the current file and save"
+                    .into();
+            cx.notify();
+            return;
+        }
         if self.search_scope != SearchScope::Workspace || self.search_query.is_empty() {
             self.status = "Search the workspace before replacing".into();
             cx.notify();
@@ -27034,6 +27439,14 @@ impl ZPad {
                 let Some(doc) = self.find_open_doc(&path) else {
                     return;
                 };
+                if self.docs[doc].remote.is_some() && self.docs[doc].pending.is_some() {
+                    self.remote
+                        .pending_reveal
+                        .insert(path.clone(), (start, end, line));
+                    self.search_open = false;
+                    cx.notify();
+                    return;
+                }
                 doc
             }
         };
@@ -27594,6 +28007,7 @@ impl ZPad {
         let mut paths: Vec<PathBuf> = self
             .docs
             .iter()
+            .filter(|doc| doc.remote.is_none())
             .filter_map(|doc| doc.path.clone())
             .collect();
         paths.sort();
@@ -27682,7 +28096,7 @@ impl ZPad {
     fn watched_docs(&self) -> Vec<(u64, PathBuf, u64, SystemTime)> {
         self.docs
             .iter()
-            .filter(|doc| !doc.is_pending() && !doc.is_deferred())
+            .filter(|doc| !doc.is_pending() && !doc.is_deferred() && doc.remote.is_none())
             .filter_map(|doc| {
                 doc.path
                     .clone()
@@ -28111,6 +28525,9 @@ impl ZPad {
                 continue;
             }
             let doc = &self.docs[tab.doc];
+            if doc.remote.is_some() {
+                continue;
+            }
             let Some(path) = doc.path.as_ref() else {
                 continue;
             };
@@ -28164,6 +28581,7 @@ impl ZPad {
             root: self
                 .workspace
                 .as_ref()
+                .filter(|path| !remote_ui::is_remote_path(path))
                 .map(|path| path.display().to_string()),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
@@ -29249,6 +29667,7 @@ impl Render for ZPad {
                 show_diff: self.show_diff,
                 show_app_menu: self.show_app_menu,
                 show_settings: self.show_settings,
+                remote_active: self.remote.overlay.is_some(),
                 distraction_free,
             };
             self.toolbar_view.update(cx, |view, cx| {
@@ -29282,6 +29701,9 @@ impl Render for ZPad {
                 history_active_key,
                 history_loading: self.history_loading,
                 show_hidden: self.settings.show_hidden,
+                remote_badge: self
+                    .remote_status_badge()
+                    .map(|(label, active)| (SharedString::from(label), active)),
                 width: self.sidebar_width,
             };
             self.sidebar_view.update(cx, |view, cx| {
@@ -29364,6 +29786,7 @@ impl Render for ZPad {
             self.language_registry_epoch.hash(&mut static_hasher);
             active_git_dirty.hash(&mut static_hasher);
             git_file_dirty.hash(&mut static_hasher);
+            self.remote_status_badge().hash(&mut static_hasher);
             if let Some(git) = &self.git_status {
                 git.branch.hash(&mut static_hasher);
                 git.file_status.label().hash(&mut static_hasher);
@@ -29403,6 +29826,9 @@ impl Render for ZPad {
 
             if static_changed {
                 let active_path = self.active_doc().map(|doc| {
+                    if let Some(loc) = &doc.remote {
+                        return loc.display();
+                    }
                     doc.path
                         .as_ref()
                         .map(|path| path.display().to_string())
@@ -29460,6 +29886,7 @@ impl Render for ZPad {
                         env!("CARGO_PKG_VERSION"),
                         self.startup_ms.round() as u64
                     ),
+                    remote_badge: self.remote_status_badge(),
                     distraction_free,
                     width: status_bar_width,
                 };
@@ -29475,6 +29902,7 @@ impl Render for ZPad {
                 let soft_wrap = self.settings.soft_wrap;
                 let line_numbers = self.settings.line_numbers != "off";
                 let auto_save = self.settings.auto_save;
+                let remote_badge_now = self.remote_status_badge();
                 self.status_bar_view.update(cx, move |view, cx| {
                     let p = &mut view.props;
                     let mut changed = false;
@@ -29538,6 +29966,10 @@ impl Render for ZPad {
                         && p.symbol_context != symbol_context
                     {
                         p.symbol_context = symbol_context;
+                        changed = true;
+                    }
+                    if p.remote_badge != remote_badge_now {
+                        p.remote_badge = remote_badge_now.clone();
                         changed = true;
                     }
                     if changed {
@@ -29678,6 +30110,7 @@ impl Render for ZPad {
                 }
             });
         }
+        let remote_layer = self.render_remote_layer(cx);
         let root = div()
             .relative()
             .size_full()
@@ -30219,7 +30652,8 @@ impl Render for ZPad {
                     form, t.surface, t.border, t.text, t.muted, t.accent, cx,
                 ))
             })
-            .child(self.overlay_host_view.clone());
+            .child(self.overlay_host_view.clone())
+            .when_some(remote_layer, |el, layer| el.child(layer));
         if self.perf.enabled {
             self.perf.shell_renders = self.perf.shell_renders.wrapping_add(1);
         }
@@ -30667,6 +31101,7 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
     let hover = props.hover;
     let muted = props.muted;
     let text = props.text;
+    let accent = props.accent;
     let show_hidden = props.show_hidden;
     match tab {
         SidebarTab::OpenFiles => open_docs
@@ -30811,6 +31246,33 @@ fn sidebar_content(props: &SidebarProps, view: WeakEntity<ZPad>) -> Vec<gpui::An
                     )
                     .into_any_element(),
             ];
+            if let Some((label, active)) = props.remote_badge.clone() {
+                let badge_view = view.clone();
+                items.push(
+                    div()
+                        .id("workspace-remote-badge")
+                        .h(px(22.))
+                        .mx(px(4.))
+                        .mb(px(2.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .text_color(rgba(if active { accent } else { muted }))
+                        .hover(move |style| style.bg(rgba(hover)))
+                        .on_click(move |_, _window, cx| {
+                            let _ = badge_view.update(cx, |this, cx| {
+                                this.open_remote_overlay(cx);
+                            });
+                        })
+                        .child("●")
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
             let rows = workspace_rows.cloned().unwrap_or_default();
             let list = uniform_list(
                 "workspace-tree-list",
@@ -37080,6 +37542,8 @@ fn context_menu_overlay(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| menu.path.clone())
     };
+    let remote = remote_ui::is_remote_path(&menu.path);
+    let paste_is_dir = menu.is_dir;
     let target = menu.path.clone();
     let rename_target = target.clone();
     let delete_target = target.clone();
@@ -37164,17 +37628,19 @@ fn context_menu_overlay(
                         cx.notify();
                     },
                 ))
-                .child(menu_row(
-                    "menu-reveal",
-                    "Reveal in File Manager",
-                    text,
-                    hover,
-                    cx,
-                    move |this, cx| {
-                        this.reveal_path(&reveal_target, cx);
-                        this.context_menu = None;
-                    },
-                ))
+                .when(!remote, |el| {
+                    el.child(menu_row(
+                        "menu-reveal",
+                        "Reveal in File Manager",
+                        text,
+                        hover,
+                        cx,
+                        move |this, cx| {
+                            this.reveal_path(&reveal_target, cx);
+                            this.context_menu = None;
+                        },
+                    ))
+                })
                 .child(menu_separator(border))
                 .child(menu_row(
                     "menu-copy-files",
@@ -37224,7 +37690,7 @@ fn context_menu_overlay(
                         hover,
                         cx,
                         move |this, cx| {
-                            let dir = if paste_target.is_dir() {
+                            let dir = if paste_is_dir {
                                 paste_target.clone()
                             } else {
                                 paste_target
@@ -37250,7 +37716,11 @@ fn context_menu_overlay(
                 ))
                 .child(menu_row(
                     "menu-delete",
-                    "Move to Trash",
+                    if remote {
+                        "Delete Permanently"
+                    } else {
+                        "Move to Trash"
+                    },
                     text,
                     hover,
                     cx,
@@ -39245,6 +39715,14 @@ fn app_menu_overlay(
                 CommandId::NavigateForward,
                 CommandId::Fullscreen,
                 CommandId::Settings,
+            ][..],
+        ),
+        (
+            "Remote",
+            &[
+                CommandId::RemoteConnect,
+                CommandId::RemoteDisconnect,
+                CommandId::RemoteRefresh,
             ][..],
         ),
         (
@@ -43830,6 +44308,15 @@ fn restrict_gpu_drivers() -> Option<String> {
 }
 
 fn main() {
+    // ssh 的 askpass 辅助进程在 GUI 与日志初始化之前直接处理，随即退出。OpenSSH 以提示文字
+    // 作为唯一参数调用 SSH_ASKPASS，并在环境中传入会话套接字变量。
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let askpass_flag = raw_args.first().map(String::as_str) == Some(zpad_remote::askpass::ASKPASS_FLAG);
+    if askpass_flag || std::env::var_os(zpad_remote::askpass::SOCKET_ENV).is_some() {
+        let prompt_args: &[String] = if askpass_flag { &raw_args[1..] } else { &raw_args };
+        let code = zpad_remote::askpass::helper_from_args(prompt_args).unwrap_or(1);
+        std::process::exit(code);
+    }
     let _ = *START;
     let gpu_icd = restrict_gpu_drivers();
     tracing_subscriber::fmt()
@@ -44326,6 +44813,7 @@ fn main() {
                     if active {
                         this.pump_mermaid(cx);
                         this.check_external_changes(cx);
+                        remote_ops::check_remote_external_changes(this, cx);
                     }
                 });
                 this.activation_subscription = Some(activation);
@@ -44356,6 +44844,12 @@ fn main() {
                     this.note_key_event(&event.keystroke, window, cx)
                 });
                 if keys.update(cx, |this, cx| this.dialog_key(&event.keystroke, window, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.update(cx, |this, cx| {
+                    this.remote_ui_key(&event.keystroke, window, cx)
+                }) {
                     cx.stop_propagation();
                     return;
                 }

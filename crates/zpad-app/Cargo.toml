@@ -32,6 +32,7 @@ tree-sitter-ini.workspace = true
 tree-sitter-sequel.workspace = true
 encoding_rs = "0.8"
 zpad-core = { path = "../zpad-core" }
+zpad-remote = { path = "../zpad-remote" }
 zpad-binary = { path = "../zpad-binary" }
 zpad-search = { path = "../zpad-search" }
 zpad-text = { path = "../zpad-text" }

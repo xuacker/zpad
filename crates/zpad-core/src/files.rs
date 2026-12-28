@@ -61,6 +61,42 @@ pub fn read_dir_entries(dir: &Path, show_hidden: bool) -> DirListing {
     DirListing { entries, truncated }
 }
 
+/// Builds a directory listing from remote entries (name, is_dir) using the
+/// same hidden/noise filtering, natural sort order and cap as
+/// [`read_dir_entries`]. Paths are formed by joining `parent` (a synthetic
+/// remote URI path in the app) with each name.
+pub fn remote_listing(parent: &Path, raw: Vec<(String, bool)>, show_hidden: bool) -> DirListing {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (name, is_dir) in raw {
+        if entries.len() >= MAX_TREE_DIR_ENTRIES {
+            truncated = true;
+            break;
+        }
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            ".DS_Store" | ".git" | ".mygo" | "node_modules"
+        ) {
+            continue;
+        }
+        let path = parent.join(&name);
+        entries.push(TreeEntry {
+            path,
+            name: Arc::from(name.as_str()),
+            is_dir,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| compare_names(&a.path, &b.path))
+    });
+    DirListing { entries, truncated }
+}
+
 /// Immutable snapshot of the folders the sidebar has read. Directory reads
 /// happen on a background worker; each arrived listing produces a new
 /// revision with [`Tree::with_listing`], leaving the previous rows visible

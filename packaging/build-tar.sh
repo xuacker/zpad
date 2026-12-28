@@ -8,6 +8,13 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/release/zpad"
+SERVER_BIN="$ROOT/target/release/zpad-server"
+case "$(uname -m)" in
+  x86_64) MACHINE="x86_64" ;;
+  aarch64 | arm64) MACHINE="aarch64" ;;
+  *) MACHINE="$(uname -m)" ;;
+esac
+SERVER_NAME="zpad-server-Linux-${MACHINE}"
 ASSET_SVG="$ROOT/assets/zpad.svg"
 ASSET_PNG="$ROOT/assets/zpad-256.png"
 DIST="$ROOT/dist"
@@ -42,12 +49,13 @@ fi
 [[ -n "$VERSION" ]] || die "could not determine version; pass VERSION=x.y.z or a version argument"
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+~:-]*$ ]] || die "invalid version: $VERSION"
 
-if [[ ! -f "$BIN" ]]; then
-  echo "==> $BIN not found; building release binary"
+if [[ ! -f "$BIN" || ! -f "$SERVER_BIN" ]]; then
+  echo "==> release binaries not found; building zpad-app and zpad-server"
   command -v cargo >/dev/null 2>&1 || die "cargo is required to build target/release/zpad"
-  (cd "$ROOT" && cargo build --locked --release -p zpad-app)
+  (cd "$ROOT" && cargo build --locked --release -p zpad-app -p zpad-server)
 fi
 [[ -f "$BIN" ]] || die "release binary not found: $BIN"
+[[ -f "$SERVER_BIN" ]] || die "remote server binary not found: $SERVER_BIN"
 
 if [[ ! -f "$ASSET_PNG" ]]; then
   [[ -f "$ASSET_SVG" ]] || die "missing icon asset: $ASSET_SVG"
@@ -72,6 +80,9 @@ STAGE="$WORK/zpad-$VERSION"
 install -d "$STAGE"
 
 install -m 0755 "$BIN" "$STAGE/zpad"
+install -m 0755 "$SERVER_BIN" "$STAGE/$SERVER_NAME"
+install -d "$STAGE/lib/zpad"
+install -m 0755 "$SERVER_BIN" "$STAGE/lib/zpad/$SERVER_NAME"
 install -m 0644 "$ROOT/packaging/zpad.desktop" "$STAGE/zpad.desktop"
 install -m 0644 "$ASSET_SVG" "$STAGE/zpad.svg"
 install -m 0644 "$ASSET_PNG" "$STAGE/zpad-256.png"
@@ -81,7 +92,7 @@ install -m 0644 "$ROOT/README.md" "$STAGE/README.md"
 install -m 0755 "$ROOT/packaging/install.sh" "$STAGE/install.sh"
 
 install -d "$DIST"
-OUT="$DIST/zpad-${VERSION}-linux-x86_64.tar.gz"
+OUT="$DIST/zpad-${VERSION}-linux-${MACHINE}.tar.gz"
 rm -f "$OUT"
 tar -C "$WORK" -czf "$OUT" "zpad-$VERSION"
 

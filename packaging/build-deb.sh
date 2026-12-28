@@ -10,6 +10,13 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="zpad"
 ARCH="amd64"
 BIN="$ROOT/target/release/zpad"
+SERVER_BIN="$ROOT/target/release/zpad-server"
+case "$(uname -m)" in
+  x86_64) MACHINE="x86_64" ;;
+  aarch64 | arm64) MACHINE="aarch64" ;;
+  *) MACHINE="$(uname -m)" ;;
+esac
+SERVER_NAME="zpad-server-Linux-${MACHINE}"
 ASSET_SVG="$ROOT/assets/zpad.svg"
 ASSET_PNG="$ROOT/assets/zpad-256.png"
 DIST="$ROOT/dist"
@@ -46,12 +53,13 @@ fi
 [[ -n "$VERSION" ]] || die "could not determine version; pass VERSION=x.y.z or a version argument"
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+~:-]*$ ]] || die "invalid Debian version: $VERSION"
 
-if [[ ! -f "$BIN" ]]; then
-  echo "==> $BIN not found; building release binary"
+if [[ ! -f "$BIN" || ! -f "$SERVER_BIN" ]]; then
+  echo "==> release binaries not found; building zpad-app and zpad-server"
   command -v cargo >/dev/null 2>&1 || die "cargo is required to build target/release/zpad"
-  (cd "$ROOT" && cargo build --locked --release -p zpad-app)
+  (cd "$ROOT" && cargo build --locked --release -p zpad-app -p zpad-server)
 fi
 [[ -f "$BIN" ]] || die "release binary not found: $BIN"
+[[ -f "$SERVER_BIN" ]] || die "remote server binary not found: $SERVER_BIN"
 
 if [[ ! -f "$ASSET_PNG" ]]; then
   [[ -f "$ASSET_SVG" ]] || die "missing icon asset: $ASSET_SVG"
@@ -78,6 +86,7 @@ PKGDIR="$WORK/${PKG_NAME}_${VERSION}_${ARCH}"
 install -d \
   "$PKGDIR/DEBIAN" \
   "$PKGDIR/usr/bin" \
+  "$PKGDIR/usr/lib/zpad" \
   "$PKGDIR/usr/share/applications" \
   "$PKGDIR/usr/share/icons/hicolor/scalable/apps" \
   "$PKGDIR/usr/share/icons/hicolor/256x256/apps" \
@@ -85,6 +94,7 @@ install -d \
   "$PKGDIR/usr/share/doc/$PKG_NAME"
 
 install -m 0755 "$BIN" "$PKGDIR/usr/bin/zpad"
+install -m 0755 "$SERVER_BIN" "$PKGDIR/usr/lib/zpad/$SERVER_NAME"
 install -m 0644 "$ROOT/packaging/zpad.desktop" "$PKGDIR/usr/share/applications/zpad.desktop"
 install -m 0644 "$ASSET_SVG" "$PKGDIR/usr/share/icons/hicolor/scalable/apps/zpad.svg"
 install -m 0644 "$ASSET_PNG" "$PKGDIR/usr/share/icons/hicolor/256x256/apps/zpad.png"
@@ -110,8 +120,9 @@ Homepage: https://github.com/helloxz/zpad
 Description: fast, lightweight text and code editor
  ZPad is a Linux-first text and source code editor built with Rust and GPUI.
  It provides syntax highlighting, workspace search and replace, Markdown
- preview, large-file and hex views, snippets, project trees, and session
- restore. It keeps its data in ~/.config/zpad-rs.
+ preview, large-file and hex views, snippets, project trees, session
+ restore, and SSH remote file editing. It keeps its data in
+ ~/.config/zpad-rs.
 EOF
 
 (

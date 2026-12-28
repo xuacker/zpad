@@ -27,6 +27,10 @@ if [[ -z "$DESTDIR" ]]; then
 fi
 
 install -Dm755 "$HERE/zpad" "$DEST/bin/zpad"
+SERVER_BIN="$(find "$HERE/lib/zpad" -maxdepth 1 -name 'zpad-server-*' -type f 2>/dev/null | head -n 1 || true)"
+if [[ -n "$SERVER_BIN" ]]; then
+  install -Dm755 "$SERVER_BIN" "$DEST/lib/zpad/$(basename "$SERVER_BIN")"
+fi
 install -Dm644 "$HERE/zpad.desktop" "$DEST/share/applications/zpad.desktop"
 install -Dm644 "$HERE/zpad.svg" "$DEST/share/icons/hicolor/scalable/apps/zpad.svg"
 install -Dm644 "$HERE/zpad-256.png" "$DEST/share/icons/hicolor/256x256/apps/zpad.png"

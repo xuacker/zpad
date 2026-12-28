@@ -98,6 +98,46 @@ pub struct LanguageOverride {
     pub soft_wrap: Option<bool>,
 }
 
+/// A saved remote SSH host shown in the Remote picker. Connection credentials
+/// are never stored here: authentication uses the user's ssh config, agent,
+/// key files or the interactive askpass prompt.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteHostConfig {
+    /// Stable identifier used to keep selection state across renames.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// ssh destination (`alias`, `user@host`, `host:port`, `user@host:port`).
+    #[serde(default)]
+    pub host: String,
+    /// Optional port override appended as `:port`; kept separate so editing
+    /// the address field stays simple.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional private key file passed with `ssh -i`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identity_file: String,
+    /// Folder opened by default when connecting (`~` means the remote home).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_dir: String,
+    /// Remote upload directory for zpad-server; empty means `~/.zpad-server`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_dir: String,
+}
+
+impl RemoteHostConfig {
+    /// Display label: the user's name, or the host when unnamed.
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.host
+        } else {
+            &self.name
+        }
+    }
+}
+
 /// Every preference the rewrite persists. Field semantics mirror ZPad; the
 /// schema is the rewrite's own, so it deliberately does not promise to read
 /// or write the Go version's settings file.
@@ -305,6 +345,10 @@ pub struct Settings {
     /// empty string disables it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, String>,
+
+    /// Saved remote SSH hosts (Remote picker).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_hosts: Vec<RemoteHostConfig>,
 }
 
 impl Default for Settings {
@@ -385,6 +429,7 @@ impl Default for Settings {
             formatters: default_formatters(),
             language_overrides: default_language_overrides(),
             shortcuts: BTreeMap::new(),
+            remote_hosts: Vec::new(),
         }
     }
 }
@@ -746,6 +791,33 @@ impl Settings {
         normalize_string_list(&mut self.search_history, MAX_SEARCH_HISTORY);
         normalize_string_list(&mut self.replace_history, MAX_REPLACE_HISTORY);
         normalize_string_list(&mut self.recent_commands, MAX_RECENT_COMMANDS);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut hosts = Vec::new();
+        for mut host in std::mem::take(&mut self.remote_hosts) {
+            host.id = host.id.trim().to_string();
+            host.name = host.name.trim().to_string();
+            host.host = host.host.trim().to_string();
+            host.identity_file = host.identity_file.trim().to_string();
+            host.default_dir = host.default_dir.trim().to_string();
+            host.server_dir = host.server_dir.trim().to_string();
+            if host.port == Some(0) {
+                host.port = None;
+            }
+            if host.host.is_empty()
+                || host.host.starts_with('-')
+                || host.host.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                continue;
+            }
+            if host.id.is_empty() {
+                host.id = format!("host-{}", hosts.len() + 1);
+            }
+            if !seen_ids.insert(host.id.clone()) {
+                continue;
+            }
+            hosts.push(host);
+        }
+        self.remote_hosts = hosts;
     }
 
     fn now_unix_secs() -> u64 {
