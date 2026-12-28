@@ -2623,6 +2623,149 @@ fn tool_next_word(text: &str, index: usize) -> usize {
     index
 }
 
+fn search_query_selection(
+    query: &str,
+    cursor: usize,
+    anchor: Option<usize>,
+) -> Option<(usize, usize)> {
+    let anchor = clamp_tool_cursor(query, anchor?);
+    let cursor = clamp_tool_cursor(query, cursor);
+    (anchor != cursor).then_some((anchor.min(cursor), anchor.max(cursor)))
+}
+
+fn search_query_insert(
+    query: &mut String,
+    cursor: &mut usize,
+    anchor: &mut Option<usize>,
+    text: &str,
+) -> bool {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if text.is_empty() {
+        return false;
+    }
+    if let Some((start, end)) = search_query_selection(query, *cursor, *anchor) {
+        query.replace_range(start..end, "");
+        *cursor = start;
+        *anchor = None;
+    }
+    let at = clamp_tool_cursor(query, *cursor);
+    query.insert_str(at, &text);
+    *cursor = at + text.len();
+    *anchor = None;
+    true
+}
+
+fn search_query_backspace(
+    query: &mut String,
+    cursor: &mut usize,
+    anchor: &mut Option<usize>,
+) -> bool {
+    if let Some((start, end)) = search_query_selection(query, *cursor, *anchor) {
+        query.replace_range(start..end, "");
+        *cursor = start;
+        *anchor = None;
+        return true;
+    }
+    let at = clamp_tool_cursor(query, *cursor);
+    if at == 0 {
+        *cursor = 0;
+        return false;
+    }
+    let previous = tool_prev_boundary(query, at);
+    query.replace_range(previous..at, "");
+    *cursor = previous;
+    *anchor = None;
+    true
+}
+
+fn search_query_delete_forward(
+    query: &mut String,
+    cursor: &mut usize,
+    anchor: &mut Option<usize>,
+) -> bool {
+    if let Some((start, end)) = search_query_selection(query, *cursor, *anchor) {
+        query.replace_range(start..end, "");
+        *cursor = start;
+        *anchor = None;
+        return true;
+    }
+    let at = clamp_tool_cursor(query, *cursor);
+    if at >= query.len() {
+        *cursor = query.len();
+        return false;
+    }
+    let next = tool_next_boundary(query, at);
+    query.replace_range(at..next, "");
+    *cursor = at;
+    *anchor = None;
+    true
+}
+
+fn search_query_move_cursor(
+    query: &str,
+    cursor: &mut usize,
+    anchor: &mut Option<usize>,
+    key: &str,
+    shift: bool,
+    control: bool,
+) {
+    let length = query.len();
+    let current = clamp_tool_cursor(query, *cursor);
+    if !shift && let Some((start, end)) = search_query_selection(query, current, *anchor) {
+        match key {
+            "left" => {
+                *cursor = start;
+                *anchor = None;
+                return;
+            }
+            "right" => {
+                *cursor = end;
+                *anchor = None;
+                return;
+            }
+            "home" => {
+                *cursor = 0;
+                *anchor = None;
+                return;
+            }
+            "end" => {
+                *cursor = length;
+                *anchor = None;
+                return;
+            }
+            _ => {}
+        }
+    }
+    let next = match key {
+        "left" => {
+            if control {
+                tool_prev_word(query, current)
+            } else {
+                tool_prev_boundary(query, current)
+            }
+        }
+        "right" => {
+            if control {
+                tool_next_word(query, current)
+            } else {
+                tool_next_boundary(query, current)
+            }
+        }
+        "home" => 0,
+        "end" => length,
+        _ => current,
+    };
+    if shift {
+        if anchor.is_none() {
+            *anchor = Some(current);
+        }
+        *cursor = next;
+    } else {
+        *cursor = next;
+        *anchor = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitAxis {
     Horizontal,
@@ -5352,6 +5495,10 @@ struct SearchPanelProps {
     rows: Rc<Vec<SearchListRow>>,
     history: Rc<Vec<String>>,
     query: String,
+    search_focus: gpui::FocusHandle,
+    cursor: usize,
+    anchor: Option<usize>,
+    focused: bool,
     scope: SearchScope,
     selected: usize,
     filter_label: Option<String>,
@@ -5381,6 +5528,10 @@ impl SearchPanelProps {
         Rc::ptr_eq(&self.rows, &other.rows)
             && Rc::ptr_eq(&self.history, &other.history)
             && self.query == other.query
+            && self.search_focus == other.search_focus
+            && self.cursor == other.cursor
+            && self.anchor == other.anchor
+            && self.focused == other.focused
             && self.scope == other.scope
             && self.selected == other.selected
             && self.filter_label == other.filter_label
@@ -6706,6 +6857,13 @@ struct ZPad {
     search_open: bool,
     search_scope: SearchScope,
     search_query: String,
+    /// Focus handle of the search text box, focused on Ctrl+F and click.
+    search_focus: gpui::FocusHandle,
+    /// Byte caret and optional selection anchor in `search_query`.
+    search_cursor: usize,
+    search_anchor: Option<usize>,
+    /// Tracks the search panel closing so focus can return to the document.
+    search_was_open: bool,
     search_case: bool,
     search_word: bool,
     search_regex: bool,
@@ -7225,6 +7383,10 @@ impl ZPad {
             search_open: false,
             search_scope: SearchScope::CurrentFile,
             search_query: String::new(),
+            search_focus: cx.focus_handle(),
+            search_cursor: 0,
+            search_anchor: None,
+            search_was_open: false,
             search_case: false,
             search_word: false,
             search_regex: false,
@@ -7871,6 +8033,62 @@ impl ZPad {
 
     fn active_editor(&self) -> Option<Entity<CodeEditor>> {
         self.active_tab().and_then(|tab| tab.editor.clone())
+    }
+
+    /// Returns the active document's selected text, used to pre-fill Ctrl+F.
+    fn active_selection_text(&self, cx: &App) -> Option<String> {
+        let tab = self.active_tab()?;
+        let doc_index = tab.doc;
+        if let Some(editor) = tab.editor.as_ref() {
+            let selection = editor
+                .read(cx)
+                .selections()
+                .into_iter()
+                .find(|selection| selection.anchor != selection.head)?;
+            let model = self.docs.get(doc_index)?.model()?;
+            let rope = model.read(cx).buffer().rope().clone();
+            let start = rope.point_utf16_to_offset(selection.start());
+            let end = rope.point_utf16_to_offset(selection.end());
+            let start = start.min(rope.len());
+            let end = end.min(rope.len()).max(start);
+            if start >= end {
+                return None;
+            }
+            return Some(rope.slice(start..end).to_string());
+        }
+        if let Some(qem) = self.docs.get(doc_index).and_then(|doc| doc.qem()) {
+            return qem.borrow().selected_text();
+        }
+        if let Some(large) = self.docs.get(doc_index).and_then(|doc| doc.large()) {
+            return large.selected_text(512);
+        }
+        None
+    }
+
+    /// Puts keyboard focus back on the active editor/view after search closes.
+    fn focus_active_document(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let doc_index = tab.doc;
+        if let Some(editor) = tab.editor.clone() {
+            window.focus(&editor.focus_handle(cx), cx);
+            return;
+        }
+        if let Some(qem) = self.docs.get(doc_index).and_then(|doc| doc.qem()) {
+            let focus = qem.borrow().focus.clone();
+            window.focus(&focus, cx);
+            return;
+        }
+        if let Some(large) = self.docs.get(doc_index).and_then(|doc| doc.large()) {
+            let focus = large.focus.clone();
+            window.focus(&focus, cx);
+            return;
+        }
+        if let Some(hex) = self.docs.get(doc_index).and_then(|doc| doc.hex()) {
+            let focus = hex.focus.clone();
+            window.focus(&focus, cx);
+        }
     }
 
     /// One-based cursor position shown in the status bar for documents that
@@ -15338,9 +15556,25 @@ impl ZPad {
         false
     }
 
-    fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_scope = SearchScope::CurrentFile;
-        self.open_search_panel(cx);
+        // Start from the editor selection when it is a sensible single-line
+        // query; otherwise start empty so stale text from an earlier search
+        // cannot be appended to by accident.
+        let selected = self.active_selection_text(cx).and_then(|text| {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            (!text.is_empty() && !text.contains('\n') && text.len() <= 512).then_some(text)
+        });
+        self.search_query = selected.unwrap_or_default();
+        self.search_cursor = self.search_query.len();
+        self.search_anchor = (!self.search_query.is_empty()).then_some(0);
+        self.open_search_panel(window, cx);
+        self.search_input_changed(cx);
+    }
+
+    fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search_focus, cx);
+        cx.notify();
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
@@ -17887,17 +18121,16 @@ impl ZPad {
             CommandId::ToggleIndentGuides => self.toggle_indent_guides(cx),
             CommandId::InsertSnippet => self.open_snippets(cx),
             CommandId::FindOpenFiles => {
-                self.search_scope = SearchScope::CurrentFile;
-                self.open_search_panel(cx);
+                self.open_find(window, cx);
             }
             CommandId::SearchWorkspace => {
                 self.search_scope = SearchScope::Workspace;
-                self.open_search_panel(cx);
+                self.open_search_panel(window, cx);
             }
             CommandId::SearchReplace => {
                 if self.search_query.is_empty() {
                     self.search_scope = SearchScope::CurrentFile;
-                    self.open_search_panel(cx);
+                    self.open_search_panel(window, cx);
                     self.status = "Type a query, then choose Replace…".into();
                 } else if matches!(
                     self.search_scope,
@@ -17910,9 +18143,11 @@ impl ZPad {
             }
             CommandId::SearchHistory => {
                 self.search_query.clear();
+                self.search_cursor = 0;
+                self.search_anchor = None;
                 self.reset_search_results();
                 self.status.clear();
-                self.open_search_panel(cx);
+                self.open_search_panel(window, cx);
             }
             CommandId::GoToLine => {
                 self.begin_prompt(PromptKind::GotoLine, String::new(), cx);
@@ -20343,7 +20578,7 @@ impl ZPad {
             editor.reveal_position_in_center(first, cx);
         });
         window.focus(&editor.focus_handle(cx), cx);
-        self.close_search_panel(cx);
+        self.close_search_panel(window, cx);
         self.status = format!("Selected {count} matches");
         cx.notify();
     }
@@ -22029,8 +22264,7 @@ impl ZPad {
         if primary {
             match key.key.as_str() {
                 "f" => {
-                    self.search_scope = SearchScope::CurrentFile;
-                    self.open_search_panel(cx);
+                    self.open_find(window, cx);
                     return true;
                 }
                 "c" => {
@@ -23955,8 +24189,7 @@ impl ZPad {
             "z" => self.hex_undo(doc_index, cx),
             "y" => self.hex_redo(doc_index, cx),
             "f" if !key.modifiers.shift => {
-                self.search_scope = SearchScope::CurrentFile;
-                self.open_search_panel(cx);
+                self.open_find(window, cx);
             }
             "g" if !key.modifiers.shift => {
                 self.begin_prompt(PromptKind::HexGoto, String::new(), cx)
@@ -26097,18 +26330,23 @@ impl ZPad {
         }
     }
 
-    fn open_search_panel(&mut self, cx: &mut Context<Self>) {
+    fn open_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = false;
         self.show_tools = false;
         self.context_menu = None;
         self.close_large_find(cx);
         self.search_open = true;
+        // Select an existing query so typing or pasting replaces it.
+        self.search_cursor = clamp_tool_cursor(&self.search_query, self.search_query.len());
+        self.search_anchor = (!self.search_query.is_empty()).then_some(0);
+        window.focus(&self.search_focus, cx);
         cx.notify();
     }
 
-    fn close_search_panel(&mut self, cx: &mut Context<Self>) {
+    fn close_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
         self.search_live_generation = self.search_live_generation.wrapping_add(1);
+        self.focus_active_document(window, cx);
         cx.notify();
     }
 
@@ -26403,6 +26641,8 @@ impl ZPad {
 
     fn use_search_history(&mut self, query: String, cx: &mut Context<Self>) {
         self.search_query = query;
+        self.search_cursor = self.search_query.len();
+        self.search_anchor = None;
         self.search_input_changed(cx);
         self.run_search(cx);
     }
@@ -27392,27 +27632,115 @@ impl ZPad {
         if !self.search_open {
             return false;
         }
+        let primary = key.modifiers.control || key.modifiers.platform;
+        let shift = key.modifiers.shift;
+        let alt = key.modifiers.alt;
         match key.key.as_str() {
             "escape" => {
                 self.stop_search();
                 self.search_busy = false;
-                self.close_search_panel(cx);
+                self.close_search_panel(window, cx);
                 return true;
             }
-            "enter" if key.modifiers.alt => {
+            "enter" if alt => {
                 self.select_all_search_matches(window, cx);
                 return true;
             }
-            "enter" if key.modifiers.control || key.modifiers.platform => {
-                self.search_query.push('\n');
-                self.search_input_changed(cx);
+            "enter" if primary => {
+                if search_query_insert(
+                    &mut self.search_query,
+                    &mut self.search_cursor,
+                    &mut self.search_anchor,
+                    "\n",
+                ) {
+                    self.search_input_changed(cx);
+                } else {
+                    cx.notify();
+                }
                 return true;
             }
-            "v" if key.modifiers.control || key.modifiers.platform => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                    self.search_query.push_str(&text);
+            "a" if primary && !alt => {
+                self.search_cursor = self.search_query.len();
+                self.search_anchor = (!self.search_query.is_empty()).then_some(0);
+                cx.notify();
+                return true;
+            }
+            "c" if primary && !alt => {
+                if let Some((start, end)) = search_query_selection(
+                    &self.search_query,
+                    self.search_cursor,
+                    self.search_anchor,
+                ) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.search_query[start..end].to_string(),
+                    ));
+                }
+                return true;
+            }
+            "x" if primary && !alt => {
+                if let Some((start, end)) = search_query_selection(
+                    &self.search_query,
+                    self.search_cursor,
+                    self.search_anchor,
+                ) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.search_query[start..end].to_string(),
+                    ));
+                    search_query_backspace(
+                        &mut self.search_query,
+                        &mut self.search_cursor,
+                        &mut self.search_anchor,
+                    );
                     self.search_input_changed(cx);
+                }
+                return true;
+            }
+            "v" if primary && !alt => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && search_query_insert(
+                        &mut self.search_query,
+                        &mut self.search_cursor,
+                        &mut self.search_anchor,
+                        &text,
+                    )
+                {
+                    self.search_input_changed(cx);
+                }
+                return true;
+            }
+            "left" | "right" | "home" | "end" => {
+                search_query_move_cursor(
+                    &self.search_query,
+                    &mut self.search_cursor,
+                    &mut self.search_anchor,
+                    &key.key,
+                    shift,
+                    primary,
+                );
+                cx.notify();
+                return true;
+            }
+            "backspace" => {
+                if search_query_backspace(
+                    &mut self.search_query,
+                    &mut self.search_cursor,
+                    &mut self.search_anchor,
+                ) {
+                    self.search_input_changed(cx);
+                } else {
+                    cx.notify();
+                }
+                return true;
+            }
+            "delete" => {
+                if search_query_delete_forward(
+                    &mut self.search_query,
+                    &mut self.search_cursor,
+                    &mut self.search_anchor,
+                ) {
+                    self.search_input_changed(cx);
+                } else {
+                    cx.notify();
                 }
                 return true;
             }
@@ -27463,20 +27791,20 @@ impl ZPad {
                 }
                 return true;
             }
-            "backspace" => {
-                self.search_query.pop();
-                self.search_input_changed(cx);
-                return true;
-            }
             _ => {}
         }
-        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+        if primary || alt {
             return true;
         }
         if let Some(text) = &key.key_char
             && !text.chars().any(|ch| ch.is_control())
+            && search_query_insert(
+                &mut self.search_query,
+                &mut self.search_cursor,
+                &mut self.search_anchor,
+                text,
+            )
         {
-            self.search_query.push_str(text);
             self.search_input_changed(cx);
         }
         true
@@ -27544,6 +27872,12 @@ impl ZPad {
                 hex.scroll
                     .scroll_to_item(hex.cursor / 16, ScrollStrategy::Center);
             }
+            let focus = self.docs[doc_index]
+                .hex()
+                .map(|hex| hex.focus.clone());
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
             self.search_open = false;
             self.status = format!("Offset 0x{start:X}");
             cx.notify();
@@ -27552,7 +27886,9 @@ impl ZPad {
         if let Some(large) = self.docs[doc_index].large() {
             let line = u64::try_from(line).unwrap_or(u64::MAX);
             large.scroll_to_line(line);
+            let focus = large.focus.clone();
             self.tabs[tab_index].large_search_line = Some(line);
+            window.focus(&focus, cx);
             self.search_open = false;
             Self::schedule_large_repaint(cx);
             cx.notify();
@@ -27578,6 +27914,7 @@ impl ZPad {
                 cx,
             );
         });
+        window.focus(&editor.focus_handle(cx), cx);
         self.search_open = false;
         cx.notify();
     }
@@ -29451,6 +29788,23 @@ impl Render for ZPad {
         if self.show_settings {
             self.ensure_effective_settings(cx);
         }
+        // Closing the search panel from any path returns keyboard focus to
+        // the active document instead of leaving focus on a removed input.
+        if self.search_was_open && !self.search_open {
+            if window
+                .focused(cx)
+                .is_none_or(|handle| handle == self.search_focus)
+            {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.focus_active_document(window, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+        self.search_was_open = self.search_open;
         let t = self.theme.clone();
         let title_key = {
             use std::hash::{Hash as _, Hasher as _};
@@ -30046,6 +30400,10 @@ impl Render for ZPad {
                     rows,
                     history,
                     query: self.search_query.clone(),
+                    search_focus: self.search_focus.clone(),
+                    cursor: self.search_cursor,
+                    anchor: self.search_anchor,
+                    focused: self.search_focus.is_focused(window),
                     scope: self.search_scope,
                     selected: self.search_sel,
                     filter_label,
@@ -34888,10 +35246,102 @@ fn clip_preview(line: &str, column: usize) -> String {
     out
 }
 
+/// Renders the search query with selection highlight and a text caret. Long
+/// queries are windowed so the caret stays visible instead of clipping off.
+fn search_input_content(
+    query: &str,
+    cursor: usize,
+    anchor: Option<usize>,
+    focused: bool,
+    text: u32,
+    muted: u32,
+    accent: u32,
+) -> AnyElement {
+    let cursor = clamp_tool_cursor(query, cursor);
+    let selection = search_query_selection(query, cursor, anchor);
+    if query.is_empty() {
+        let mut row = div().flex().items_center();
+        if focused {
+            row = row.child(tool_cursor_bar(text));
+        }
+        return row
+            .child(div().text_color(rgba(muted)).child("Search…"))
+            .into_any_element();
+    }
+    const MAX_VISIBLE_BYTES: usize = 180;
+    let (mut start, mut end) = (0usize, query.len());
+    if query.len() > MAX_VISIBLE_BYTES {
+        start = cursor.saturating_sub(MAX_VISIBLE_BYTES);
+        while start > 0 && !query.is_char_boundary(start) {
+            start -= 1;
+        }
+        end = (start + MAX_VISIBLE_BYTES).min(query.len());
+        while end < query.len() && !query.is_char_boundary(end) {
+            end += 1;
+        }
+    }
+    let mut bounds = vec![start, end];
+    if cursor >= start && cursor <= end {
+        bounds.push(cursor);
+    }
+    if let Some((sel_start, sel_end)) = selection {
+        let sel_start = sel_start.clamp(start, end);
+        let sel_end = sel_end.clamp(start, end);
+        if sel_start < sel_end {
+            bounds.push(sel_start);
+            bounds.push(sel_end);
+        }
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(1.))
+        .overflow_hidden()
+        .whitespace_nowrap();
+    if start > 0 {
+        row = row.child(div().text_color(rgba(muted)).child("…"));
+    }
+    for pair in bounds.windows(2) {
+        let (segment_start, segment_end) = (pair[0], pair[1]);
+        if segment_start >= segment_end {
+            continue;
+        }
+        if focused && cursor == segment_start {
+            row = row.child(tool_cursor_bar(text));
+        }
+        let selected = selection.is_some_and(|(sel_start, sel_end)| {
+            segment_start >= sel_start && segment_end <= sel_end
+        });
+        let mut segment = div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .child(query[segment_start..segment_end].replace('\n', "↵"));
+        if selected {
+            segment = segment.bg(rgba(accent)).text_color(gpui::white());
+        } else {
+            segment = segment.text_color(rgba(text));
+        }
+        row = row.child(segment);
+    }
+    if focused && cursor == end {
+        row = row.child(tool_cursor_bar(text));
+    }
+    if end < query.len() {
+        row = row.child(div().text_color(rgba(muted)).child("…"));
+    }
+    row.into_any_element()
+}
+
 fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl IntoElement {
     let rows = props.rows.clone();
     let history = props.history.clone();
     let query = props.query.as_str();
+    let cursor = props.cursor;
+    let anchor = props.anchor;
+    let focused = props.focused;
+    let search_focus = props.search_focus.clone();
     let scope = props.scope;
     let selected = props.selected;
     let filter_label = props.filter_label.as_deref();
@@ -35180,9 +35630,11 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
     let mark_view = view.clone();
     let find_all_view = view.clone();
     let cancel_view = view.clone();
+    let input_view = view.clone();
     div()
         .absolute()
         .inset(px(0.))
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -35221,11 +35673,11 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
                                 .text_size(px(11.))
                                 .text_color(rgba(muted))
                                 .hover(move |style| style.bg(rgba(hover)))
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let _ = close_view.update(cx, |this, cx| {
                                         this.stop_search();
                                         this.search_busy = false;
-                                        this.close_search_panel(cx);
+                                        this.close_search_panel(window, cx);
                                     });
                                 })
                                 .child("Close"),
@@ -35233,19 +35685,27 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
                 )
                 .child(
                     div()
+                        .id("search-input")
                         .h(px(32.))
                         .px(px(10.))
                         .flex()
                         .items_center()
                         .rounded(px(6.))
                         .bg(rgba(border))
+                        .border(px(1.))
+                        .border_color(rgba(if focused { accent } else { border }))
                         .text_size(px(12.))
-                        .text_color(rgba(if query.is_empty() { muted } else { text }))
-                        .child(if query.is_empty() {
-                            "Search…".to_string()
-                        } else {
-                            query.replace('\n', "↵")
-                        }),
+                        .overflow_hidden()
+                        .cursor_text()
+                        .track_focus(&search_focus)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = input_view.update(cx, |this, cx| {
+                                this.focus_search_input(window, cx);
+                            });
+                        })
+                        .child(search_input_content(
+                            query, cursor, anchor, focused, text, muted, accent,
+                        )),
                 )
                 .when_some(filter_label, |el, label| {
                     el.child(
@@ -45256,8 +45716,13 @@ fn main() {
                     && event.keystroke.key == "f"
                     && keys.update(cx, |this, cx| {
                         // One panel serves text, large, Qem and hex documents.
-                        this.search_scope = SearchScope::CurrentFile;
-                        this.open_search_panel(cx);
+                        if this.search_open && this.search_scope == SearchScope::CurrentFile {
+                            this.search_cursor = this.search_query.len();
+                            this.search_anchor = (!this.search_query.is_empty()).then_some(0);
+                            this.focus_search_input(window, cx);
+                        } else {
+                            this.open_find(window, cx);
+                        }
                         true
                     })
                 {
@@ -45271,7 +45736,7 @@ fn main() {
                     && keys.update(cx, |this, cx| {
                         this.search_scope = SearchScope::CurrentFile;
                         if this.search_query.is_empty() {
-                            this.open_search_panel(cx);
+                            this.open_search_panel(window, cx);
                         } else {
                             this.begin_prompt(PromptKind::SearchReplace, String::new(), cx);
                         }
@@ -45327,7 +45792,7 @@ fn main() {
                     && keys.update(cx, |this, cx| {
                         if this.shortcut_matches(CommandId::FindOpenFiles, &event.keystroke) {
                             this.search_scope = SearchScope::OpenFiles;
-                            this.open_search_panel(cx);
+                            this.open_search_panel(window, cx);
                             true
                         } else {
                             false
@@ -48245,5 +48710,100 @@ mod tests {
         b.insert(PathBuf::from("/tmp/b.txt"));
         b.insert(PathBuf::from("/tmp/a.txt"));
         assert_eq!(workspace_view_key(&a, None), workspace_view_key(&b, None));
+    }
+
+    #[test]
+    fn search_query_editing_handles_selection_and_utf8() {
+        let mut query = "stale query".to_string();
+        let mut cursor = query.len();
+        let mut anchor = Some(0);
+        assert_eq!(
+            search_query_selection(&query, cursor, anchor),
+            Some((0, query.len()))
+        );
+
+        // Typing or pasting over a selected query replaces it completely.
+        assert!(search_query_insert(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            "bar"
+        ));
+        assert_eq!(query, "bar");
+        assert_eq!(cursor, 3);
+        assert_eq!(anchor, None);
+
+        // Move, insert in the middle, delete forward and backspace.
+        search_query_move_cursor(&query, &mut cursor, &mut anchor, "left", false, false);
+        search_query_move_cursor(&query, &mut cursor, &mut anchor, "home", false, false);
+        search_query_move_cursor(&query, &mut cursor, &mut anchor, "right", false, false);
+        assert_eq!(cursor, 1);
+        assert!(search_query_insert(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            "o"
+        ));
+        assert_eq!(query, "boar");
+        assert!(search_query_delete_forward(
+            &mut query,
+            &mut cursor,
+            &mut anchor
+        ));
+        assert_eq!(query, "bor");
+        assert!(search_query_backspace(&mut query, &mut cursor, &mut anchor));
+        assert_eq!(query, "br");
+
+        // Shift-selection and replacement.
+        let mut query = "bar".to_string();
+        let mut cursor = 3;
+        let mut anchor = None;
+        search_query_move_cursor(&query, &mut cursor, &mut anchor, "left", true, false);
+        assert_eq!(search_query_selection(&query, cursor, anchor), Some((2, 3)));
+        assert!(search_query_insert(&mut query, &mut cursor, &mut anchor, "t"));
+        assert_eq!(query, "bat");
+        assert_eq!(cursor, 3);
+        assert_eq!(anchor, None);
+
+        // UTF-8 boundary editing and newline normalization.
+        let mut query = "a中b".to_string();
+        let mut cursor = 4;
+        let mut anchor = None;
+        assert!(search_query_backspace(&mut query, &mut cursor, &mut anchor));
+        assert_eq!(query, "ab");
+        assert_eq!(cursor, 1);
+        assert!(search_query_insert(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            "x\r\ny"
+        ));
+        assert_eq!(query, "ax\nyb");
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn search_query_ctrl_a_selects_all_and_arrows_collapse_selection() {
+        let query = "alpha beta";
+        let mut cursor = 3;
+        let mut anchor = Some(8);
+        assert_eq!(
+            search_query_selection(query, cursor, anchor),
+            Some((3, 8))
+        );
+        search_query_move_cursor(query, &mut cursor, &mut anchor, "left", false, false);
+        assert_eq!((cursor, anchor), (3, None));
+        cursor = 3;
+        anchor = Some(8);
+        search_query_move_cursor(query, &mut cursor, &mut anchor, "right", false, false);
+        assert_eq!((cursor, anchor), (8, None));
+        cursor = 10;
+        anchor = Some(0);
+        search_query_move_cursor(query, &mut cursor, &mut anchor, "home", false, false);
+        assert_eq!((cursor, anchor), (0, None));
+        cursor = 10;
+        anchor = None;
+        search_query_move_cursor(query, &mut cursor, &mut anchor, "left", false, true);
+        assert_eq!(cursor, 6);
     }
 }

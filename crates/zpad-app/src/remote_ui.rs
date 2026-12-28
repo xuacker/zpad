@@ -1025,7 +1025,8 @@ impl ZPad {
         self.quick_open = false;
         self.workspace_symbol_open = false;
         self.show_tools = false;
-        self.close_search_panel(cx);
+        self.search_open = false;
+        self.search_live_generation = self.search_live_generation.wrapping_add(1);
         self.dialog = None;
         match self.remote.overlay.as_mut() {
             Some(RemoteOverlay::Hosts(hosts)) => {
