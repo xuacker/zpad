@@ -671,8 +671,8 @@ fn hosts_rows(hosts: &[RemoteHostConfig], query: &str) -> Vec<HostsRow> {
 }
 
 impl ZPad {
-    fn remote_palette(&self) -> &'static Theme {
-        self.palette()
+    fn remote_palette(&self) -> Theme {
+        self.palette().clone()
     }
 
     pub(crate) fn open_remote_workspace(

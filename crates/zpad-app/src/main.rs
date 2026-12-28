@@ -6587,6 +6587,8 @@ struct ZPad {
     startup_queue: Vec<(u64, PathBuf, bool, bool)>,
     open_limiter: OpenLimiter,
     settings: Settings,
+    /// Resolved palette with the current acrylic background tint applied.
+    theme: Theme,
     data_dir: PathBuf,
     /// Serializes settings/session/draft/autosave writes on a worker thread.
     persist: Arc<Persist>,
@@ -6784,6 +6786,10 @@ struct ZPad {
     code_outline_request_gen: u64,
     pending_focus_tab: Option<usize>,
     external_drop_hover: bool,
+    /// True while the Settings background-tint slider is being dragged.
+    background_tint_dragging: bool,
+    /// Last laid-out slider bounds, in window coordinates, for hit mapping.
+    background_tint_slider_bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
     show_diff: bool,
     diff: Option<Entity<DiffEditor>>,
     diff_a: Option<DiffSource>,
@@ -6948,6 +6954,8 @@ impl ZPad {
     ) -> Self {
         navigation.set_show_hidden(settings.show_hidden);
         let dark = zpad_theme::resolve(&settings.theme, true).dark;
+        let theme = zpad_theme::resolve(&settings.theme, dark)
+            .with_background_tint_opacity(settings.background_tint_opacity);
         // Qem's mmap snapshot files can be as large as the source; keep them
         // in ZPad's cache instead of beside the user's document. Qem accepts
         // an absolute scratch directory through QEM_TMP_DIR.
@@ -7097,6 +7105,7 @@ impl ZPad {
             startup_queue: Vec::new(),
             open_limiter: OpenLimiter::new(3),
             settings,
+            theme,
             data_dir,
             persist,
             dark,
@@ -7293,6 +7302,8 @@ impl ZPad {
             code_outline_request_gen: 0,
             pending_focus_tab: None,
             external_drop_hover: false,
+            background_tint_dragging: false,
+            background_tint_slider_bounds: Rc::new(RefCell::new(None)),
             show_diff: false,
             diff: None,
             diff_a: None,
@@ -7466,8 +7477,8 @@ impl ZPad {
         this
     }
 
-    fn palette(&self) -> &'static Theme {
-        zpad_theme::resolve(&self.settings.theme, self.dark)
+    fn palette(&self) -> &Theme {
+        &self.theme
     }
 
     /// Coalesces edit-driven shell work into one idle pipeline: after 120ms
@@ -14298,14 +14309,62 @@ impl ZPad {
     }
 
     fn apply_theme(&mut self, id: &str, cx: &mut Context<Self>) {
-        let theme = zpad_theme::resolve(id, self.dark);
-        self.dark = theme.dark;
+        let base = zpad_theme::resolve(id, self.dark);
+        self.dark = base.dark;
+        let theme = base.with_background_tint_opacity(self.settings.background_tint_opacity);
         self.mermaid_cache.borrow_mut().clear();
         self.settings.theme = id.to_string();
         self.persist.settings(&self.settings);
-        define_monaco_theme(cx, theme);
-        gpui_monaco::set_theme(cx, &theme.id);
+        self.theme = theme;
+        define_monaco_theme(cx, &self.theme);
+        gpui_monaco::set_theme(cx, &self.theme.id);
         cx.notify();
+    }
+
+    /// Updates the acrylic background tint live while the Settings slider is
+    /// dragged. Only appearance state changes; the editor theme is redefined
+    /// with the new background alpha so Monaco chrome follows the shell.
+    fn set_background_tint_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 100.0)
+        } else {
+            settings::DEFAULT_BACKGROUND_TINT_OPACITY
+        };
+        if (self.settings.background_tint_opacity - opacity).abs() < 0.05 {
+            return;
+        }
+        self.settings.background_tint_opacity = opacity;
+        let theme = zpad_theme::resolve(&self.settings.theme, self.dark)
+            .with_background_tint_opacity(opacity);
+        self.theme = theme;
+        define_monaco_theme(cx, &self.theme);
+        gpui_monaco::set_theme(cx, &self.theme.id);
+        cx.notify();
+    }
+
+    fn set_background_tint_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self
+            .background_tint_slider_bounds
+            .borrow()
+            .as_ref()
+            .copied()
+        else {
+            return;
+        };
+        let width = f32::from(bounds.size.width);
+        if width <= 0.0 {
+            return;
+        }
+        let fraction = ((f32::from(x) - f32::from(bounds.left())) / width).clamp(0.0, 1.0);
+        self.set_background_tint_opacity((fraction * 100.0).round(), cx);
+    }
+
+    fn finish_background_tint_drag(&mut self, cx: &mut Context<Self>) {
+        if self.background_tint_dragging {
+            self.background_tint_dragging = false;
+            self.persist.settings(&self.settings);
+            cx.notify();
+        }
     }
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
@@ -28879,7 +28938,8 @@ impl ZPad {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(tab) = self.tabs.get(tab_index) else {
-            return empty_state(t.accent, t.muted, t.surface_hover, cx).into_any_element();
+            return empty_state(t.accent, t.muted, t.surface_hover, t.background, cx)
+                .into_any_element();
         };
         let doc_index = tab.doc;
         let preview = tab.preview;
@@ -29027,7 +29087,8 @@ impl ZPad {
                 let content = if let Some(index) = active {
                     self.tab_content(index, t, window, cx)
                 } else {
-                    empty_state(t.accent, t.muted, t.surface_hover, cx).into_any_element()
+                    empty_state(t.accent, t.muted, t.surface_hover, t.background, cx)
+                        .into_any_element()
                 };
                 node = node.child(
                     div()
@@ -29390,7 +29451,7 @@ impl Render for ZPad {
         if self.show_settings {
             self.ensure_effective_settings(cx);
         }
-        let t = self.palette();
+        let t = self.theme.clone();
         let title_key = {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -29572,7 +29633,7 @@ impl Render for ZPad {
         let pane_area = self.render_layout_node(
             &layout,
             &pane_tabs,
-            t,
+            &t,
             distraction_free,
             show_pane_close,
             window,
@@ -30139,6 +30200,40 @@ impl Render for ZPad {
                                 }
                             },
                         );
+                        // The Settings overlay occludes the root hitbox, so
+                        // drags of the tint slider are followed at window level.
+                        let tint_move_view = zoom_view.clone();
+                        window.on_mouse_event(
+                            move |event: &gpui::MouseMoveEvent, phase, _window, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _ = tint_move_view.update(cx, |this, cx| {
+                                    if !this.background_tint_dragging {
+                                        return;
+                                    }
+                                    if this.show_settings
+                                        && event.pressed_button == Some(MouseButton::Left)
+                                    {
+                                        this.set_background_tint_from_x(event.position.x, cx);
+                                    } else {
+                                        this.finish_background_tint_drag(cx);
+                                    }
+                                });
+                            },
+                        );
+                        let tint_up_view = zoom_view.clone();
+                        window.on_mouse_event(
+                            move |event: &gpui::MouseUpEvent, phase, _window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                {
+                                    let _ = tint_up_view.update(cx, |this, cx| {
+                                        this.finish_background_tint_drag(cx);
+                                    });
+                                }
+                            },
+                        );
                     },
                 )
                 .absolute()
@@ -30173,10 +30268,12 @@ impl Render for ZPad {
                     cx.notify();
                 }
             }))
+            // The window itself is transparent so the compositor blur/tint
+            // shows through; every shell surface paints its own acrylic tint.
             .bg(rgba(if self.external_drop_hover {
                 t.surface_hover
             } else {
-                t.background
+                0x00000000
             }))
             .text_color(rgba(t.text))
             .font_family(DEFAULT_UI_FONT)
@@ -30204,6 +30301,7 @@ impl Render for ZPad {
                                 .w(px(5.))
                                 .h_full()
                                 .flex_shrink_0()
+                                .bg(rgba(t.background))
                                 .cursor_col_resize()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -30328,6 +30426,7 @@ impl Render for ZPad {
                     t.accent,
                     t.text,
                     settings_max_height,
+                    self.background_tint_slider_bounds.clone(),
                     cx,
                 ))
             })
@@ -31735,7 +31834,13 @@ fn sidebar_tab_button(
         .child(label)
 }
 
-fn empty_state(accent: u32, muted: u32, hover: u32, cx: &mut Context<ZPad>) -> impl IntoElement {
+fn empty_state(
+    accent: u32,
+    muted: u32,
+    hover: u32,
+    background: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
     div()
         .flex_1()
         .flex()
@@ -31743,6 +31848,7 @@ fn empty_state(accent: u32, muted: u32, hover: u32, cx: &mut Context<ZPad>) -> i
         .items_center()
         .justify_center()
         .gap(px(12.))
+        .bg(rgba(background))
         .child(div().text_size(px(30.)).child("ZPad"))
         .child(
             div()
@@ -31794,6 +31900,78 @@ fn empty_state(accent: u32, muted: u32, hover: u32, cx: &mut Context<ZPad>) -> i
                         .on_click(cx.listener(|this, _, window, cx| this.new_file(window, cx)))
                         .child("New File"),
                 ),
+        )
+}
+
+/// Stepless 0–100% slider for the acrylic background tint. The canvas paints
+/// the track/fill/thumb and records its window-space bounds; the root view
+/// forwards drag motion so the drag keeps tracking outside the slider.
+fn background_tint_slider(
+    settings: &Settings,
+    accent: u32,
+    border: u32,
+    bounds_cell: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let opacity = settings.background_tint_opacity.clamp(0.0, 100.0);
+    let bounds_ref = bounds_cell.clone();
+    div()
+        .id("background-tint-slider")
+        .relative()
+        .w_full()
+        .h(px(24.))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                this.background_tint_dragging = true;
+                this.set_background_tint_from_x(event.position.x, cx);
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _window, _cx| {
+                    *bounds_ref.borrow_mut() = Some(bounds);
+                },
+                move |bounds, _, window, _| {
+                    let left = f32::from(bounds.left()) + 7.0;
+                    let width = (f32::from(bounds.size.width) - 14.0).max(1.0);
+                    let height = f32::from(bounds.size.height);
+                    let track_top = f32::from(bounds.top()) + (height - 4.0) / 2.0;
+                    let track = gpui::Bounds::new(
+                        point(px(left), px(track_top)),
+                        gpui::size(px(width), px(4.0)),
+                    );
+                    window.paint_quad(
+                        gpui::fill(track, rgba((border & 0xFFFF_FF00) | 0x66))
+                            .corner_radii(gpui::Corners::all(px(2.))),
+                    );
+                    let filled = width * opacity / 100.0;
+                    if filled > 0.0 {
+                        let filled_bounds = gpui::Bounds::new(
+                            point(px(left), px(track_top)),
+                            gpui::size(px(filled), px(4.0)),
+                        );
+                        window.paint_quad(
+                            gpui::fill(filled_bounds, rgba(accent))
+                                .corner_radii(gpui::Corners::all(px(2.))),
+                        );
+                    }
+                    let thumb = 12.0;
+                    let thumb_left = left + filled - thumb / 2.0;
+                    let thumb_top = f32::from(bounds.top()) + (height - thumb) / 2.0;
+                    let thumb_bounds = gpui::Bounds::new(
+                        point(px(thumb_left), px(thumb_top)),
+                        gpui::size(px(thumb), px(thumb)),
+                    );
+                    window.paint_quad(
+                        gpui::fill(thumb_bounds, rgba(accent))
+                            .corner_radii(gpui::Corners::all(px(thumb / 2.0))),
+                    );
+                },
+            )
+            .absolute()
+            .inset(px(0.)),
         )
 }
 
@@ -42231,6 +42409,7 @@ fn settings_overlay(
     accent: u32,
     text: u32,
     max_height: f32,
+    slider_bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
     cx: &mut Context<ZPad>,
 ) -> impl IntoElement {
     let large_file_view_mb = settings.large_file_view_mb;
@@ -42258,7 +42437,8 @@ fn settings_overlay(
         || line_height_visible
         || weight_visible
         || ligatures_visible;
-    let theme_visible = m("theme color colours dark light appearance");
+    let theme_visible = m("theme color colours dark light appearance acrylic glass");
+    let tint_visible = m("background tint opacity transparency acrylic glass blur frosted");
     let soft_wrap_visible = m("soft wrap wrapping");
     let auto_save_visible = m("auto save autosave idle interval");
     let history_visible =
@@ -42367,6 +42547,7 @@ fn settings_overlay(
     let no_results = filtering
         && !(font_section
             || theme_visible
+            || tint_visible
             || soft_wrap_visible
             || auto_save_visible
             || history_visible
@@ -42608,6 +42789,47 @@ fn settings_overlay(
                     div().when(!theme_visible, |el| el.hidden()).child(theme_picker(
                         settings, surface, border, muted, accent, text, cx,
                     )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .when(!tint_visible, |el| el.hidden())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(muted))
+                                        .child("Background tint opacity"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(text))
+                                        .child(format!(
+                                            "{:.0}%",
+                                            settings.background_tint_opacity.clamp(0.0, 100.0)
+                                        )),
+                                ),
+                        )
+                        .child(background_tint_slider(
+                            settings,
+                            accent,
+                            border,
+                            slider_bounds,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Acrylic frosted glass. 0% is the clearest glass, 100% is fully opaque."),
+                        ),
                 )
                 .child(
                     div()
@@ -44759,8 +44981,9 @@ fn main() {
             elapsed_ms = START.elapsed().as_secs_f64() * 1000.0,
             "startup language registry ready"
         );
-        let active = zpad_theme::resolve(&settings.theme, dark);
-        define_monaco_theme(cx, active);
+        let active = zpad_theme::resolve(&settings.theme, dark)
+            .with_background_tint_opacity(settings.background_tint_opacity);
+        define_monaco_theme(cx, &active);
         gpui_monaco::set_theme(cx, &active.id);
         startup_phase("theme");
 
@@ -44774,6 +44997,10 @@ fn main() {
                 px(settings::MIN_WINDOW_WIDTH),
                 px(settings::MIN_WINDOW_HEIGHT),
             )),
+            // Acrylic frosted glass: keep the surface translucent and ask the
+            // compositor for backdrop blur (org_kde_kwin_blur on Wayland;
+            // ARGB transparency for compositing X11 window managers).
+            window_background: gpui::WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         let snippet_completions = completion::SnippetCompletionStore::default();

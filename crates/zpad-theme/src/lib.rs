@@ -209,6 +209,51 @@ impl Theme {
         }
     }
 
+    /// Returns a copy of the palette with the acrylic background tint applied
+    /// at `opacity_percent` (0 = clearest glass, 100 = fully opaque).
+    ///
+    /// The slider maps into the same 35%..100% tint range Notepads' acrylic
+    /// brush uses: even at 0% a minimum tint keeps frosted surfaces legible
+    /// over bright wallpapers. Only background surfaces and state overlays
+    /// change alpha; foreground, accent and syntax colours stay opaque. The
+    /// hover/pressed/current-line overlays and border use fixed translucent
+    /// alphas that composite to the original opaque colours at 100%.
+    pub fn with_background_tint_opacity(&self, opacity_percent: f32) -> Theme {
+        const MIN_TINT: f32 = 0.35;
+        let slider = if opacity_percent.is_finite() {
+            (opacity_percent / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.75
+        };
+        // At 100% keep the classic opaque theme byte-for-byte.
+        if slider >= 1.0 {
+            return self.clone();
+        }
+        let opacity = MIN_TINT + (1.0 - MIN_TINT) * slider;
+        let mut theme = self.clone();
+        let background_alpha = |color: u32| with_alpha(color, opacity);
+        theme.background = background_alpha(self.background);
+        theme.surface = background_alpha(self.surface);
+        theme.sidebar = background_alpha(self.sidebar);
+        theme.tab_bar = background_alpha(self.tab_bar);
+        theme.active_tab = background_alpha(self.active_tab);
+
+        // A hairline glass edge stays visible even on the clearest setting,
+        // and reaches the solid theme border at 100%.
+        theme.border = with_alpha(self.border, 0.35 + 0.65 * opacity);
+
+        // State fills are overlays: at 100% they blend over the panel surface
+        // to the exact colours the opaque themes used.
+        let hover_rgb = mix(self.surface, self.text, 0.07 / 0.35);
+        theme.surface_hover = with_alpha(hover_rgb, 0.35);
+        let pressed_rgb = mix(self.surface, self.text, 0.14 / 0.45);
+        theme.surface_pressed = with_alpha(pressed_rgb, 0.45);
+        let active_line_t = if self.dark { 0.045 } else { 0.03 };
+        let active_line_rgb = mix(self.background, self.text, active_line_t / 0.30);
+        theme.active_line = with_alpha(active_line_rgb, 0.30);
+        theme
+    }
+
     /// Builds the VS Code theme JSON gpui-monaco consumes.
     ///
     /// The rules are TextMate scopes in Monaco style: a selector matches itself
@@ -642,6 +687,22 @@ impl Theme {
         };
         put("editor.background", format!("#{}", hex(self.background)));
         put("editor.foreground", format!("#{}", hex(self.text)));
+        // Chrome surfaces painted on top of the editor background inherit the
+        // same tint when opaque; making the gutter and minimap transparent
+        // avoids compositing a second translucent layer over the editor.
+        put("editorGutter.background", "#00000000".into());
+        put("minimap.background", "#00000000".into());
+        // Sticky-scroll headers must occlude lines scrolled underneath them,
+        // so they keep a (stacked) translucent surface tint instead of being
+        // fully transparent.
+        put(
+            "editorStickyScroll.background",
+            format!("#{}", hex(self.background)),
+        );
+        put(
+            "editorStickyScrollGutter.background",
+            format!("#{}", hex(self.background)),
+        );
         put(
             "editor.lineHighlightBackground",
             format!("#{}", hex(self.active_line)),
@@ -730,7 +791,7 @@ fn indent_guide_palette(dark: bool) -> [(u32, u32); 6] {
 fn default_light() -> Theme {
     let mut theme = base_theme(
         LIGHT,
-        "ZPad Light",
+        "ZPad Acrylic Light",
         false,
         0xFCFCFDFF,
         0xF5F7FAFF,
@@ -761,7 +822,7 @@ fn default_light() -> Theme {
 fn default_dark() -> Theme {
     let mut theme = base_theme(
         DARK,
-        "ZPad Dark",
+        "ZPad Acrylic Dark",
         true,
         0x161A22FF,
         0x1C212BFF,
@@ -1060,6 +1121,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn acrylic_tint_scales_background_alpha_only() {
+        let base = lookup("dark").unwrap();
+        let clear = base.with_background_tint_opacity(0.0);
+        assert_eq!(
+            clear.background & 0xFF,
+            with_alpha(base.background, 0.35) & 0xFF
+        );
+        assert_eq!(clear.surface & 0xFF, with_alpha(base.surface, 0.35) & 0xFF);
+        assert_eq!(
+            clear.border & 0xFF,
+            with_alpha(base.border, 0.35 + 0.65 * 0.35) & 0xFF
+        );
+        assert_eq!(clear.text, base.text);
+        assert_eq!(clear.accent, base.accent);
+        assert_eq!(clear.keyword, base.keyword);
+
+        let frosted = base.with_background_tint_opacity(75.0);
+        let frosted_alpha = 0.35 + 0.65 * 0.75;
+        assert_eq!(
+            frosted.background & 0xFF,
+            with_alpha(base.background, frosted_alpha) & 0xFF
+        );
+        assert_eq!(
+            frosted.surface & 0xFF,
+            with_alpha(base.surface, frosted_alpha) & 0xFF
+        );
+        assert_eq!(frosted.keyword, base.keyword);
+
+        let opaque = base.with_background_tint_opacity(100.0);
+        assert_eq!(opaque.background, base.background);
+        assert_eq!(opaque.surface, base.surface);
+        assert_eq!(opaque.border, base.border);
+        assert_eq!(opaque.surface_hover, base.surface_hover);
+        assert_eq!(opaque.active_line, base.active_line);
+
+        // Just below opaque, state fills are translucent overlays rather than
+        // solid slabs.
+        let near = base.with_background_tint_opacity(99.0);
+        assert_eq!(near.surface_hover & 0xFF, 0x59); // 35%
+        assert_eq!(near.active_line & 0xFF, 0x4D); // 30%
+        assert_eq!(
+            near.surface_hover,
+            with_alpha(mix(base.surface, base.text, 0.07 / 0.35), 0.35)
+        );
+        assert_eq!(
+            near.active_line,
+            with_alpha(mix(base.background, base.text, 0.045 / 0.30), 0.30)
+        );
     }
 
     #[test]

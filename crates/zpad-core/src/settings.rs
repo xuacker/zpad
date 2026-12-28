@@ -149,6 +149,10 @@ pub struct Settings {
 
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Opacity of the acrylic background tint, 0–100%. Zero is crystal clear;
+    /// 100 is fully opaque.
+    #[serde(default = "default_background_tint_opacity")]
+    pub background_tint_opacity: f32,
     #[serde(default)]
     pub language: String,
 
@@ -356,6 +360,7 @@ impl Default for Settings {
         Self {
             schema_version: SCHEMA_VERSION,
             theme: default_theme(),
+            background_tint_opacity: default_background_tint_opacity(),
             language: String::new(),
             font_family: String::new(),
             font_size: default_font_size(),
@@ -551,6 +556,10 @@ fn default_schema_version() -> u32 {
 fn default_theme() -> String {
     "system".into()
 }
+pub const DEFAULT_BACKGROUND_TINT_OPACITY: f32 = 75.0;
+fn default_background_tint_opacity() -> f32 {
+    DEFAULT_BACKGROUND_TINT_OPACITY
+}
 fn default_font_size() -> f32 {
     13.0
 }
@@ -668,6 +677,10 @@ impl Settings {
         if self.theme.is_empty() {
             self.theme = default_theme();
         }
+        if !self.background_tint_opacity.is_finite() {
+            self.background_tint_opacity = default_background_tint_opacity();
+        }
+        self.background_tint_opacity = self.background_tint_opacity.clamp(0.0, 100.0);
         if !matches!(self.language.as_str(), "" | "zh-Hans" | "en") {
             self.language.clear();
         }
@@ -969,6 +982,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = load(dir.path());
         assert_eq!(settings.theme, "system");
+        assert_eq!(settings.background_tint_opacity, 75.0);
         assert_eq!(settings.font_size, 13.0);
         assert_eq!(settings.large_file_view_mb, 20);
         assert!(!settings.highlight_invisible);
@@ -996,6 +1010,27 @@ mod tests {
         assert!(!settings.highlight_ambiguous);
         assert!(!settings.auto_indent_on_paste);
         assert!(settings.selection_clipboard);
+    }
+
+    #[test]
+    fn background_tint_opacity_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(path(dir.path()), br#"{"backgroundTintOpacity": 250}"#).unwrap();
+        assert_eq!(load(dir.path()).background_tint_opacity, 100.0);
+        fs::write(path(dir.path()), br#"{"backgroundTintOpacity": -12}"#).unwrap();
+        assert_eq!(load(dir.path()).background_tint_opacity, 0.0);
+        let mut settings = Settings {
+            background_tint_opacity: f32::NAN,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.background_tint_opacity, 75.0);
+        let settings = Settings {
+            background_tint_opacity: 42.5,
+            ..Settings::default()
+        };
+        save(dir.path(), &settings).unwrap();
+        assert_eq!(load(dir.path()).background_tint_opacity, 42.5);
     }
 
     #[test]

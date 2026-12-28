@@ -8183,8 +8183,12 @@ fn paint_editor(state: &mut PrepaintState, window: &mut Window, cx: &mut App) {
         }
         if let (Some(minimap), Some(paint)) = (layout.minimap, layout.minimap_paint.as_ref()) {
             // The editor's background, also where it sits left of the gutter;
-            // the canvas (with `minimap.background`) goes over it.
-            window.paint_quad(fill(minimap.bounds, colors.background));
+            // the canvas (with `minimap.background`) goes over it. Skip the
+            // repaint for translucent backgrounds, where painting it twice
+            // would make the minimap strip visibly more opaque.
+            if colors.background.a >= 1.0 {
+                window.paint_quad(fill(minimap.bounds, colors.background));
+            }
             // Monaco `minimap-shadow-visible`: a 6px shadow left of it while
             // the text scrolls right.
             if let Some(band) = paint.shadow {
