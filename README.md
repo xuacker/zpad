@@ -208,18 +208,31 @@ The current shell has:
   override `tabSize`, `useTabs` and `softWrap` per language. Save-time
   whitespace/newline rules apply to manual and auto saves, and the status bar
   shows the active model's effective Spaces/Tabs width.
-- **External formatting.** `Format: Format Document` and
-  `Format: Format Selection` send UTF-8 text to a per-language formatter via
-  stdin and replace the document/selection as one undoable edit, preserving
-  the document's encoding and line ending. Default formatter argv entries
-  cover rustfmt, gofmt, clang-format, black, prettier, shfmt, sqlfmt and
-  xmllint; `formatters` in settings.json overrides them by language id with
-  `{path}`/`{name}` placeholders, and `Format: Configure Formatter…` edits the
-  active language's command with quote-aware argv parsing. Runs have a 10 s
-  timeout, kill the formatter process group, and surface stderr. `Format on
-  save` (Settings) runs the formatter before manual saves (Save, Save As,
-  Save All, close/quit save paths) and applies EditorConfig rules; format
-  failures are reported in the status bar while the unformatted text is saved.
+- **External formatting (Winc-inspired).** `Format: Format Document` and
+  `Format: Format Selection` send text to an external formatter via stdin and
+  replace the document/selection as one undoable edit, preserving encoding
+  and line endings. The preset catalogue covers rustfmt, gofmt, Prettier,
+  Biome, Oxfmt, Black, Ruff, ClangFormat, swift-format, SwiftFormat, Taplo,
+  shfmt, google-java-format, Fantomas, jq and xmllint. Settings → Formatting
+  (search `format` or use `Ctrl+,`) provides a global **Formatting** switch,
+  **Format on save**, a language picker and a tool chooser with **Auto**
+  (project marker detection such as `.prettierrc`, `biome.json`,
+  `package.json`, `pyproject.toml`, `.clang-format`, otherwise the first
+  installed tool), any installed-status preset, **Custom command…**, or
+  **Disabled**; the resolved command, install hints and a **Test formatter**
+  output preview are shown inline. The command palette (`Ctrl+Shift+P`) adds
+  `Format: Format Document`, `Format: Format Selection`, `Format: Configure
+  Formatter…`, `Format: Toggle Formatting`, `Format: Toggle Format on Save`
+  and `Format: Select Formatter…`. Custom commands use quote-aware argv
+  parsing with `{path}`/`{file}`/`{name}`/`{temp-file}`/`{rust-edition}`
+  placeholders (no shell), run with a 10 s timeout that kills the process
+  group, and surface stderr. `format_enabled`, `format_on_save`,
+  `formatter_tools` and `formatters` persist in settings.json (schema 2
+  migrates v1 defaults automatically). Format on save runs before manual
+  saves (Save, Save As, Save All, close/quit save paths) after EditorConfig
+  rules; missing or failed formatters are reported in the status bar while
+  the unformatted text is saved. Remote documents use the same preset/custom
+  selection on the remote host.
 - **Sidebar file operations.** The workspace context menu adds Copy, Cut,
   Duplicate and Paste for single or multi-selected files/folders (Cut shows
   Paste (Move)). Duplicates use unique `name copy`/`name copy 2` names with

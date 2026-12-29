@@ -1453,6 +1453,7 @@ fn load_diff_side_text(side: DiffLoadSide, history_dir: &Path) -> Result<String,
 #[derive(Clone)]
 struct FormatterTestState {
     language: String,
+    tool: String,
     command: String,
     running: bool,
     result: Option<Result<String, String>>,
@@ -3180,6 +3181,9 @@ enum CommandId {
     FormatDocument,
     FormatSelection,
     ConfigureFormatter,
+    ToggleFormatting,
+    ToggleFormatOnSave,
+    SelectFormatter,
     UndoWorkspaceReplace,
     ShowReplaceTransaction,
     ShowHistory,
@@ -3225,7 +3229,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 188] = [
+    const ALL: [CommandId; 191] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -3372,6 +3376,9 @@ impl CommandId {
         CommandId::FormatDocument,
         CommandId::FormatSelection,
         CommandId::ConfigureFormatter,
+        CommandId::ToggleFormatting,
+        CommandId::ToggleFormatOnSave,
+        CommandId::SelectFormatter,
         CommandId::UndoWorkspaceReplace,
         CommandId::ShowReplaceTransaction,
         CommandId::ShowHistory,
@@ -3564,6 +3571,9 @@ impl CommandId {
             CommandId::FormatDocument => "Format: Format Document",
             CommandId::FormatSelection => "Format: Format Selection",
             CommandId::ConfigureFormatter => "Format: Configure Formatter…",
+            CommandId::ToggleFormatting => "Format: Toggle Formatting",
+            CommandId::ToggleFormatOnSave => "Format: Toggle Format on Save",
+            CommandId::SelectFormatter => "Format: Select Formatter…",
             CommandId::UndoWorkspaceReplace => "Workspace: Undo Last Replace",
             CommandId::ShowReplaceTransaction => "Workspace: Last Replace Transaction…",
             CommandId::ShowHistory => "File: Local History",
@@ -3757,6 +3767,9 @@ impl CommandId {
             CommandId::FormatDocument => "format-document",
             CommandId::FormatSelection => "format-selection",
             CommandId::ConfigureFormatter => "configure-formatter",
+            CommandId::ToggleFormatting => "toggle-formatting",
+            CommandId::ToggleFormatOnSave => "toggle-format-on-save",
+            CommandId::SelectFormatter => "select-formatter",
             CommandId::UndoWorkspaceReplace => "undo-workspace-replace",
             CommandId::ShowReplaceTransaction => "show-replace-transaction",
             CommandId::ShowHistory => "show-history",
@@ -4640,6 +4653,10 @@ fn command_context_boost(command: CommandId, context: CommandContext) -> i32 {
                 | CommandId::FindOpenFiles
                 | CommandId::FormatDocument
                 | CommandId::FormatSelection
+                | CommandId::ConfigureFormatter
+                | CommandId::ToggleFormatting
+                | CommandId::ToggleFormatOnSave
+                | CommandId::SelectFormatter
         );
     if context.has_document {
         if edit_command {
@@ -6918,6 +6935,10 @@ struct ZPad {
     settings_lang_picker_open: bool,
     formatter_test: Option<FormatterTestState>,
     formatter_test_generation: u64,
+    formatter_lang_picker_open: bool,
+    formatter_picker_open: bool,
+    formatter_picker_language: String,
+    formatter_picker_sel: usize,
     effective_settings_cache: Option<EffectiveSettingsCache>,
     effective_settings_generation: u64,
     large_find_open: bool,
@@ -7438,6 +7459,10 @@ impl ZPad {
             settings_lang_picker_open: false,
             formatter_test: None,
             formatter_test_generation: 0,
+            formatter_lang_picker_open: false,
+            formatter_picker_open: false,
+            formatter_picker_language: String::new(),
+            formatter_picker_sel: 0,
             effective_settings_cache: None,
             effective_settings_generation: 0,
             large_find_open: false,
@@ -9542,6 +9567,8 @@ impl ZPad {
         self.invalidate_effective_settings_cache();
         self.settings_query.clear();
         self.settings_lang_picker_open = false;
+        self.formatter_lang_picker_open = false;
+        self.formatter_picker_open = false;
         self.formatter_test = None;
         let language = self
             .active_doc()
@@ -9602,6 +9629,197 @@ impl ZPad {
         self.editor_preferences_changed(cx);
     }
 
+    fn formatter_context(&self, language: &str, cx: &App) -> (Option<PathBuf>, Option<PathBuf>) {
+        let language = language.trim().to_ascii_lowercase();
+        let path = self.active_tab().and_then(|tab| {
+            let doc = self.docs.get(tab.doc)?;
+            let document_language = document_language_id(cx, doc.model(), doc.path.as_deref())?;
+            document_language
+                .eq_ignore_ascii_case(&language)
+                .then(|| doc.path.clone())
+                .flatten()
+        });
+        (path, self.workspace.clone())
+    }
+
+    fn set_formatter_tool(&mut self, language: &str, choice: &str, cx: &mut Context<Self>) {
+        let language = language.trim().to_ascii_lowercase();
+        if language.is_empty() {
+            return;
+        }
+        let choice = choice.trim().to_ascii_lowercase();
+        let valid = matches!(
+            choice.as_str(),
+            formatter::CHOICE_AUTO | formatter::CHOICE_OFF | formatter::CHOICE_CUSTOM
+        ) || formatter::preset_by_id(&choice).is_some_and(|preset| preset.supports(&language));
+        if !valid {
+            return;
+        }
+        let label = match choice.as_str() {
+            formatter::CHOICE_AUTO => "Auto".to_string(),
+            formatter::CHOICE_OFF => "Disabled".to_string(),
+            formatter::CHOICE_CUSTOM => "Custom command".to_string(),
+            id => formatter::preset_by_id(id)
+                .map(|preset| preset.name.to_string())
+                .unwrap_or_else(|| "Auto".into()),
+        };
+        self.settings.formatter_tools.insert(language.clone(), choice);
+        self.formatter_test = None;
+        self.persist.settings(&self.settings);
+        self.status = format!(
+            "Formatter for {}: {label}",
+            language_display_name(&language)
+        );
+        cx.notify();
+    }
+
+    fn toggle_format_enabled(&mut self, cx: &mut Context<Self>) {
+        self.settings.format_enabled = !self.settings.format_enabled;
+        self.formatter_test = None;
+        self.persist.settings(&self.settings);
+        self.status = if self.settings.format_enabled {
+            "Formatting enabled".into()
+        } else {
+            "Formatting disabled".into()
+        };
+        cx.notify();
+    }
+
+    fn toggle_format_on_save(&mut self, cx: &mut Context<Self>) {
+        self.settings.format_on_save = !self.settings.format_on_save;
+        self.persist.settings(&self.settings);
+        self.status = if self.settings.format_on_save {
+            "Format on save enabled".into()
+        } else {
+            "Format on save disabled".into()
+        };
+        cx.notify();
+    }
+
+    fn open_formatter_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        self.prepare_settings(cx);
+        self.settings_query = "formatter".into();
+        self.formatter_lang_picker_open = false;
+        self.formatter_picker_open = false;
+        self.show_command_palette = false;
+        self.quick_open = false;
+        self.search_open = false;
+        cx.notify();
+    }
+
+    fn open_formatter_picker(&mut self, cx: &mut Context<Self>) {
+        let language = self
+            .active_tab()
+            .and_then(|tab| self.docs.get(tab.doc))
+            .and_then(|doc| document_language_id(cx, doc.model(), doc.path.as_deref()));
+        let Some(language) = language else {
+            self.status = "This file has no recognized language".into();
+            cx.notify();
+            return;
+        };
+        let (path, root) = self.formatter_context(&language, cx);
+        let items = formatter_picker_items(
+            &self.settings,
+            &language,
+            path.as_deref(),
+            root.as_deref(),
+        );
+        let selected = items.iter().position(|item| item.selected).unwrap_or(0);
+        self.formatter_picker_language = language;
+        self.formatter_picker_sel = selected;
+        self.formatter_picker_open = true;
+        self.show_command_palette = false;
+        self.show_app_menu = false;
+        self.show_recent = false;
+        self.quick_open = false;
+        self.search_open = false;
+        self.show_tools = false;
+        self.context_menu = None;
+        self.tab_context = None;
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    fn choose_formatter_pick(&mut self, index: usize, cx: &mut Context<Self>) {
+        let language = self.formatter_picker_language.clone();
+        let (path, root) = self.formatter_context(&language, cx);
+        let item = formatter_picker_items(
+            &self.settings,
+            &language,
+            path.as_deref(),
+            root.as_deref(),
+        )
+        .get(index)
+        .cloned();
+        let Some(item) = item else {
+            return;
+        };
+        match item.pick {
+            FormatterPick::Auto => {
+                self.set_formatter_tool(&language, formatter::CHOICE_AUTO, cx);
+                self.formatter_picker_open = false;
+                cx.notify();
+            }
+            FormatterPick::Preset(preset) => {
+                self.set_formatter_tool(&language, preset.id, cx);
+                self.formatter_picker_open = false;
+                cx.notify();
+            }
+            FormatterPick::Custom => {
+                self.formatter_picker_open = false;
+                self.configure_formatter_for(language, cx);
+            }
+            FormatterPick::Off => {
+                self.set_formatter_tool(&language, formatter::CHOICE_OFF, cx);
+                self.formatter_picker_open = false;
+                cx.notify();
+            }
+            FormatterPick::OpenSettings => {
+                self.formatter_picker_open = false;
+                self.open_formatter_settings(cx);
+            }
+        }
+    }
+
+    fn formatter_picker_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if !self.formatter_picker_open {
+            return false;
+        }
+        let count = {
+            let language = self.formatter_picker_language.clone();
+            let (path, root) = self.formatter_context(&language, cx);
+            formatter_picker_items(
+                &self.settings,
+                &language,
+                path.as_deref(),
+                root.as_deref(),
+            )
+            .len()
+        };
+        match key.key.as_str() {
+            "escape" => {
+                self.formatter_picker_open = false;
+                cx.notify();
+            }
+            "up" => {
+                self.formatter_picker_sel = self.formatter_picker_sel.saturating_sub(1);
+                cx.notify();
+            }
+            "down" => {
+                if self.formatter_picker_sel + 1 < count {
+                    self.formatter_picker_sel += 1;
+                }
+                cx.notify();
+            }
+            "enter" => {
+                self.choose_formatter_pick(self.formatter_picker_sel, cx);
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn test_formatter(&mut self, cx: &mut Context<Self>) {
         let language = if self.settings_language.trim().is_empty() {
             let active = self
@@ -9612,19 +9830,30 @@ impl ZPad {
         } else {
             self.settings_language.trim().to_ascii_lowercase()
         };
-        let Some(argv) = formatter::command_for_language(&self.settings, Some(&language)) else {
-            self.formatter_test = Some(FormatterTestState {
-                language: language.clone(),
-                command: String::new(),
-                running: false,
-                result: Some(Err(format!(
-                    "No formatter configured for {language}. Set a command first."
-                ))),
-            });
-            cx.notify();
-            return;
+        let (path, root) = self.formatter_context(&language, cx);
+        let resolution = formatter::resolve(
+            &self.settings,
+            Some(&language),
+            path.as_deref(),
+            root.as_deref(),
+        );
+        let resolved = match resolution {
+            formatter::Resolution::Resolved(resolved) => resolved,
+            other => {
+                self.formatter_test = Some(FormatterTestState {
+                    language,
+                    tool: String::new(),
+                    command: String::new(),
+                    running: false,
+                    result: Some(Err(other.message())),
+                });
+                cx.notify();
+                return;
+            }
         };
-        let command = formatter::format_command_line(&argv);
+        let tool = resolved.tool_name.clone();
+        let argv = resolved.argv.clone();
+        let command = resolved.command_line();
         let mut sample = formatter_sample_for(&language);
         if let Some(tab) = self.active_tab()
             && let Some(doc) = self.docs.get(tab.doc)
@@ -9637,14 +9866,28 @@ impl ZPad {
             if doc_language.as_deref() == Some(language.as_str()) {
                 let text = model.read(cx).text();
                 if text.len() <= 256 * 1024 {
-                    sample = (history::normalize_lf(&text), doc.path.clone());
+                    let sample_path = doc.path.clone().or_else(|| {
+                        Some(PathBuf::from(format!(
+                            "untitled.{}",
+                            formatter::extension_for_language(&language)
+                        )))
+                    });
+                    sample = (history::normalize_lf(&text), sample_path);
                 }
             }
         }
+        let (sample_text, sample_path) = sample;
+        let sample_path = sample_path.or_else(|| {
+            Some(PathBuf::from(format!(
+                "sample.{}",
+                formatter::extension_for_language(&language)
+            )))
+        });
         self.formatter_test_generation = self.formatter_test_generation.wrapping_add(1);
         let generation = self.formatter_test_generation;
         self.formatter_test = Some(FormatterTestState {
             language: language.clone(),
+            tool: tool.clone(),
             command: command.clone(),
             running: true,
             result: None,
@@ -9652,7 +9895,7 @@ impl ZPad {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = tasks::run(tasks::TaskLane::Blocking, move || {
-                formatter::run(&argv, &sample.0, sample.1.as_deref())
+                formatter::run(&argv, &sample_text, sample_path.as_deref())
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -9661,6 +9904,7 @@ impl ZPad {
                 }
                 this.formatter_test = Some(FormatterTestState {
                     language,
+                    tool,
                     command,
                     running: false,
                     result: Some(result),
@@ -9672,6 +9916,11 @@ impl ZPad {
     }
 
     fn format_document(&mut self, selection_only: bool, cx: &mut Context<Self>) {
+        if !self.settings.format_enabled {
+            self.status = "Formatting is disabled in Settings".into();
+            cx.notify();
+            return;
+        }
         if self.format_busy {
             self.status = "Formatting is already in progress".into();
             cx.notify();
@@ -9700,16 +9949,24 @@ impl ZPad {
         };
         let path = self.docs[doc_index].path.clone();
         let language = document_language_id(cx, Some(&model), path.as_deref());
-        let Some((language, argv)) =
-            formatter::command_for_path(&self.settings, language.as_deref(), path.as_deref())
-        else {
-            self.status = format!(
-                "No formatter configured for {}",
-                language.unwrap_or_else(|| "this file".into())
-            );
-            cx.notify();
-            return;
+        let root = self.workspace.clone();
+        let resolution = formatter::resolve(
+            &self.settings,
+            language.as_deref(),
+            path.as_deref(),
+            root.as_deref(),
+        );
+        let resolved = match resolution {
+            formatter::Resolution::Resolved(resolved) => resolved,
+            other => {
+                self.status = other.message();
+                cx.notify();
+                return;
+            }
         };
+        let language = resolved.language.clone();
+        let tool_name = resolved.tool_name.clone();
+        let argv = resolved.argv.clone();
         let version = model.read(cx).version();
         let doc_id = self.docs[doc_index].id;
         let (range, input_text) = if selection_only {
@@ -9755,9 +10012,14 @@ impl ZPad {
             return;
         }
         self.format_busy = true;
-        self.status = format!("Formatting with {language}…");
+        self.status = format!("Formatting with {tool_name}…");
         cx.notify();
-        let path_for_worker = path.clone();
+        let path_for_worker = path.clone().or_else(|| {
+            Some(PathBuf::from(format!(
+                "untitled.{}",
+                formatter::extension_for_language(&language)
+            )))
+        });
         let input_for_worker = input_text.clone();
         cx.spawn(async move |this, cx| {
             let result = tasks::run(tasks::TaskLane::Blocking, move || {
@@ -9783,16 +10045,16 @@ impl ZPad {
                     Ok(formatted) => {
                         let formatted = history::normalize_lf(&formatted);
                         if formatted == input_text {
-                            this.status = "Already formatted".into();
+                            this.status = format!("Already formatted ({tool_name})");
                         } else {
                             match model.update(cx, |model, cx| {
                                 model.edit(vec![(range.clone(), formatted.clone())], cx)
                             }) {
                                 Ok(_) => {
                                     this.status = if selection_only {
-                                        format!("Formatted selection with {language}")
+                                        format!("Formatted selection with {tool_name}")
                                     } else {
-                                        format!("Formatted document with {language}")
+                                        format!("Formatted document with {tool_name}")
                                     };
                                 }
                                 Err(err) => {
@@ -9801,7 +10063,7 @@ impl ZPad {
                             }
                         }
                     }
-                    Err(err) => this.status = format!("Format failed: {err}"),
+                    Err(err) => this.status = format!("Format failed ({tool_name}): {err}"),
                 }
                 cx.notify();
             });
@@ -12267,12 +12529,30 @@ impl ZPad {
         }
         self.apply_editorconfig_save_rules(doc_index, &path, &model, cx);
         let language = document_language_id(cx, Some(&model), Some(&path));
-        let format_command = if self.settings.format_on_save {
-            formatter::command_for_path(&self.settings, language.as_deref(), Some(&path))
+        let format_resolved = if self.settings.format_enabled && self.settings.format_on_save {
+            match formatter::resolve(
+                &self.settings,
+                language.as_deref(),
+                Some(&path),
+                self.workspace.as_deref(),
+            ) {
+                formatter::Resolution::Resolved(resolved) => Some(resolved),
+                formatter::Resolution::Missing { message, .. } => {
+                    self.format_warning
+                        .insert(doc_id, format!("format skipped: {message}"));
+                    None
+                }
+                // Auto mode with no detected/installed formatter skips quietly.
+                formatter::Resolution::Disabled { .. }
+                | formatter::Resolution::NoLanguage
+                | formatter::Resolution::NoTool { .. } => None,
+            }
         } else {
             None
         };
-        if let Some((_language, argv)) = format_command {
+        if let Some(resolved) = format_resolved {
+            let tool_name = resolved.tool_name;
+            let argv = resolved.argv;
             // Clone the cheap rope snapshot and build the full String on the
             // blocking worker; copying a multi-megabyte buffer on the UI
             // thread used to happen before format-on-save even started.
@@ -12280,7 +12560,7 @@ impl ZPad {
             let version = model.read(cx).version();
             let doc_id = self.docs[doc_index].id;
             let path_for_format = path.clone();
-            self.status = "Formatting before save…".into();
+            self.status = format!("Formatting with {tool_name} before save…");
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let result = tasks::run_with(
@@ -12315,8 +12595,10 @@ impl ZPad {
                                             model.edit(vec![(0..old_len, formatted)], cx)
                                         });
                                         if let Err(err) = outcome {
-                                            this.format_warning
-                                                .insert(doc_id, format!("format failed: {err}"));
+                                            this.format_warning.insert(
+                                                doc_id,
+                                                format!("format failed ({tool_name}): {err}"),
+                                            );
                                         }
                                     }
                                 } else {
@@ -12327,8 +12609,10 @@ impl ZPad {
                                 }
                             }
                             Err(err) => {
-                                this.format_warning
-                                    .insert(doc_id, format!("format failed: {err}"));
+                                this.format_warning.insert(
+                                    doc_id,
+                                    format!("format failed ({tool_name}): {err}"),
+                                );
                             }
                         }
                     }
@@ -18236,6 +18520,9 @@ impl ZPad {
             CommandId::FormatDocument => self.format_document(false, cx),
             CommandId::FormatSelection => self.format_document(true, cx),
             CommandId::ConfigureFormatter => self.configure_formatter(cx),
+            CommandId::ToggleFormatting => self.toggle_format_enabled(cx),
+            CommandId::ToggleFormatOnSave => self.toggle_format_on_save(cx),
+            CommandId::SelectFormatter => self.open_formatter_picker(cx),
             CommandId::UndoWorkspaceReplace => self.undo_workspace_replace(cx),
             CommandId::ShowReplaceTransaction => self.open_replace_transaction(cx),
             CommandId::ShowHistory => {
@@ -19115,17 +19402,25 @@ impl ZPad {
             },
             PromptKind::FormatterCommand { language } => {
                 self.formatter_test = None;
+                let language = language.trim().to_ascii_lowercase();
+                let display = language_display_name(&language);
                 if name.is_empty() {
-                    self.settings.formatters.remove(language);
+                    self.settings.formatters.remove(&language);
+                    self.settings
+                        .formatter_tools
+                        .insert(language.clone(), formatter::CHOICE_OFF.into());
                     self.persist.settings(&self.settings);
-                    self.status = format!("Formatter disabled for {language}");
+                    self.status = format!("Formatter disabled for {display}");
                     Ok(())
                 } else {
                     match formatter::parse_command_line(&name) {
                         Ok(argv) => {
                             self.settings.formatters.insert(language.clone(), argv);
+                            self.settings
+                                .formatter_tools
+                                .insert(language.clone(), formatter::CHOICE_CUSTOM.into());
                             self.persist.settings(&self.settings);
-                            self.status = format!("Formatter for {language} updated");
+                            self.status = format!("Formatter for {display}: custom command");
                             Ok(())
                         }
                         Err(err) => Err(err),
@@ -30756,7 +31051,10 @@ impl Render for ZPad {
             .when(show_settings, |el| {
                 let settings_language = self.settings_language.clone();
                 let settings_lang_picker_open = self.settings_lang_picker_open;
+                let formatter_lang_picker_open = self.formatter_lang_picker_open;
                 let formatter_test = self.formatter_test.clone();
+                let (formatter_path, formatter_root) =
+                    self.formatter_context(&settings_language, cx);
                 let settings_effective = self
                     .effective_settings_cache
                     .as_ref()
@@ -30776,6 +31074,9 @@ impl Render for ZPad {
                     self.recording_shortcut,
                     &settings_language,
                     settings_lang_picker_open,
+                    formatter_lang_picker_open,
+                    formatter_path.as_deref(),
+                    formatter_root.as_deref(),
                     &settings_effective,
                     formatter_test.as_ref(),
                     t.surface,
@@ -30785,6 +31086,27 @@ impl Render for ZPad {
                     t.text,
                     settings_max_height,
                     self.background_tint_slider_bounds.clone(),
+                    cx,
+                ))
+            })
+            .when(self.formatter_picker_open, |el| {
+                let language = self.formatter_picker_language.clone();
+                let (path, root) = self.formatter_context(&language, cx);
+                let items = formatter_picker_items(
+                    &self.settings,
+                    &language,
+                    path.as_deref(),
+                    root.as_deref(),
+                );
+                el.child(formatter_picker_overlay(
+                    &language,
+                    items,
+                    self.formatter_picker_sel,
+                    t.surface,
+                    t.border,
+                    t.muted,
+                    t.accent,
+                    t.text,
                     cx,
                 ))
             })
@@ -40229,6 +40551,9 @@ fn app_menu_overlay(
                 CommandId::FormatDocument,
                 CommandId::FormatSelection,
                 CommandId::ConfigureFormatter,
+                CommandId::ToggleFormatting,
+                CommandId::ToggleFormatOnSave,
+                CommandId::SelectFormatter,
                 CommandId::UndoWorkspaceReplace,
                 CommandId::ShowReplaceTransaction,
                 CommandId::InsertSnippet,
@@ -40744,13 +41069,7 @@ fn prompt_overlay(
         PromptKind::HistoryRetentionDays => "Local history · retention days",
         PromptKind::HistoryTotalMb => "Local history · capacity (MB)",
         PromptKind::HistoryFileMb => "Local history · max file size (MB)",
-        PromptKind::FormatterCommand { language } => {
-            if language == "rust" {
-                "Formatter · Rust"
-            } else {
-                "Formatter command"
-            }
-        }
+        PromptKind::FormatterCommand { .. } => "Formatter command",
     };
     let placeholder = match &prompt.kind {
         PromptKind::LargeFileViewMb => format!(
@@ -40785,7 +41104,7 @@ fn prompt_overlay(
         PromptKind::HistoryTotalMb => "16–65536 MB".to_string(),
         PromptKind::HistoryFileMb => "1–200 MB".to_string(),
         PromptKind::FormatterCommand { language } => {
-            format!("Command for {language}, e.g. rustfmt --emit stdout (empty disables)")
+            format!("Command for {} (empty disables)", language_display_name(language))
         }
         _ => "Type a name".to_string(),
     };
@@ -42568,6 +42887,7 @@ fn settings_language_overrides_section(
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_language = id.clone();
                         this.settings_lang_picker_open = false;
+                        this.formatter_lang_picker_open = false;
                         this.formatter_test = None;
                         cx.notify();
                     }))
@@ -42653,6 +42973,7 @@ fn settings_language_overrides_section(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.settings_language = id_select.clone();
                             this.settings_lang_picker_open = false;
+                            this.formatter_lang_picker_open = false;
                             this.formatter_test = None;
                             cx.notify();
                         }))
@@ -42717,10 +43038,268 @@ fn settings_language_overrides_section(
     section.child(table)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatterPick {
+    Auto,
+    Preset(&'static formatter::Preset),
+    Custom,
+    Off,
+    OpenSettings,
+}
+
+#[derive(Clone)]
+struct FormatterPickItem {
+    pick: FormatterPick,
+    label: String,
+    detail: String,
+    installed: Option<bool>,
+    selected: bool,
+}
+
+fn formatter_picker_items(
+    settings: &Settings,
+    language: &str,
+    path: Option<&Path>,
+    root: Option<&Path>,
+) -> Vec<FormatterPickItem> {
+    let language = language.trim().to_ascii_lowercase();
+    let choice = formatter::choice_for(settings, &language);
+    let auto_detail = match formatter::auto_resolution(settings, &language, path, root) {
+        formatter::Resolution::Resolved(resolved) => format!(
+            "Detects project config or an installed tool · uses {}",
+            resolved.tool_name
+        ),
+        formatter::Resolution::Missing { message, .. }
+        | formatter::Resolution::NoTool { message, .. } => message,
+        formatter::Resolution::Disabled { .. } => "Formatting is disabled".to_string(),
+        formatter::Resolution::NoLanguage => "No recognized language".to_string(),
+    };
+    let mut items = vec![FormatterPickItem {
+        pick: FormatterPick::Auto,
+        label: "Auto (recommended)".to_string(),
+        detail: auto_detail,
+        installed: None,
+        selected: matches!(choice, formatter::FormatterChoice::Auto),
+    }];
+    for preset in formatter::presets_for(&language) {
+        let installed = formatter::program_available(preset.program());
+        let detail = if installed {
+            preset.command.to_string()
+        } else {
+            format!("{} · {}", preset.command, preset.install_hint)
+        };
+        items.push(FormatterPickItem {
+            pick: FormatterPick::Preset(preset),
+            label: preset.name.to_string(),
+            detail,
+            installed: Some(installed),
+            selected: matches!(
+                choice,
+                formatter::FormatterChoice::Preset(current) if current.id == preset.id
+            ),
+        });
+    }
+    let custom_detail = settings
+        .formatters
+        .get(&language)
+        .filter(|argv| !argv.is_empty())
+        .map(|argv| formatter::format_command_line(argv))
+        .unwrap_or_else(|| {
+            "Any executable using stdin/stdout or {file}, {temp-file}, {rust-edition} placeholders".to_string()
+        });
+    items.push(FormatterPickItem {
+        pick: FormatterPick::Custom,
+        label: "Custom command…".to_string(),
+        detail: custom_detail,
+        installed: None,
+        selected: matches!(choice, formatter::FormatterChoice::Custom),
+    });
+    items.push(FormatterPickItem {
+        pick: FormatterPick::Off,
+        label: "Disabled".to_string(),
+        detail: "Never format this language manually or on save".to_string(),
+        installed: None,
+        selected: matches!(choice, formatter::FormatterChoice::Off),
+    });
+    items.push(FormatterPickItem {
+        pick: FormatterPick::OpenSettings,
+        label: "Open Formatting Settings…".to_string(),
+        detail: "Configure formatters and format on save in Settings".to_string(),
+        installed: None,
+        selected: false,
+    });
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn formatter_picker_overlay(
+    language: &str,
+    items: Vec<FormatterPickItem>,
+    selected: usize,
+    surface: u32,
+    border: u32,
+    muted: u32,
+    accent: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let display = language_display_name(language);
+    let mut list = div()
+        .id("formatter-picker-list")
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .max_h(px(380.))
+        .overflow_y_scroll();
+    for (index, item) in items.into_iter().enumerate() {
+        let highlighted = index == selected;
+        let item_selected = item.selected;
+        let installed = item.installed;
+        let row = div()
+            .id(("formatter-pick-row", index))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(highlighted, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!highlighted, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.choose_formatter_pick(index, cx);
+            }))
+            .child(
+                div()
+                    .w(px(12.))
+                    .child(if item_selected { "●" } else { "○" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_size(px(11.)).child(item.label))
+                            .when_some(installed, |el, installed| {
+                                el.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(surface))
+                                        .text_size(px(8.))
+                                        .when(installed, |el| el.text_color(rgba(accent)))
+                                        .when(!installed, |el| {
+                                            el.text_color(rgba(0xFFF08A8A))
+                                        })
+                                        .child(if installed {
+                                            "Installed"
+                                        } else {
+                                            "Not installed"
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .when(highlighted, |el| el.text_color(gpui::white()))
+                            .when(!highlighted, |el| el.text_color(rgba(muted)))
+                            .child(item.detail),
+                    ),
+            )
+            .child(if item_selected { "✓" } else { "" });
+        list = list.child(row);
+    }
+    div()
+        .id("formatter-picker-backdrop")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .occlude()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.formatter_picker_open = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("formatter-picker")
+                .absolute()
+                .top(px(86.))
+                .w(px(560.))
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgba(text))
+                                .child(format!("Select Formatter · {display}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Used by Format Document and Format Selection (Shift+Alt+F)"),
+                        ),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_size(px(9.))
+                        .text_color(rgba(muted))
+                        .child("↑↓ Navigate · Enter Select · Esc Close"),
+                ),
+        )
+}
+
+fn formatter_languages(settings: &Settings, current: &str) -> Vec<String> {
+    let mut languages: Vec<String> = formatter::supported_languages()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for language in settings.formatter_tools.keys().chain(settings.formatters.keys()) {
+        if !languages.contains(language) {
+            languages.push(language.clone());
+        }
+    }
+    let current = current.trim().to_ascii_lowercase();
+    if !current.is_empty() && !languages.contains(&current) {
+        languages.insert(0, current);
+    }
+    languages
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settings_formatter_section(
     settings: &Settings,
     settings_language: &str,
+    picker_open: bool,
+    path: Option<&Path>,
+    root: Option<&Path>,
     test: Option<&FormatterTestState>,
     surface: u32,
     border: u32,
@@ -42729,68 +43308,428 @@ fn settings_formatter_section(
     text: u32,
     cx: &mut Context<ZPad>,
 ) -> impl IntoElement {
-    let display = language_display_name(settings_language);
-    let command = settings
-        .formatters
-        .get(settings_language)
-        .map(|argv| formatter::format_command_line(argv))
-        .unwrap_or_else(|| "Not configured".into());
-    let language_for_config = settings_language.to_string();
-    let mut section = div().flex().flex_col().gap(px(6.)).child(
+    let language = settings_language.trim().to_ascii_lowercase();
+    let display = language_display_name(&language);
+    let choice = formatter::choice_for(settings, &language);
+    let resolved = formatter::resolve(settings, Some(&language), path, root);
+    let auto_preview = formatter::auto_resolution(settings, &language, path, root);
+    let languages = formatter_languages(settings, &language);
+    let mut section = div()
+        .id("settings-formatter-section")
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(text))
+                                .child(format!("Formatter for {display}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Choose a preset, automatic detection, a custom command, or disable formatting for this language."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .id("configure-formatter-button")
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(10.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let language = this.settings_language.clone();
+                                    this.configure_formatter_for(language, cx);
+                                }))
+                                .child("Edit command…"),
+                        )
+                        .child(
+                            div()
+                                .id("settings-format-test")
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(rgba(accent))
+                                .text_size(px(10.))
+                                .text_color(gpui::white())
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| this.test_formatter(cx)))
+                                .child("Test formatter"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child("Language"),
+                )
+                .child(
+                    div()
+                        .id("formatter-language-select")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .bg(rgba(border))
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.formatter_lang_picker_open = !this.formatter_lang_picker_open;
+                            cx.notify();
+                        }))
+                        .child(display.clone())
+                        .child("▾"),
+                ),
+        );
+    if picker_open {
+        let mut picker = div()
+            .id("formatter-language-picker")
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .p(px(5.))
+            .rounded(px(6.))
+            .bg(rgba(border));
+        for (index, id) in languages.iter().enumerate() {
+            let id_for_click = id.clone();
+            let selected = *id == language;
+            picker = picker.child(
+                div()
+                    .id(("formatter-language-option", index))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .when(selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                    .when(!selected, |el| el.bg(rgba(surface)).text_color(rgba(text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_language = id_for_click.clone();
+                        this.formatter_lang_picker_open = false;
+                        this.formatter_test = None;
+                        cx.notify();
+                    }))
+                    .child(language_display_name(id)),
+            );
+        }
+        section = section.child(picker);
+    }
+    let (status_title, status_detail, status_color) = match &resolved {
+        formatter::Resolution::Resolved(resolved) => {
+            let detail = match (&resolved.reason, resolved.custom) {
+                (Some(reason), _) => format!("{} · {reason}", resolved.command_line()),
+                (None, true) => format!("{} · custom command", resolved.command_line()),
+                (None, false) => resolved.command_line(),
+            };
+            (
+                format!("Using {}", resolved.tool_name),
+                detail,
+                accent,
+            )
+        }
+        formatter::Resolution::Missing { message, .. } => (
+            "Formatter unavailable".to_string(),
+            message.clone(),
+            0xFFF08A8A,
+        ),
+        formatter::Resolution::NoTool { message, .. } => (
+            "No formatter selected".to_string(),
+            message.clone(),
+            muted,
+        ),
+        formatter::Resolution::Disabled { .. } => (
+            "Formatting disabled".to_string(),
+            "Enable formatting to run this formatter.".to_string(),
+            muted,
+        ),
+        formatter::Resolution::NoLanguage => (
+            "No language selected".to_string(),
+            "Choose a language to configure its formatter.".to_string(),
+            muted,
+        ),
+    };
+    section = section.child(
         div()
+            .id("formatter-status")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .bg(rgba(border))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgba(status_color))
+                    .child(status_title),
+            )
+            .child(
+                div()
+                    .font_family("monospace")
+                    .text_size(px(10.))
+                    .text_color(rgba(text))
+                    .child(status_detail),
+            ),
+    );
+    if !settings.format_enabled {
+        section = section.child(
+            div()
+                .id("formatter-disabled-note")
+                .text_size(px(10.))
+                .text_color(rgba(0xFFF2C879))
+                .child("Formatting is turned off. Manual format commands and format on save are skipped until it is enabled."),
+        );
+    }
+    let language_for_rows = language.clone();
+    let mut rows = div().flex().flex_col().gap(px(4.));
+    let auto_selected = matches!(choice, formatter::FormatterChoice::Auto);
+    let auto_detail = match &auto_preview {
+        formatter::Resolution::Resolved(resolved) => format!(
+            "Detects project config or an installed tool · would use {}",
+            resolved.tool_name
+        ),
+        formatter::Resolution::Missing { message, .. } => message.clone(),
+        formatter::Resolution::NoTool { message, .. } => message.clone(),
+        formatter::Resolution::Disabled { .. } => "Formatting is disabled".to_string(),
+        formatter::Resolution::NoLanguage => "No recognized language".to_string(),
+    };
+    let auto_language = language_for_rows.clone();
+    rows = rows.child(
+        div()
+            .id("formatter-tool-auto")
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(auto_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!auto_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_formatter_tool(&auto_language, formatter::CHOICE_AUTO, cx);
+            }))
+            .child(if auto_selected { "●" } else { "○" })
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
+                    .child(div().text_size(px(11.)).child("Auto (recommended)"))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgba(text))
-                            .child(format!("Formatter for {display}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgba(muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(command),
+                            .text_size(px(9.))
+                            .when(auto_selected, |el| el.text_color(gpui::white()))
+                            .when(!auto_selected, |el| el.text_color(rgba(muted)))
+                            .child(auto_detail),
                     ),
             )
+            .child(if auto_selected { "✓" } else { "" }),
+    );
+    for (preset_index, preset) in formatter::presets_for(&language).enumerate() {
+        let installed = formatter::program_available(preset.program());
+        let selected = matches!(
+            choice,
+            formatter::FormatterChoice::Preset(current) if current.id == preset.id
+        );
+        let preset_id = preset.id.to_string();
+        let row_language = language_for_rows.clone();
+        let mut detail = preset.command.to_string();
+        if !installed {
+            detail = format!("{} · {}", detail, preset.install_hint);
+        }
+        rows = rows.child(
+            div()
+                .id(("formatter-tool-preset", preset_index))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(7.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                .when(!selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+                .hover(move |style| style.bg(rgba(surface)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_formatter_tool(&row_language, &preset_id, cx);
+                }))
+                .child(if selected { "●" } else { "○" })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .child(preset.name.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .text_size(px(8.))
+                                        .when(selected, |el| el.bg(rgba(surface)))
+                                        .when(!selected, |el| el.bg(rgba(surface)))
+                                        .when(installed, |el| {
+                                            el.text_color(rgba(if selected { accent } else { accent }))
+                                        })
+                                        .when(!installed, |el| el.text_color(rgba(0xFFF08A8A)))
+                                        .child(if installed { "Installed" } else { "Not installed" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .when(selected, |el| el.text_color(gpui::white()))
+                                .when(!selected, |el| el.text_color(rgba(muted)))
+                                .child(detail),
+                        ),
+                )
+                .child(if selected { "✓" } else { "" }),
+        );
+    }
+    let custom_selected = matches!(choice, formatter::FormatterChoice::Custom);
+    let custom_detail = settings
+        .formatters
+        .get(&language_for_rows)
+        .filter(|argv| !argv.is_empty())
+        .map(|argv| formatter::format_command_line(argv))
+        .unwrap_or_else(|| {
+            "Any executable using stdin/stdout or {file}, {temp-file}, {rust-edition} placeholders".to_string()
+        });
+    let custom_language = language_for_rows.clone();
+    rows = rows.child(
+        div()
+            .id("formatter-tool-custom")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(custom_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!custom_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.configure_formatter_for(custom_language.clone(), cx);
+            }))
+            .child(if custom_selected { "●" } else { "○" })
             .child(
                 div()
-                    .id("configure-formatter-button")
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(5.))
-                    .bg(rgba(border))
-                    .text_size(px(10.))
-                    .text_color(rgba(text))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgba(surface)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.configure_formatter_for(language_for_config.clone(), cx);
-                    }))
-                    .child("Configure…"),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.)).child("Custom command…"))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(9.))
+                            .when(custom_selected, |el| el.text_color(gpui::white()))
+                            .when(!custom_selected, |el| el.text_color(rgba(muted)))
+                            .child(custom_detail),
+                    ),
             )
+            .child(if custom_selected { "✓" } else { "" }),
+    );
+    let off_selected = matches!(choice, formatter::FormatterChoice::Off);
+    let off_language = language_for_rows.clone();
+    rows = rows.child(
+        div()
+            .id("formatter-tool-off")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(off_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!off_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_formatter_tool(&off_language, formatter::CHOICE_OFF, cx);
+            }))
+            .child(if off_selected { "●" } else { "○" })
             .child(
                 div()
-                    .id("settings-format-test")
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(5.))
-                    .bg(rgba(accent))
-                    .text_size(px(10.))
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.test_formatter(cx)))
-                    .child("Test command"),
-            ),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.)).child("Disabled"))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .when(off_selected, |el| el.text_color(gpui::white()))
+                            .when(!off_selected, |el| el.text_color(rgba(muted)))
+                            .child("Never format this language manually or on save"),
+                    ),
+            )
+            .child(if off_selected { "✓" } else { "" }),
+    );
+    section = section.child(
+        div()
+            .id("formatter-tool-list")
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .max_h(px(250.))
+            .overflow_y_scroll()
+            .p(px(3.))
+            .rounded(px(6.))
+            .bg(rgba(surface))
+            .child(rows),
+    );
+    section = section.child(
+        div()
+            .text_size(px(9.))
+            .text_color(rgba(muted))
+            .child("Formatters receive the document on stdin and return formatted text on stdout. Placeholders {file}, {path}, {name}, {temp-file} and {rust-edition} are expanded without a shell; commands time out after 10 seconds."),
     );
     if let Some(test) = test {
         let (status, color, body) = if test.running {
@@ -42809,6 +43748,11 @@ fn settings_formatter_section(
                 .take(80)
                 .map(|line| line.chars().take(240).collect())
                 .collect()
+        };
+        let meta = if test.tool.is_empty() {
+            language_display_name(&test.language)
+        } else {
+            format!("{} · {} · {}", language_display_name(&test.language), test.tool, test.command)
         };
         let mut output_box = div()
             .id("settings-format-output")
@@ -42837,7 +43781,7 @@ fn settings_formatter_section(
                             .whitespace_nowrap()
                             .text_size(px(9.))
                             .text_color(rgba(muted))
-                            .child(format!("{} · {}", test.language, test.command)),
+                            .child(meta),
                     ),
             );
         for line in preview {
@@ -42861,6 +43805,9 @@ fn settings_overlay(
     recording: Option<CommandId>,
     settings_language: &str,
     settings_lang_picker_open: bool,
+    formatter_lang_picker_open: bool,
+    formatter_path: Option<&Path>,
+    formatter_root: Option<&Path>,
     effective: &EffectiveSettingsView,
     formatter_test: Option<&FormatterTestState>,
     surface: u32,
@@ -42904,7 +43851,7 @@ fn settings_overlay(
     let history_visible =
         m("local history versions retention days capacity file limit snapshot undo replace");
     let format_visible = m(
-        "format formatter format on save rustfmt gofmt prettier clang-format black shfmt test command output error preview",
+        "format formatter formatting format on save rustfmt gofmt prettier biome oxfmt clang-format black ruff shfmt google-java-format taplo fantomas swift-format swiftformat jq xmllint custom command stdin stdout placeholders temp-file rust-edition test output error preview disable enable toggle",
     );
     let language_overrides_visible = m(
         "language overrides override editorconfig effective source tab size tabs spaces soft wrap",
@@ -43548,6 +44495,28 @@ fn settings_overlay(
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgba(muted))
+                                .child("Formatting"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-format-enabled",
+                            if settings.format_enabled { "On" } else { "Off" },
+                            settings.format_enabled,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| this.toggle_format_enabled(cx),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!format_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
                                 .child("Format on save"),
                         )
                         .child(settings_choice(
@@ -43557,22 +44526,16 @@ fn settings_overlay(
                             accent,
                             border,
                             cx,
-                            |this, cx| {
-                                this.settings.format_on_save = !this.settings.format_on_save;
-                                this.persist.settings(&this.settings);
-                                this.status = if this.settings.format_on_save {
-                                    "Format on save enabled".into()
-                                } else {
-                                    "Format on save disabled".into()
-                                };
-                                cx.notify();
-                            },
+                            |this, cx| this.toggle_format_on_save(cx),
                         )),
                 )
                 .when(format_visible, |el| {
                     el.child(settings_formatter_section(
                         settings,
                         settings_language,
+                        formatter_lang_picker_open,
+                        formatter_path,
+                        formatter_root,
                         formatter_test,
                         surface,
                         border,
@@ -45579,6 +46542,12 @@ fn main() {
                     return;
                 }
                 if keys.update(cx, |this, cx| this.snippet_key(&event.keystroke, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.update(cx, |this, cx| {
+                    this.formatter_picker_key(&event.keystroke, cx)
+                }) {
                     cx.stop_propagation();
                     return;
                 }

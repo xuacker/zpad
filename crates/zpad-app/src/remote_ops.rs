@@ -472,100 +472,104 @@ pub fn save_remote_doc(
         return;
     }
     let encoding = this.docs[doc_index].encoding;
-    if !this.format_busy && this.settings.format_on_save {
+    let doc_id = this.docs[doc_index].id;
+    if !this.format_busy && this.settings.format_enabled && this.settings.format_on_save {
         if let Some(model) = this.docs[doc_index].model().cloned() {
             let path = this.docs[doc_index].path.clone();
             let language = crate::document_language_id(cx, Some(&model), path.as_deref());
-            if let Some((language, program, rest)) = remote_formatter_argv(
-                &this.settings,
-                language.as_deref(),
-                path.as_deref(),
-                &loc,
-            ) {
-                let text = {
-                    let model = model.read(cx);
-                    let rope = model.buffer().rope();
-                    rope.text_for_range(0..rope.len())
-                };
-                if !text.trim().is_empty()
-                    && let Some(connection) = this.remote_conn(&loc.target)
-                {
-                    let doc_id = this.docs[doc_index].id;
-                    let version = model.read(cx).version();
-                    let parent = loc
-                        .parent()
-                        .map(|parent| parent.path)
-                        .unwrap_or_else(|| "/".into());
-                    let request = ExecRequest {
-                        program,
-                        args: rest,
-                        cwd: parent,
-                        env: Vec::new(),
-                        stdin: text.into_bytes(),
+            match remote_formatter_argv(&this.settings, language.as_deref(), &loc) {
+                Ok((_language, tool_name, program, rest)) => {
+                    let text = {
+                        let model = model.read(cx);
+                        let rope = model.buffer().rope();
+                        rope.text_for_range(0..rope.len())
                     };
-                    let save_loc = loc.clone();
-                    this.format_busy = true;
-                    this.status = format!("Formatting before save with {language}…");
-                    cx.notify();
-                    cx.spawn_in(window, async move |this, cx| {
-                        let result = tasks::run(tasks::TaskLane::Blocking, move || {
-                            run_remote_formatter(&connection, &request)
-                        })
-                        .await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.format_busy = false;
-                            if let Some(index) = this.doc_index_by_id(doc_id) {
-                                match &result {
-                                    Ok(formatted) => {
-                                        let formatted = history::normalize_lf(formatted);
-                                        if let Some(model) = this.docs[index].model().cloned() {
-                                            if model.read(cx).version() == version {
-                                                let current = {
-                                                    let model = model.read(cx);
-                                                    let rope = model.buffer().rope();
-                                                    rope.text_for_range(0..rope.len())
-                                                };
-                                                if formatted != current {
-                                                    let old_len = current.len();
-                                                    let _ = model.update(cx, |model, cx| {
-                                                        model.edit(
-                                                            vec![(0..old_len, formatted)],
-                                                            cx,
-                                                        )
-                                                    });
+                    if !text.trim().is_empty()
+                        && let Some(connection) = this.remote_conn(&loc.target)
+                    {
+                        let version = model.read(cx).version();
+                        let parent = loc
+                            .parent()
+                            .map(|parent| parent.path)
+                            .unwrap_or_else(|| "/".into());
+                        let request = ExecRequest {
+                            program,
+                            args: rest,
+                            cwd: parent,
+                            env: Vec::new(),
+                            stdin: text.into_bytes(),
+                        };
+                        let save_loc = loc.clone();
+                        this.format_busy = true;
+                        this.status = format!("Formatting with {tool_name} before save…");
+                        cx.notify();
+                        cx.spawn_in(window, async move |this, cx| {
+                            let result = tasks::run(tasks::TaskLane::Blocking, move || {
+                                run_remote_formatter(&connection, &request)
+                            })
+                            .await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.format_busy = false;
+                                if let Some(index) = this.doc_index_by_id(doc_id) {
+                                    match &result {
+                                        Ok(formatted) => {
+                                            let formatted = history::normalize_lf(formatted);
+                                            if let Some(model) = this.docs[index].model().cloned() {
+                                                if model.read(cx).version() == version {
+                                                    let current = {
+                                                        let model = model.read(cx);
+                                                        let rope = model.buffer().rope();
+                                                        rope.text_for_range(0..rope.len())
+                                                    };
+                                                    if formatted != current {
+                                                        let old_len = current.len();
+                                                        let _ = model.update(cx, |model, cx| {
+                                                            model.edit(
+                                                                vec![(0..old_len, formatted)],
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }
+                                                } else {
+                                                    this.format_warning.insert(
+                                                        doc_id,
+                                                        "format skipped: document edited during formatting"
+                                                            .into(),
+                                                    );
                                                 }
-                                            } else {
-                                                this.format_warning.insert(
-                                                    doc_id,
-                                                    "format skipped: document edited during formatting"
-                                                        .into(),
-                                                );
                                             }
                                         }
+                                        Err(err) => {
+                                            this.format_warning.insert(
+                                                doc_id,
+                                                format!("format failed ({tool_name}): {err}"),
+                                            );
+                                        }
                                     }
-                                    Err(err) => {
-                                        this.format_warning
-                                            .insert(doc_id, format!("format failed: {err}"));
-                                    }
+                                    start_remote_save(
+                                        this,
+                                        index,
+                                        save_loc,
+                                        false,
+                                        false,
+                                        encoding,
+                                        "Saved".to_string(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
                                 }
-                                start_remote_save(
-                                    this,
-                                    index,
-                                    save_loc,
-                                    false,
-                                    false,
-                                    encoding,
-                                    "Saved".to_string(),
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        });
-                    })
-                    .detach();
-                    return;
+                            });
+                        })
+                        .detach();
+                        return;
+                    }
                 }
+                Err(formatter::Resolution::Missing { message, .. }) => {
+                    this.format_warning
+                        .insert(doc_id, format!("format skipped: {message}"));
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2258,17 +2262,29 @@ fn run_remote_formatter(
 fn remote_formatter_argv(
     settings: &zpad_core::settings::Settings,
     language: Option<&str>,
-    path: Option<&std::path::Path>,
     loc: &RemoteLoc,
-) -> Option<(String, String, Vec<String>)> {
-    let (language, argv) = formatter::command_for_path(settings, language, path)?;
-    let name = file_name_remote_path(&loc.path);
-    let remote_argv: Vec<String> = argv
-        .iter()
-        .map(|arg| arg.replace("{path}", &loc.path).replace("{name}", &name))
-        .collect();
-    let (program, rest) = remote_argv.split_first()?;
-    Some((language, program.clone(), rest.to_vec()))
+) -> Result<(String, String, String, Vec<String>), formatter::Resolution> {
+    let remote_path = Path::new(&loc.path);
+    match formatter::resolve_remote(settings, language, remote_path) {
+        formatter::Resolution::Resolved(resolved) => {
+            let expanded =
+                formatter::expand_args(&resolved.argv, Some(remote_path), None, Some("2021"));
+            let Some((program, rest)) = expanded.split_first() else {
+                return Err(formatter::Resolution::NoTool {
+                    language: resolved.language,
+                    message: "No formatter command configured".into(),
+                    candidates: Vec::new(),
+                });
+            };
+            Ok((
+                resolved.language,
+                resolved.tool_name,
+                program.clone(),
+                rest.to_vec(),
+            ))
+        }
+        other => Err(other),
+    }
 }
 
 pub fn format_remote_document(
@@ -2276,6 +2292,11 @@ pub fn format_remote_document(
     selection_only: bool,
     cx: &mut Context<ZPad>,
 ) {
+    if !this.settings.format_enabled {
+        this.status = "Formatting is disabled in Settings".into();
+        cx.notify();
+        return;
+    }
     if this.format_busy {
         this.status = "Formatting is already in progress".into();
         cx.notify();
@@ -2308,16 +2329,15 @@ pub fn format_remote_document(
     };
     let path = this.docs[doc_index].path.clone();
     let language = crate::document_language_id(cx, Some(&model), path.as_deref());
-    let Some((language, program, rest)) =
-        remote_formatter_argv(&this.settings, language.as_deref(), path.as_deref(), &loc)
-    else {
-        this.status = format!(
-            "No formatter configured for {}",
-            language.unwrap_or_else(|| "this file".into())
-        );
-        cx.notify();
-        return;
-    };
+    let (_language, tool_name, program, rest) =
+        match remote_formatter_argv(&this.settings, language.as_deref(), &loc) {
+            Ok(command) => command,
+            Err(other) => {
+                this.status = other.message();
+                cx.notify();
+                return;
+            }
+        };
     let version = model.read(cx).version();
     let doc_id = this.docs[doc_index].id;
     let (range, input_text) = if selection_only {
@@ -2374,7 +2394,7 @@ pub fn format_remote_document(
         stdin: input_text.clone().into_bytes(),
     };
     this.format_busy = true;
-    this.status = format!("Formatting with {language} on {}…", loc.target);
+    this.status = format!("Formatting with {tool_name} on {}…", loc.target);
     cx.notify();
     cx.spawn(async move |this, cx| {
         let result = tasks::run(tasks::TaskLane::Blocking, move || {
@@ -2405,16 +2425,16 @@ pub fn format_remote_document(
                         rope.text_for_range(range.clone())
                     };
                     if formatted == current {
-                        this.status = "Already formatted".into();
+                        this.status = format!("Already formatted ({tool_name})");
                     } else {
                         match model.update(cx, |model, cx| {
                             model.edit(vec![(range.clone(), formatted)], cx)
                         }) {
                             Ok(_) => {
                                 this.status = if selection_only {
-                                    format!("Formatted selection with {language}")
+                                    format!("Formatted selection with {tool_name}")
                                 } else {
-                                    format!("Formatted document with {language}")
+                                    format!("Formatted document with {tool_name}")
                                 };
                             }
                             Err(err) => {
@@ -2424,7 +2444,7 @@ pub fn format_remote_document(
                     }
                 }
                 Err(err) => {
-                    this.status = format!("Format failed: {err}");
+                    this.status = format!("Format failed ({tool_name}): {err}");
                 }
             }
             cx.notify();

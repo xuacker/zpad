@@ -865,13 +865,27 @@ static id key for every row, restoring all On/Off and cycle settings pills
   `max_line_length` becomes an editor ruler, and the status bar reads the
   active model's effective tab width/insert-spaces. Built-in language
   overrides are serialized in settings.json and can be edited there.
-- **Formatting.** `zpad-core::formatter` runs configured argv with stdin/stdout
-  in its own Unix process group with a 10-second timeout (killing the group on
-  timeout) and quote-aware command-line parsing. Format Document/Selection
-  apply one model edit and keep the document EOL/encoding. Format on save runs
-  in the pre-save path before `start_save_raw`; failures set a per-document
-  warning surfaced when the save completes, and saves proceed unformatted so
-  closing/quit is never blocked.
+- **Formatting.** `zpad-core::formatter` ported Winc's external formatter
+  model: a preset catalogue (rustfmt, gofmt, Prettier, Biome, Oxfmt, Black,
+  Ruff, ClangFormat, swift-format, SwiftFormat, Taplo, shfmt,
+  google-java-format, Fantomas, jq, xmllint), project-marker auto detection
+  (`.prettierrc`, `biome.json`, `package.json`, `pyproject.toml`,
+  `.clang-format`, etc.), per-language selection (`auto`, preset id, `custom`,
+  `off`), a global `format_enabled` switch and a `format_on_save` switch.
+  Resolution reports installed/missing tools with install hints; commands may
+  use `{path}`/`{file}`/`{name}`/`{temp-file}`/`{rust-edition}` (Rust edition
+  comes from the nearest `Cargo.toml`/`rustfmt.toml`). argv runs without a
+  shell in its own Unix process group with a 10-second timeout, stdin/stdout
+  or in-place temp-file IO, and quote-aware parsing. Settings exposes tool
+  rows with selection, installed status, resolved preview and Test output;
+  command palette actions toggle formatting/format-on-save and jump to the
+  formatter selector. Format Document/Selection apply one model edit and keep
+  EOL/encoding. Format on save runs in the pre-save path before
+  `start_save_raw`; missing or failed formatters set a per-document warning
+  surfaced when the save completes, and saves proceed unformatted. Remote
+  formatting uses the same selection on the remote host. Settings schema v2
+  removes the old materialized default formatter table on migration so auto
+  detection takes over while preserving custom commands.
 - **Save line endings and file operations.** `BufferSnapshot::to_string()`
   derefs to the LF rope, so the persist worker now serializes with
   `snapshot.line_ending()`; this keeps CRLF/CR intact for EditorConfig and

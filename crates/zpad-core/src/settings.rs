@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_atomic;
 
 pub const FILE_NAME: &str = "settings.json";
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
@@ -335,11 +335,19 @@ pub struct Settings {
     pub history_max_total_mb: u32,
     #[serde(default = "default_history_max_file_mb")]
     pub history_max_file_mb: u32,
+    /// Enable external formatter integration (manual formatting and format on
+    /// save). When off, formatter commands are not run.
+    #[serde(default = "default_true")]
+    pub format_enabled: bool,
     /// Run the configured formatter before a manual save.
     #[serde(default)]
     pub format_on_save: bool,
-    /// Language id -> argv used to format stdin to stdout. `{path}` and
-    /// `{name}` are replaced in arguments.
+    /// Language id -> formatter selection: `auto`, `off`, a preset id (for
+    /// example `prettier`, `black`, `ruff`, `rustfmt`) or `custom`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub formatter_tools: BTreeMap<String, String>,
+    /// Language id -> argv used for `custom` formatters. `{path}`, `{file}`,
+    /// `{name}`, `{temp-file}` and `{rust-edition}` are expanded in arguments.
     #[serde(default = "default_formatters")]
     pub formatters: BTreeMap<String, Vec<String>>,
     #[serde(default = "default_language_overrides")]
@@ -430,7 +438,9 @@ impl Default for Settings {
             history_retention_days: default_history_retention_days(),
             history_max_total_mb: default_history_max_total_mb(),
             history_max_file_mb: default_history_max_file_mb(),
+            format_enabled: true,
             format_on_save: false,
+            formatter_tools: BTreeMap::new(),
             formatters: default_formatters(),
             language_overrides: default_language_overrides(),
             shortcuts: BTreeMap::new(),
@@ -457,10 +467,17 @@ fn default_history_max_file_mb() -> u32 {
     DEFAULT_HISTORY_MAX_FILE_MB
 }
 
-/// Formatter argv defaults keyed by language id. Users can override or
-/// empty any entry in settings.json; missing binaries are reported when the
-/// Format command runs.
+/// Default custom/legacy formatter commands. New installations use automatic
+/// preset detection instead, so this map starts empty; custom commands remain
+/// available under `formatter_tools[language] = "custom"`.
 pub fn default_formatters() -> BTreeMap<String, Vec<String>> {
+    BTreeMap::new()
+}
+
+/// The hard-coded formatter table shipped before automatic preset detection
+/// (version 1 settings). Used only to migrate old settings files so those
+/// entries fall back to the new automatic formatter selection.
+fn legacy_default_formatters() -> BTreeMap<String, Vec<String>> {
     let mut map = BTreeMap::new();
     let mut put = |id: &str, argv: Vec<&str>| {
         map.insert(
@@ -671,9 +688,20 @@ pub fn ensure(dir: &Path, settings: &Settings) -> Result<()> {
 
 impl Settings {
     pub fn normalize(&mut self) {
+        let loaded_schema = self.schema_version;
         if self.schema_version == 0 {
             self.schema_version = SCHEMA_VERSION;
         }
+        if loaded_schema < 2 {
+            // Version 1 materialized the hard-coded formatter table into
+            // every settings file. Drop those exact defaults so the new
+            // automatic preset/project detection applies; user-customized
+            // commands are preserved.
+            let legacy = legacy_default_formatters();
+            self.formatters
+                .retain(|language, argv| legacy.get(language) != Some(argv));
+        }
+        self.schema_version = SCHEMA_VERSION;
         if self.theme.is_empty() {
             self.theme = default_theme();
         }
@@ -784,6 +812,25 @@ impl Settings {
             }
         }
         self.formatters = formatters;
+        let mut tools = BTreeMap::new();
+        for (language, choice) in std::mem::take(&mut self.formatter_tools) {
+            let language = language.trim().to_ascii_lowercase();
+            let choice = choice.trim().to_ascii_lowercase();
+            if language.is_empty() || choice.is_empty() {
+                continue;
+            }
+            if matches!(choice.as_str(), "auto" | "off" | "custom") {
+                tools.insert(language, choice);
+            } else if crate::formatter::preset_by_id(&choice)
+                .is_some_and(|preset| preset.supports(&language))
+            {
+                tools.insert(language, choice);
+            }
+        }
+        tools.retain(|language, choice| {
+            choice != crate::formatter::CHOICE_CUSTOM || self.formatters.contains_key(language)
+        });
+        self.formatter_tools = tools;
         let mut overrides = BTreeMap::new();
         for (language, mut value) in std::mem::take(&mut self.language_overrides) {
             let language = language.trim().to_ascii_lowercase();
@@ -983,6 +1030,9 @@ mod tests {
         let settings = load(dir.path());
         assert_eq!(settings.theme, "system");
         assert_eq!(settings.background_tint_opacity, 75.0);
+        assert!(settings.format_enabled);
+        assert!(settings.formatter_tools.is_empty());
+        assert!(settings.formatters.is_empty());
         assert_eq!(settings.font_size, 13.0);
         assert_eq!(settings.large_file_view_mb, 20);
         assert!(!settings.highlight_invisible);
@@ -1031,6 +1081,73 @@ mod tests {
         };
         save(dir.path(), &settings).unwrap();
         assert_eq!(load(dir.path()).background_tint_opacity, 42.5);
+    }
+
+    #[test]
+    fn formatter_settings_migrate_and_normalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_default_rust = vec![
+            "rustfmt".to_string(),
+            "--emit".to_string(),
+            "stdout".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+        ];
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "formatters": {
+                "rust": old_default_rust,
+                "python": ["myfmt", "--stdin"],
+                "go": ["gofmt"]
+            },
+            "formatterTools": {
+                "RUST": " Rustfmt ",
+                "python": "custom",
+                "javascript": "prettier",
+                "json": "jq",
+                "shell": "off",
+                "ruby": "custom",
+                "typescript": "bogus"
+            }
+        });
+        fs::write(path(dir.path()), legacy.to_string()).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded.schema_version, 2);
+        // Exact legacy defaults are dropped so automatic detection applies.
+        assert!(!loaded.formatters.contains_key("rust"));
+        assert!(!loaded.formatters.contains_key("go"));
+        // User-defined custom commands survive.
+        assert_eq!(
+            loaded.formatters.get("python").unwrap(),
+            &vec!["myfmt".to_string(), "--stdin".to_string()]
+        );
+        assert_eq!(loaded.formatter_tools.get("python").map(String::as_str), Some("custom"));
+        assert_eq!(loaded.formatter_tools.get("rust").map(String::as_str), Some("rustfmt"));
+        assert_eq!(loaded.formatter_tools.get("javascript").map(String::as_str), Some("prettier"));
+        assert_eq!(loaded.formatter_tools.get("json").map(String::as_str), Some("jq"));
+        assert_eq!(loaded.formatter_tools.get("shell").map(String::as_str), Some("off"));
+        // Presets that do not support the language and custom choices without
+        // a saved command are removed.
+        assert!(!loaded.formatter_tools.contains_key("ruby"));
+        assert!(!loaded.formatter_tools.contains_key("typescript"));
+        assert!(loaded.format_enabled);
+
+        save(dir.path(), &loaded).unwrap();
+        let text = fs::read_to_string(path(dir.path())).unwrap();
+        assert!(text.contains("\"schemaVersion\": 2"));
+        assert!(!text.contains("--emit"));
+        assert_eq!(load(dir.path()).formatter_tools, loaded.formatter_tools);
+    }
+
+    #[test]
+    fn format_enabled_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            format_enabled: false,
+            ..Settings::default()
+        };
+        save(dir.path(), &settings).unwrap();
+        assert!(!load(dir.path()).format_enabled);
     }
 
     #[test]
