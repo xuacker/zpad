@@ -2778,6 +2778,54 @@ fn search_query_move_cursor(
     }
 }
 
+/// Applies text-field navigation, selection, insertion and deletion keys to a
+/// query string. Clipboard keys and modal shortcuts are handled by callers.
+fn query_field_key(
+    query: &mut String,
+    cursor: &mut usize,
+    anchor: &mut Option<usize>,
+    key: &gpui::Keystroke,
+) -> bool {
+    let primary = key.modifiers.control || key.modifiers.platform;
+    let alt = key.modifiers.alt;
+    match key.key.as_str() {
+        "a" if primary && !alt => {
+            *cursor = query.len();
+            *anchor = (!query.is_empty()).then_some(0);
+            true
+        }
+        "left" | "right" | "home" | "end" => {
+            search_query_move_cursor(
+                query,
+                cursor,
+                anchor,
+                &key.key,
+                key.modifiers.shift,
+                primary,
+            );
+            true
+        }
+        "backspace" => {
+            search_query_backspace(query, cursor, anchor);
+            true
+        }
+        "delete" => {
+            search_query_delete_forward(query, cursor, anchor);
+            true
+        }
+        _ if primary || alt || key.modifiers.platform => false,
+        _ => {
+            if let Some(text) = &key.key_char
+                && !text.chars().any(|ch| ch.is_control())
+            {
+                search_query_insert(query, cursor, anchor, text)
+            } else {
+                false
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitAxis {
     Horizontal,
@@ -6882,6 +6930,15 @@ struct ZPad {
     inline_rename: Option<InlineRename>,
     show_settings: bool,
     settings_query: String,
+    /// Focus handle of the Settings search box, focused on open and click.
+    settings_focus: gpui::FocusHandle,
+    /// Byte caret and optional selection anchor in `settings_query`.
+    settings_cursor: usize,
+    settings_anchor: Option<usize>,
+    /// Set when Settings opens so render can move focus once it is mounted.
+    settings_focus_pending: bool,
+    /// Tracks the Settings overlay closing so focus returns to the document.
+    settings_was_open: bool,
     show_recent: bool,
     show_recovery: bool,
     recovery_rows: Vec<RecoveryRow>,
@@ -7424,6 +7481,11 @@ impl ZPad {
             inline_rename: None,
             show_settings: false,
             settings_query: String::new(),
+            settings_focus: cx.focus_handle(),
+            settings_cursor: 0,
+            settings_anchor: None,
+            settings_focus_pending: false,
+            settings_was_open: false,
             show_recent: false,
             show_recovery: false,
             recovery_rows: Vec::new(),
@@ -9680,6 +9742,9 @@ impl ZPad {
     fn prepare_settings(&mut self, cx: &mut Context<Self>) {
         self.invalidate_effective_settings_cache();
         self.settings_query.clear();
+        self.settings_cursor = 0;
+        self.settings_anchor = None;
+        self.settings_focus_pending = true;
         self.settings_lang_picker_open = false;
         self.formatter_lang_picker_open = false;
         self.formatter_picker_open = false;
@@ -9815,7 +9880,7 @@ impl ZPad {
     fn open_formatter_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.prepare_settings(cx);
-        self.settings_query = "formatter".into();
+        self.set_settings_query("formatter");
         self.formatter_lang_picker_open = false;
         self.formatter_picker_open = false;
         self.show_command_palette = false;
@@ -17854,6 +17919,7 @@ impl ZPad {
         // while they are visible.
         if self.show_font_picker
             || self.prompt.is_some()
+            || self.dialog.is_some()
             || self.show_snippets
             || self.show_command_palette
             || self.show_diff
@@ -17861,30 +17927,89 @@ impl ZPad {
         {
             return false;
         }
-        if key.key == "escape"
-            || key.modifiers.control
-            || key.modifiers.alt
-            || key.modifiers.platform
-        {
-            return false;
+        let primary = key.modifiers.control || key.modifiers.platform;
+        let alt = key.modifiers.alt;
+        match key.key.as_str() {
+            "escape" => {
+                self.recording_shortcut = None;
+                self.show_settings = false;
+                cx.notify();
+                return true;
+            }
+            "c" if primary && !alt => {
+                if let Some((start, end)) = search_query_selection(
+                    &self.settings_query,
+                    self.settings_cursor,
+                    self.settings_anchor,
+                ) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.settings_query[start..end].to_string(),
+                    ));
+                }
+                return true;
+            }
+            "x" if primary && !alt => {
+                if let Some((start, end)) = search_query_selection(
+                    &self.settings_query,
+                    self.settings_cursor,
+                    self.settings_anchor,
+                ) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.settings_query[start..end].to_string(),
+                    ));
+                    search_query_backspace(
+                        &mut self.settings_query,
+                        &mut self.settings_cursor,
+                        &mut self.settings_anchor,
+                    );
+                    cx.notify();
+                }
+                return true;
+            }
+            "v" if primary && !alt => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && search_query_insert(
+                        &mut self.settings_query,
+                        &mut self.settings_cursor,
+                        &mut self.settings_anchor,
+                        &text,
+                    )
+                {
+                    cx.notify();
+                }
+                return true;
+            }
+            _ => {}
         }
-        if key.key == "backspace" {
-            self.settings_query.pop();
+        if query_field_key(
+            &mut self.settings_query,
+            &mut self.settings_cursor,
+            &mut self.settings_anchor,
+            key,
+        ) {
             cx.notify();
-            return true;
         }
-        if let Some(text) = &key.key_char
-            && !text.chars().any(|ch| ch.is_control())
-        {
-            self.settings_query.push_str(text);
-            cx.notify();
-            return true;
-        }
-        false
+        // Settings owns the keyboard while it is open so stray shortcuts
+        // cannot act on the document behind the modal.
+        true
+    }
+
+    fn set_settings_query(&mut self, query: &str) {
+        self.settings_query = query.to_string();
+        self.settings_cursor = self.settings_query.len();
+        self.settings_anchor = (!self.settings_query.is_empty()).then_some(0);
+    }
+
+    fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_cursor = clamp_tool_cursor(&self.settings_query, self.settings_cursor);
+        window.focus(&self.settings_focus, cx);
+        cx.notify();
     }
 
     fn clear_settings_query(&mut self, cx: &mut Context<Self>) {
         self.settings_query.clear();
+        self.settings_cursor = 0;
+        self.settings_anchor = None;
         cx.notify();
     }
 
@@ -30367,6 +30492,41 @@ impl Render for ZPad {
             }
         }
         self.search_was_open = self.search_open;
+        // Opening Settings from any path (toolbar, shortcut, command, or the
+        // formatter/LSP settings actions) puts the caret in the search box.
+        if self.show_settings && self.settings_focus_pending {
+            self.settings_focus_pending = false;
+            let view = cx.entity();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.show_settings {
+                        this.settings_cursor =
+                            clamp_tool_cursor(&this.settings_query, this.settings_cursor);
+                        window.focus(&this.settings_focus, cx);
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        // Closing Settings returns focus to the active document instead of
+        // leaving it on the removed search input.
+        if self.settings_was_open && !self.show_settings {
+            if window
+                .focused(cx)
+                .is_none_or(|handle| handle == self.settings_focus)
+            {
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if !this.show_settings {
+                            this.focus_active_document(window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        }
+        self.settings_was_open = self.show_settings;
         let t = self.theme.clone();
         let title_key = {
             use std::hash::{Hash as _, Hasher as _};
@@ -31357,6 +31517,10 @@ impl Render for ZPad {
                 el.child(settings_overlay(
                     &self.settings,
                     &self.settings_query,
+                    self.settings_cursor,
+                    self.settings_anchor,
+                    self.settings_focus.is_focused(window),
+                    &self.settings_focus,
                     self.recording_shortcut,
                     &settings_language,
                     settings_lang_picker_open,
@@ -35894,6 +36058,7 @@ fn search_input_content(
     cursor: usize,
     anchor: Option<usize>,
     focused: bool,
+    placeholder: &str,
     text: u32,
     muted: u32,
     accent: u32,
@@ -35906,7 +36071,7 @@ fn search_input_content(
             row = row.child(tool_cursor_bar(text));
         }
         return row
-            .child(div().text_color(rgba(muted)).child("Search…"))
+            .child(div().text_color(rgba(muted)).child(placeholder.to_string()))
             .into_any_element();
     }
     const MAX_VISIBLE_BYTES: usize = 180;
@@ -36345,7 +36510,14 @@ fn search_overlay_view(props: &SearchPanelProps, view: WeakEntity<ZPad>) -> impl
                             });
                         })
                         .child(search_input_content(
-                            query, cursor, anchor, focused, text, muted, accent,
+                            query,
+                            cursor,
+                            anchor,
+                            focused,
+                            "Search…",
+                            text,
+                            muted,
+                            accent,
                         )),
                 )
                 .when_some(filter_label, |el, label| {
@@ -45126,6 +45298,10 @@ fn settings_lsp_section(
 fn settings_overlay(
     settings: &Settings,
     query: &str,
+    query_cursor: usize,
+    query_anchor: Option<usize>,
+    query_focused: bool,
+    settings_focus: &gpui::FocusHandle,
     recording: Option<CommandId>,
     settings_language: &str,
     settings_lang_picker_open: bool,
@@ -45145,6 +45321,7 @@ fn settings_overlay(
     slider_bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
     cx: &mut Context<ZPad>,
 ) -> impl IntoElement {
+    let settings_focus = settings_focus.clone();
     let large_file_view_mb = settings.large_file_view_mb;
     let line_numbers_label = match settings.line_numbers.as_str() {
         "relative" => "Relative",
@@ -45322,19 +45499,38 @@ fn settings_overlay(
                     div()
                         .id("settings-search")
                         .h(px(32.))
+                        .flex_shrink_0()
                         .px(px(9.))
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .rounded(px(6.))
                         .bg(rgba(border))
+                        .border(px(1.))
+                        .border_color(rgba(if query_focused { accent } else { border }))
                         .text_size(px(12.))
                         .text_color(rgba(if filtering { text } else { muted }))
-                        .child(if filtering {
-                            format!("{}|", query.trim())
-                        } else {
-                            "Search settings…".to_string()
-                        })
+                        .overflow_hidden()
+                        .cursor_text()
+                        .track_focus(&settings_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus_settings_search(window, cx);
+                        }))
+                        .child(
+                            div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                                search_input_content(
+                                    query,
+                                    query_cursor,
+                                    query_anchor,
+                                    query_focused,
+                                    "Search settings…",
+                                    text,
+                                    muted,
+                                    accent,
+                                ),
+                            ),
+                        )
                         .when(filtering, |el| {
                             el.child(
                                 div()
@@ -45344,8 +45540,9 @@ fn settings_overlay(
                                     .cursor_pointer()
                                     .text_color(rgba(muted))
                                     .hover(move |style| style.bg(rgba(surface)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.clear_settings_query(cx);
+                                        this.focus_settings_search(window, cx);
                                     }))
                                     .child("×"),
                             )
@@ -51205,6 +51402,84 @@ mod tests {
         ));
         assert_eq!(query, "ax\nyb");
         assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn settings_query_field_keys_edit_selection_and_utf8() {
+        let parse = |text: &str| gpui::Keystroke::parse(text).unwrap();
+        let typed = |text: &str| gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: text.to_string(),
+            key_char: Some(text.to_string()),
+        };
+        let mut query = "formatter".to_string();
+        let mut cursor = query.len();
+        let mut anchor = Some(0);
+        // Preset settings queries open fully selected so typing replaces them.
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &typed("font")
+        ));
+        assert_eq!(query, "font");
+        assert_eq!(cursor, 4);
+        assert_eq!(anchor, None);
+
+        // Ctrl+A and editing keys work like a real text field.
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("ctrl-a")
+        ));
+        assert_eq!(search_query_selection(&query, cursor, anchor), Some((0, 4)));
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("backspace")
+        ));
+        assert_eq!((query.as_str(), cursor, anchor), ("", 0, None));
+
+        // Arrow/shift selection and UTF-8 insertion/deletion.
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &typed("中x")
+        ));
+        assert_eq!(query, "中x");
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("left")
+        ));
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("shift-left")
+        ));
+        assert_eq!(search_query_selection(&query, cursor, anchor), Some((0, 3)));
+        assert!(query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("delete")
+        ));
+        assert_eq!(query, "x");
+        assert_eq!(cursor, 0);
+        assert_eq!(anchor, None);
+        // Unhandled text/control keys are left to the caller to swallow.
+        assert!(!query_field_key(
+            &mut query,
+            &mut cursor,
+            &mut anchor,
+            &parse("ctrl-z")
+        ));
+        assert_eq!(query, "x");
     }
 
     #[test]

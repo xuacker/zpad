@@ -2729,7 +2729,7 @@ impl ZPad {
     pub(crate) fn open_lsp_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.prepare_settings(cx);
-        self.settings_query = "lsp".into();
+        self.set_settings_query("lsp");
         self.lsp_panel = None;
         self.show_command_palette = false;
         self.quick_open = false;

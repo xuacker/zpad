@@ -9257,7 +9257,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-app"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "anyhow",
  "arboard",
@@ -9308,11 +9308,11 @@ dependencies = [
 
 [[package]]
 name = "zpad-binary"
-version = "0.6.20"
+version = "0.6.21"
 
 [[package]]
 name = "zpad-core"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9339,7 +9339,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-lsp"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "globset",
  "libc",
@@ -9350,7 +9350,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-remote"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "anyhow",
  "ignore",
@@ -9363,7 +9363,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-search"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -9375,14 +9375,14 @@ dependencies = [
 
 [[package]]
 name = "zpad-server"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "zpad-remote",
 ]
 
 [[package]]
 name = "zpad-text"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "anyhow",
  "memchr",
@@ -9393,7 +9393,7 @@ dependencies = [
 
 [[package]]
 name = "zpad-theme"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "serde",
  "serde_json",
