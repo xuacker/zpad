@@ -886,6 +886,30 @@ static id key for every row, restoring all On/Off and cycle settings pills
   formatting uses the same selection on the remote host. Settings schema v2
   removes the old materialized default formatter table on migration so auto
   detection takes over while preserving custom commands.
+- **Language Server Protocol.** Added the `zpad-lsp` crate (adapted from
+  Winc's `winc-lsp`): JSON-RPC framing with bounded frames, child process
+  lifecycle with process-group termination, initialize/shutdown handshakes,
+  incremental/full document sync, watched-file registration, capabilities and
+  protocol decoders for diagnostics, navigation, completion, hover, signature
+  help, symbols, code actions, rename, formatting, inlay hints and semantic
+  tokens. `crates/zpad-app/src/lsp/` owns the runtime: it only activates when
+  requested (toolbar button, `Ctrl+Shift+P` command, or `LSP on launch`
+  setting, default off), resolves per-language commands or built-in server
+  presets (`lspCommands`), project roots with Cargo/Go/Python/TypeScript/LaTeX
+  markers, executable lookup/hints, shares server processes by
+  root/program/argv/env/init-options key, syncs open local documents
+  incrementally, pushes/pulls diagnostics into gpui-monaco markers and stores
+  problems/logs for the Language Servers panel. gpui-monaco providers bridge
+  the runtime into completion (+resolve), hover, definitions and references,
+  highlights, signature help, document symbols, code actions (+resolve and
+  command execution), rename, formatting, inlay hints and semantic tokens
+  (legend remapping). The settings schema gains `lsp_enabled`,
+  `lsp_inlay_hints`, `lsp_initialize_timeout` (5–600 s, default 15),
+  `lsp_commands` and `lsp_servers` (`settings`, `initializationOptions`,
+  `env`); Settings exposes them with language/server rows, installed badges,
+  and JSON/env prompt editors. Formatting falls back to the language server
+  when no external formatter resolves. Remote documents stay on local
+  external formatters; LSP servers run on the local host for local files.
 - **Save line endings and file operations.** `BufferSnapshot::to_string()`
   derefs to the LF rope, so the persist worker now serializes with
   `snapshot.line_ending()`; this keeps CRLF/CR intact for EditorConfig and

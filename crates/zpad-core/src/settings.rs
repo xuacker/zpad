@@ -138,6 +138,27 @@ impl RemoteHostConfig {
     }
 }
 
+/// Per-language-server configuration from `lsp.servers` (keyed by program
+/// name, for example `rust-analyzer`). `settings` answers the server's
+/// `workspace/configuration` queries, `initialization_options` is sent in
+/// the initialize request, and `env` is added to the server process.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspServerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialization_options: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl LspServerConfig {
+    pub fn is_empty(&self) -> bool {
+        self.settings.is_none() && self.initialization_options.is_none() && self.env.is_empty()
+    }
+}
+
 /// Every preference the rewrite persists. Field semantics mirror ZPad; the
 /// schema is the rewrite's own, so it deliberately does not promise to read
 /// or write the Go version's settings file.
@@ -353,6 +374,26 @@ pub struct Settings {
     #[serde(default = "default_language_overrides")]
     pub language_overrides: BTreeMap<String, LanguageOverride>,
 
+    /// Start the language server module on launch (default off). The toolbar
+    /// LSP button and `LSP: Toggle Language Servers` enable it for a session.
+    #[serde(default)]
+    pub lsp_enabled: bool,
+    /// Show inlay hints (inferred types and parameter names) from language
+    /// servers. Editor-level switch independent of the LSP module.
+    #[serde(default = "default_true")]
+    pub lsp_inlay_hints: bool,
+    /// Seconds to wait for a server's initialize handshake.
+    #[serde(default = "default_lsp_initialize_timeout")]
+    pub lsp_initialize_timeout: u64,
+    /// Language id -> language server command lines (run in order). An empty
+    /// list disables language servers for that language; a missing entry
+    /// selects the first installed built-in server automatically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lsp_commands: BTreeMap<String, Vec<String>>,
+    /// Program name -> server options.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lsp_servers: BTreeMap<String, LspServerConfig>,
+
     /// Action id -> accelerator. A missing action keeps its default; an
     /// empty string disables it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -443,6 +484,11 @@ impl Default for Settings {
             formatter_tools: BTreeMap::new(),
             formatters: default_formatters(),
             language_overrides: default_language_overrides(),
+            lsp_enabled: false,
+            lsp_inlay_hints: true,
+            lsp_initialize_timeout: default_lsp_initialize_timeout(),
+            lsp_commands: BTreeMap::new(),
+            lsp_servers: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             remote_hosts: Vec::new(),
         }
@@ -632,6 +678,14 @@ fn default_image_store() -> String {
 fn default_image_dir_mode() -> String {
     "app".into()
 }
+pub const DEFAULT_LSP_INITIALIZE_TIMEOUT: u64 = 15;
+pub const MIN_LSP_INITIALIZE_TIMEOUT: u64 = 5;
+pub const MAX_LSP_INITIALIZE_TIMEOUT: u64 = 600;
+
+fn default_lsp_initialize_timeout() -> u64 {
+    DEFAULT_LSP_INITIALIZE_TIMEOUT
+}
+
 fn default_true() -> bool {
     true
 }
@@ -844,6 +898,45 @@ impl Settings {
             }
         }
         self.language_overrides = overrides;
+        if !(MIN_LSP_INITIALIZE_TIMEOUT..=MAX_LSP_INITIALIZE_TIMEOUT)
+            .contains(&self.lsp_initialize_timeout)
+        {
+            self.lsp_initialize_timeout = DEFAULT_LSP_INITIALIZE_TIMEOUT;
+        }
+        let mut lsp_commands = BTreeMap::new();
+        for (language, commands) in std::mem::take(&mut self.lsp_commands) {
+            let language = language.trim().to_ascii_lowercase();
+            if language.is_empty() {
+                continue;
+            }
+            let commands: Vec<String> = commands
+                .into_iter()
+                .map(|command| command.trim().to_string())
+                .filter(|command| !command.is_empty())
+                .collect();
+            // Keep an empty list: it explicitly disables servers for this
+            // language (Winc's `false`/empty-list convention).
+            lsp_commands.insert(language, commands);
+        }
+        self.lsp_commands = lsp_commands;
+        let mut lsp_servers = BTreeMap::new();
+        for (name, mut config) in std::mem::take(&mut self.lsp_servers) {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            config.env = std::mem::take(&mut config.env)
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    let key = key.trim().to_string();
+                    (!key.is_empty()).then_some((key, value))
+                })
+                .collect();
+            if !config.is_empty() {
+                lsp_servers.insert(name, config);
+            }
+        }
+        self.lsp_servers = lsp_servers;
         normalize_string_list(&mut self.recent_files, MAX_RECENT_FILES);
         normalize_string_list(&mut self.recent_dirs, MAX_RECENT_FILES.min(10));
         self.recent_times
@@ -1081,6 +1174,70 @@ mod tests {
         };
         save(dir.path(), &settings).unwrap();
         assert_eq!(load(dir.path()).background_tint_opacity, 42.5);
+    }
+
+    #[test]
+    fn lsp_settings_defaults_and_normalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = load(dir.path());
+        assert!(!defaults.lsp_enabled);
+        assert!(defaults.lsp_inlay_hints);
+        assert_eq!(defaults.lsp_initialize_timeout, 15);
+        assert!(defaults.lsp_commands.is_empty());
+        assert!(defaults.lsp_servers.is_empty());
+
+        fs::write(
+            path(dir.path()),
+            r#"{
+                "lspEnabled": true,
+                "lspInlayHints": false,
+                "lspInitializeTimeout": 1,
+                "lspCommands": {
+                    "RUST": [" rust-analyzer ", "  "],
+                    "Python": [""],
+                    "": ["x"]
+                },
+                "lspServers": {
+                    " rust-analyzer ": {
+                        "settings": {"rust-analyzer": {"check": {"command": "clippy"}}},
+                        "initializationOptions": {"cargo": {"allFeatures": true}},
+                        "env": {"RUST_LOG": "info", " ": "ignored"}
+                    },
+                    "empty": {}
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.lsp_enabled);
+        assert!(!loaded.lsp_inlay_hints);
+        assert_eq!(loaded.lsp_initialize_timeout, 15);
+        assert_eq!(
+            loaded.lsp_commands.get("rust").unwrap(),
+            &vec!["rust-analyzer".to_string()]
+        );
+        assert_eq!(loaded.lsp_commands.get("python").unwrap().len(), 0);
+        assert!(!loaded.lsp_commands.contains_key(""));
+        let server = loaded.lsp_servers.get("rust-analyzer").unwrap();
+        assert_eq!(
+            server.settings.as_ref().unwrap()["rust-analyzer"]["check"]["command"],
+            "clippy"
+        );
+        assert_eq!(
+            server.initialization_options.as_ref().unwrap()["cargo"]["allFeatures"],
+            true
+        );
+        assert_eq!(server.env.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert_eq!(server.env.len(), 1);
+        assert!(!loaded.lsp_servers.contains_key("empty"));
+
+        save(dir.path(), &loaded).unwrap();
+        let text = fs::read_to_string(path(dir.path())).unwrap();
+        assert!(text.contains("\"lspEnabled\": true"));
+        assert!(text.contains("lspInitializeTimeout"));
+        let reloaded = load(dir.path());
+        assert_eq!(reloaded.lsp_commands, loaded.lsp_commands);
+        assert_eq!(reloaded.lsp_servers, loaded.lsp_servers);
     }
 
     #[test]

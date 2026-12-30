@@ -233,6 +233,37 @@ The current shell has:
   rules; missing or failed formatters are reported in the status bar while
   the unformatted text is saved. Remote documents use the same preset/custom
   selection on the remote host.
+- **Language Server Protocol (Winc-inspired LSP).** Off by default: enable it
+  for the current session with the toolbar **LSP** button or
+  `Ctrl+Shift+P` → `LSP: Toggle Language Servers`, or turn on **LSP on launch**
+  in Settings → Language servers to start it on every launch. A local LSP
+  client (ported from Winc's `winc-lsp`) runs language servers over JSON-RPC
+  stdin/stdout and exposes diagnostics (squiggles, overview ruler, problem
+  list), completion with lazy item resolution, hover markdown, signature help,
+  go to definition/declaration/type definition/implementation, references,
+  document highlights, document symbols, rename with prepare support, code
+  actions with lazy resolve and `workspace/executeCommand`, document/range
+  formatting (used as the Format Document/Selection fallback when no external
+  formatter applies), inlay hints, semantic tokens (full/delta/range), pull
+  and push diagnostics, watched files, `workspace/applyEdit`,
+  `window/showDocument`, progress and log messages. Built-in server presets
+  cover rust-analyzer, rust-glancer, Python (basedpyright, pyright, ty, pylsp,
+  ruff), clangd, gopls, typescript-language-server, tsc, oxlint,
+  vue-language-server, texlab and lua-language-server, with project-root
+  markers, install hints and PATH lookup. Settings → Language servers
+  (search `lsp`) configures **LSP on launch**, **Inlay hints**, **Initialize
+  timeout** (5–600 s), a per-language server chooser (Auto, built-in presets
+  with installed status, Custom command…, Disabled) and per-server JSON
+  options (`lspServers`: `settings` for `workspace/configuration`,
+  `initializationOptions`, `env`); `lspCommands` maps a language to command
+  lines (an empty list disables the language). The toolbar LSP button and
+  status bar **LSP** indicator open the Language Servers panel with server
+  state/progress, clickable Problems and server logs. Command palette entries
+  include `LSP: Toggle Language Servers`, `LSP: Restart Language Servers`,
+  `LSP: Show Language Servers`, `LSP: Show Problems`, `LSP: Show Server Log`
+  and `LSP: Open Language Server Settings…`. LSP starts with the document's
+  project root, tries incremental sync, and stops servers when disabled or
+  when the app exits.
 - **Sidebar file operations.** The workspace context menu adds Copy, Cut,
   Duplicate and Paste for single or multi-selected files/folders (Cut shows
   Paste (Move)). Duplicates use unique `name copy`/`name copy 2` names with

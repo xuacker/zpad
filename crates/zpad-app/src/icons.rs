@@ -24,3 +24,4 @@ pub const DIFF: &[u8] = include_bytes!("../assets/lucide/git-compare.svg");
 pub const MENU: &[u8] = include_bytes!("../assets/lucide/ellipsis-vertical.svg");
 pub const SETTINGS: &[u8] = include_bytes!("../assets/lucide/settings.svg");
 pub const REMOTE: &[u8] = include_bytes!("../assets/lucide/server.svg");
+pub const LSP: &[u8] = include_bytes!("../assets/lucide/braces.svg");

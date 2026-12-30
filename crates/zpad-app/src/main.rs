@@ -53,6 +53,7 @@ mod icons;
 mod image_cache;
 mod languages;
 mod large_file;
+mod lsp;
 mod mermaid;
 mod navigation;
 mod perf_log;
@@ -891,6 +892,11 @@ fn editor_options_for_language(
             color: None,
         }];
     }
+    // Language server semantic tokens color text when a server is active;
+    // without a semantic provider this is a no-op.
+    if !degrade {
+        options.semantic_highlighting = SemanticHighlighting::On;
+    }
     if degrade {
         // Monaco's large-file optimizations plus the scans that would
         // otherwise walk the whole buffer on the first frame: link
@@ -1084,6 +1090,11 @@ enum PromptKind {
     HistoryTotalMb,
     HistoryFileMb,
     FormatterCommand { language: String },
+    LspCommand { language: String },
+    LspInitializeTimeout,
+    LspServerSettings { server: String },
+    LspServerInitOptions { server: String },
+    LspServerEnv { server: String },
 }
 
 struct Prompt {
@@ -3184,6 +3195,12 @@ enum CommandId {
     ToggleFormatting,
     ToggleFormatOnSave,
     SelectFormatter,
+    LspToggle,
+    LspRestart,
+    LspShowServers,
+    LspShowProblems,
+    LspShowLog,
+    LspSettings,
     UndoWorkspaceReplace,
     ShowReplaceTransaction,
     ShowHistory,
@@ -3229,7 +3246,7 @@ enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [CommandId; 191] = [
+    const ALL: [CommandId; 197] = [
         CommandId::NewFile,
         CommandId::OpenFile,
         CommandId::OpenFolder,
@@ -3379,6 +3396,12 @@ impl CommandId {
         CommandId::ToggleFormatting,
         CommandId::ToggleFormatOnSave,
         CommandId::SelectFormatter,
+        CommandId::LspToggle,
+        CommandId::LspRestart,
+        CommandId::LspShowServers,
+        CommandId::LspShowProblems,
+        CommandId::LspShowLog,
+        CommandId::LspSettings,
         CommandId::UndoWorkspaceReplace,
         CommandId::ShowReplaceTransaction,
         CommandId::ShowHistory,
@@ -3574,6 +3597,12 @@ impl CommandId {
             CommandId::ToggleFormatting => "Format: Toggle Formatting",
             CommandId::ToggleFormatOnSave => "Format: Toggle Format on Save",
             CommandId::SelectFormatter => "Format: Select Formatter…",
+            CommandId::LspToggle => "LSP: Toggle Language Servers",
+            CommandId::LspRestart => "LSP: Restart Language Servers",
+            CommandId::LspShowServers => "LSP: Show Language Servers",
+            CommandId::LspShowProblems => "LSP: Show Problems",
+            CommandId::LspShowLog => "LSP: Show Server Log",
+            CommandId::LspSettings => "LSP: Open Language Server Settings…",
             CommandId::UndoWorkspaceReplace => "Workspace: Undo Last Replace",
             CommandId::ShowReplaceTransaction => "Workspace: Last Replace Transaction…",
             CommandId::ShowHistory => "File: Local History",
@@ -3770,6 +3799,12 @@ impl CommandId {
             CommandId::ToggleFormatting => "toggle-formatting",
             CommandId::ToggleFormatOnSave => "toggle-format-on-save",
             CommandId::SelectFormatter => "select-formatter",
+            CommandId::LspToggle => "lsp-toggle",
+            CommandId::LspRestart => "lsp-restart",
+            CommandId::LspShowServers => "lsp-show-servers",
+            CommandId::LspShowProblems => "lsp-show-problems",
+            CommandId::LspShowLog => "lsp-show-log",
+            CommandId::LspSettings => "lsp-settings",
             CommandId::UndoWorkspaceReplace => "undo-workspace-replace",
             CommandId::ShowReplaceTransaction => "show-replace-transaction",
             CommandId::ShowHistory => "show-history",
@@ -3888,8 +3923,8 @@ impl CommandId {
             CommandId::MoveLineUp => "alt-up",
             CommandId::MoveLineDown => "alt-down",
             CommandId::ToggleBookmark => "ctrl-f2",
-            CommandId::NextBookmark => "f2",
-            CommandId::PrevBookmark => "shift-f2",
+            CommandId::NextBookmark => "ctrl-alt-f2",
+            CommandId::PrevBookmark => "ctrl-alt-shift-f2",
             CommandId::ClearBookmarks => "ctrl-shift-f2",
             CommandId::InsertSequence => "ctrl-alt-n",
             CommandId::CompareOpenTabs => "ctrl-alt-d",
@@ -3998,8 +4033,8 @@ impl CommandId {
             CommandId::JoinLines => "Ctrl+J",
             CommandId::CommandPalette => "Ctrl+Shift+P",
             CommandId::ToggleBookmark => "Ctrl+F2",
-            CommandId::NextBookmark => "F2",
-            CommandId::PrevBookmark => "Shift+F2",
+            CommandId::NextBookmark => "Ctrl+Alt+F2",
+            CommandId::PrevBookmark => "Ctrl+Alt+Shift+F2",
             CommandId::ClearBookmarks => "Ctrl+Shift+F2",
             CommandId::InsertSequence => "Ctrl+Alt+N",
             CommandId::CompareOpenTabs => "Ctrl+Alt+D",
@@ -5643,6 +5678,7 @@ struct ToolbarProps {
     show_app_menu: bool,
     show_settings: bool,
     remote_active: bool,
+    lsp_active: bool,
     distraction_free: bool,
 }
 
@@ -5964,6 +6000,23 @@ impl Render for ToolbarView {
                 hover,
                 text,
             ))
+            .child(toolbar_button(
+                "lsp",
+                p.lsp_active,
+                {
+                    let view = view.clone();
+                    move |_, _window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.lsp_toggle_active(cx);
+                        });
+                    }
+                },
+                icons::LSP,
+                "Language servers (LSP)",
+                tooltip_colors,
+                hover,
+                text,
+            ))
             .child(div().flex_1())
             .child(toolbar_button(
                 "app-menu",
@@ -6109,6 +6162,8 @@ struct StatusBarProps {
     eol: Option<String>,
     version_text: String,
     remote_badge: Option<(String, bool)>,
+    lsp_label: Option<String>,
+    lsp_active: bool,
     distraction_free: bool,
     width: f32,
 }
@@ -6330,6 +6385,36 @@ impl Render for StatusBarView {
                         });
                     })
                     .child(label),
+            );
+        }
+        if let Some(label) = p.lsp_label.clone() {
+            let lsp_view = view.clone();
+            right = right.child(
+                div()
+                    .id("status-lsp")
+                    .h(px(18.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(rgba(if p.lsp_active { p.text } else { p.muted }))
+                    .hover(move |style| style.bg(rgba(p.hover)))
+                    .on_click(move |_, _window, cx| {
+                        let _ = lsp_view.update(cx, |this, cx| {
+                            this.open_lsp_panel(lsp::LspPanelTab::Servers, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(px(4.))
+                            .h(px(4.))
+                            .rounded(px(1.))
+                            .when(p.lsp_active, |dot| dot.bg(rgba(p.accent))),
+                    )
+                    .child(clip_text(&label, 34)),
             );
         }
         if status_visibility.language
@@ -6841,6 +6926,11 @@ struct ZPad {
     snippet_store: snippets::Store,
     snippet_completions: completion::SnippetCompletionStore,
     navigation: navigation::NavigationContext,
+    /// Shared language-server runtime and provider bridge.
+    lsp: lsp::LspHandle,
+    lsp_wake_rx: Option<async_channel::Receiver<()>>,
+    lsp_panel: Option<lsp::LspPanelTab>,
+    lsp_lang_picker_open: bool,
     /// Main window handle used to finish cross-file navigation from an
     /// editor event, where GPUI only supplies the app context.
     window_handle: gpui::AnyWindowHandle,
@@ -7128,6 +7218,8 @@ impl ZPad {
         instance_rx: Option<Receiver<Vec<String>>>,
         snippet_completions: completion::SnippetCompletionStore,
         navigation: navigation::NavigationContext,
+        lsp: lsp::LspHandle,
+        lsp_wake_rx: Option<async_channel::Receiver<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -7231,6 +7323,7 @@ impl ZPad {
             show_app_menu: false,
             show_settings: false,
             remote_active: false,
+            lsp_active: false,
             distraction_free: false,
         };
         let toolbar_app = app_weak.clone();
@@ -7375,6 +7468,10 @@ impl ZPad {
             snippet_store,
             snippet_completions,
             navigation,
+            lsp,
+            lsp_wake_rx,
+            lsp_panel: None,
+            lsp_lang_picker_open: false,
             window_handle: window.window_handle(),
             show_snippets: false,
             snippet_query: String::new(),
@@ -7594,6 +7691,7 @@ impl ZPad {
         };
 
         this.sync_snippet_completions();
+        this.start_lsp_runtime(cx);
         let restored_root = this.workspace.clone();
         this.set_workspace_root(restored_root, cx);
         // Watcher setup is deferred past the first presented frame; see
@@ -8646,8 +8744,22 @@ impl ZPad {
         let subscription = cx.subscribe(
             &model,
             move |this: &mut Self, _, event: &TextModelEvent, cx| {
-                if let TextModelEvent::Edited { version, .. } = event {
+                if let TextModelEvent::Edited {
+                    version,
+                    changes,
+                    is_eol_change,
+                    ..
+                } = event {
                     let index = slot.get();
+                    if index < this.docs.len() {
+                        this.lsp_on_document_edited(
+                            index,
+                            *version as usize,
+                            changes.as_ref(),
+                            *is_eol_change,
+                            cx,
+                        );
+                    }
                     let reloading = this
                         .docs
                         .get(index)
@@ -8722,6 +8834,7 @@ impl ZPad {
                         {
                             this.schedule_code_outline_refresh(index, cx);
                         }
+                        this.lsp_on_language_changed(index, cx);
                     }
                     cx.notify();
                 }
@@ -8769,6 +8882,7 @@ impl ZPad {
             self.invalidate_effective_settings_cache();
         }
         self.schedule_git_refresh(cx);
+        self.lsp_probe_document(doc_index, cx);
         cx.notify();
     }
 
@@ -9569,6 +9683,8 @@ impl ZPad {
         self.settings_lang_picker_open = false;
         self.formatter_lang_picker_open = false;
         self.formatter_picker_open = false;
+        self.lsp_lang_picker_open = false;
+        self.lsp_panel = None;
         self.formatter_test = None;
         let language = self
             .active_doc()
@@ -9959,6 +10075,9 @@ impl ZPad {
         let resolved = match resolution {
             formatter::Resolution::Resolved(resolved) => resolved,
             other => {
+                if self.lsp_format_document(doc_index, selection_only, cx) {
+                    return;
+                }
                 self.status = other.message();
                 cx.notify();
                 return;
@@ -11493,7 +11612,7 @@ impl ZPad {
         match outcome {
             OpenOutcome::Failed(err) => {
                 self.status = err;
-                self.remove_document_shell(doc_index);
+                self.remove_document_shell(doc_index, cx);
                 self.save_session(cx);
             }
             OpenOutcome::Qem {
@@ -11638,7 +11757,7 @@ impl ZPad {
         } = prepared;
         if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
             self.activate_doc(existing, window, cx);
-            self.remove_document_shell(doc_index);
+            self.remove_document_shell(doc_index, cx);
             self.save_session(cx);
             return;
         }
@@ -11709,7 +11828,7 @@ impl ZPad {
     ) {
         if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
             self.activate_doc(existing, window, cx);
-            self.remove_document_shell(doc_index);
+            self.remove_document_shell(doc_index, cx);
             self.save_session(cx);
             return;
         }
@@ -11717,7 +11836,7 @@ impl ZPad {
             Ok(snapshot) => Arc::new(snapshot),
             Err(err) => {
                 self.status = err.to_string();
-                self.remove_document_shell(doc_index);
+                self.remove_document_shell(doc_index, cx);
                 self.save_session(cx);
                 return;
             }
@@ -11726,7 +11845,7 @@ impl ZPad {
             && !utf8_prefix_ok(snapshot.bytes())
         {
             self.status = "Cannot open large file: invalid UTF-8".into();
-            self.remove_document_shell(doc_index);
+            self.remove_document_shell(doc_index, cx);
             self.save_session(cx);
             return;
         }
@@ -11736,7 +11855,7 @@ impl ZPad {
             Ok(large) => large,
             Err(err) => {
                 self.status = err.to_string();
-                self.remove_document_shell(doc_index);
+                self.remove_document_shell(doc_index, cx);
                 self.save_session(cx);
                 return;
             }
@@ -11777,7 +11896,7 @@ impl ZPad {
         let path = opened.path.clone();
         if let Some(existing) = self.find_ready_doc(&path, self.docs[doc_index].id) {
             self.activate_doc(existing, window, cx);
-            self.remove_document_shell(doc_index);
+            self.remove_document_shell(doc_index, cx);
             self.save_session(cx);
             return;
         }
@@ -11913,7 +12032,7 @@ impl ZPad {
     /// Drops a placeholder tab whose background open failed. The document is
     /// released by `drop_unused_docs`, which also renumbers the remaining
     /// document indices.
-    fn remove_document_shell(&mut self, doc_index: usize) {
+    fn remove_document_shell(&mut self, doc_index: usize, cx: &mut Context<Self>) {
         let mut positions: Vec<usize> = self
             .tabs
             .iter()
@@ -11925,7 +12044,7 @@ impl ZPad {
         for index in positions {
             let _ = self.remove_tab_at(index);
         }
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
     }
 
     fn evict_preview_tab(&mut self, cx: &mut Context<Self>) {
@@ -11941,7 +12060,7 @@ impl ZPad {
             return;
         };
         self.remove_tab_at(index);
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
         self.scroll_active_into_view();
     }
 
@@ -12809,6 +12928,7 @@ impl ZPad {
                 }
                 let was_read_only = self.docs[doc_index].read_only;
                 let old_path = self.docs[doc_index].path.replace(path.clone());
+                let rebound = old_path.as_ref() != Some(&path);
                 if old_path.as_ref() != Some(&path) {
                     if let Some(old) = old_path {
                         self.draft_by_path.remove(&old.display().to_string());
@@ -12826,6 +12946,11 @@ impl ZPad {
                     .language_for_path(&path)
                     .map(|language| gpui::SharedString::from(language.id.to_string()));
                 model.update(cx, |model, cx| model.set_language(language, cx));
+                if rebound {
+                    self.lsp_rebind_document(doc_index, cx);
+                } else {
+                    self.lsp_did_save(doc_index, cx);
+                }
                 // A substitution edit is applied above, so the saved version
                 // is the post-edit one; otherwise the captured version keeps
                 // edits made while the write was in flight dirty.
@@ -13309,7 +13434,7 @@ impl ZPad {
         if !self.tabs.iter().any(|tab| tab.doc == doc_index) {
             self.remove_draft(doc_index, cx);
         }
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
         if let Some(index) = self.focused_index() {
             self.focus_tab(index, window, cx);
         }
@@ -13850,7 +13975,7 @@ impl ZPad {
     /// Drops documents no tab shows any more, shifting the remaining tab
     /// references down. Without this, a closed 20 MB document kept its rope
     /// and editor alive for the rest of the session.
-    fn drop_unused_docs(&mut self) {
+    fn drop_unused_docs(&mut self, cx: &mut Context<Self>) {
         let used: HashSet<usize> = self.tabs.iter().map(|tab| tab.doc).collect();
         let mut unused: Vec<usize> = (0..self.docs.len())
             .filter(|index| !used.contains(index))
@@ -13878,16 +14003,16 @@ impl ZPad {
         self.diff_load_generation = self.diff_load_generation.wrapping_add(1);
         unused.sort_unstable_by(|a, b| b.cmp(a));
         for index in &unused {
-            if let Some(doc) = self.docs.get(*index) {
-                self.bookmarks.remove(&doc.id);
-                self.git_docs.remove(&doc.id);
-                if self
-                    .git_hunk_preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.doc_id == doc.id)
-                {
-                    self.git_hunk_preview = None;
-                }
+            let doc_id = self.docs[*index].id;
+            self.lsp_detach_document(doc_id, cx);
+            self.bookmarks.remove(&doc_id);
+            self.git_docs.remove(&doc_id);
+            if self
+                .git_hunk_preview
+                .as_ref()
+                .is_some_and(|preview| preview.doc_id == doc_id)
+            {
+                self.git_hunk_preview = None;
             }
         }
         for index in unused {
@@ -14384,7 +14509,7 @@ impl ZPad {
             }
         }
         self.clamp_panes();
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
         if let Some(index) = self.focused_index() {
             self.focus_tab(index, window, cx);
         }
@@ -14412,7 +14537,7 @@ impl ZPad {
             self.remove_tab_at(index);
         }
         self.clamp_panes();
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
         if let Some(index) = self.focused_index() {
             self.focus_tab(index, window, cx);
         }
@@ -14707,8 +14832,22 @@ impl ZPad {
         let subscription = cx.subscribe(
             &model,
             move |this: &mut Self, _, event: &TextModelEvent, cx| {
-                if matches!(event, TextModelEvent::Edited { .. }) {
+                if let TextModelEvent::Edited {
+                    version,
+                    changes,
+                    is_eol_change,
+                    ..
+                } = event {
                     let index = slot.get();
+                    if index < this.docs.len() {
+                        this.lsp_on_document_edited(
+                            index,
+                            *version as usize,
+                            changes.as_ref(),
+                            *is_eol_change,
+                            cx,
+                        );
+                    }
                     if index < this.docs.len() && !this.docs[index].suppress_edit_events {
                         this.docs[index].draft_gen += 1;
                         this.docs[index].draft_dirty = true;
@@ -14757,6 +14896,7 @@ impl ZPad {
                         {
                             this.schedule_code_outline_refresh(index, cx);
                         }
+                        this.lsp_on_language_changed(index, cx);
                     }
                     cx.notify();
                 }
@@ -14783,6 +14923,7 @@ impl ZPad {
         window.focus(&editor.focus_handle(cx), cx);
         self.status = "Switched to text mode".into();
         self.save_session(cx);
+        self.lsp_probe_document(doc_index, cx);
         cx.notify();
     }
 
@@ -18523,6 +18664,12 @@ impl ZPad {
             CommandId::ToggleFormatting => self.toggle_format_enabled(cx),
             CommandId::ToggleFormatOnSave => self.toggle_format_on_save(cx),
             CommandId::SelectFormatter => self.open_formatter_picker(cx),
+            CommandId::LspToggle => self.lsp_toggle_active(cx),
+            CommandId::LspRestart => self.lsp_restart(cx),
+            CommandId::LspShowServers => self.open_lsp_panel(lsp::LspPanelTab::Servers, cx),
+            CommandId::LspShowProblems => self.open_lsp_panel(lsp::LspPanelTab::Problems, cx),
+            CommandId::LspShowLog => self.open_lsp_panel(lsp::LspPanelTab::Log, cx),
+            CommandId::LspSettings => self.open_lsp_settings(cx),
             CommandId::UndoWorkspaceReplace => self.undo_workspace_replace(cx),
             CommandId::ShowReplaceTransaction => self.open_replace_transaction(cx),
             CommandId::ShowHistory => {
@@ -19138,7 +19285,9 @@ impl ZPad {
             _ => {}
         }
         if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
-            return false;
+            // Prompts are modal: swallow shortcuts so they cannot reach the
+            // editor behind the prompt.
+            return true;
         }
         if let Some(text) = &key.key_char
             && !text.chars().any(|ch| ch.is_control())
@@ -19218,6 +19367,14 @@ impl ZPad {
                 | PromptKind::HistoryFileMb
         );
         let is_formatter = matches!(prompt.kind, PromptKind::FormatterCommand { .. });
+        let is_lsp = matches!(
+            prompt.kind,
+            PromptKind::LspCommand { .. }
+                | PromptKind::LspInitializeTimeout
+                | PromptKind::LspServerSettings { .. }
+                | PromptKind::LspServerInitOptions { .. }
+                | PromptKind::LspServerEnv { .. }
+        );
         if !is_size
             && !is_line
             && !is_replace
@@ -19225,6 +19382,7 @@ impl ZPad {
             && !is_sequence
             && !is_numeric_setting
             && !is_formatter
+            && !is_lsp
             && (name.is_empty()
                 || name == "."
                 || name == ".."
@@ -19427,6 +19585,115 @@ impl ZPad {
                     }
                 }
             }
+            PromptKind::LspCommand { language } => {
+                let language = language.trim().to_ascii_lowercase();
+                self.lsp_lang_picker_open = false;
+                if name.is_empty() {
+                    self.settings
+                        .lsp_commands
+                        .insert(language.clone(), Vec::new());
+                    self.persist.settings(&self.settings);
+                    self.lsp_settings_changed(cx);
+                    self.status = format!("Language server disabled for {language}");
+                    Ok(())
+                } else if let Err(err) = zpad_core::formatter::parse_command_line(&name) {
+                    Err(format!("Invalid language server command: {err}"))
+                } else {
+                    self.settings
+                        .lsp_commands
+                        .insert(language.clone(), vec![name]);
+                    self.persist.settings(&self.settings);
+                    self.lsp_settings_changed(cx);
+                    self.status = format!("Language server for {language} updated");
+                    Ok(())
+                }
+            }
+            PromptKind::LspInitializeTimeout => match name.parse::<u64>() {
+                Ok(value)
+                    if (settings::MIN_LSP_INITIALIZE_TIMEOUT
+                        ..=settings::MAX_LSP_INITIALIZE_TIMEOUT)
+                        .contains(&value) =>
+                {
+                    self.settings.lsp_initialize_timeout = value;
+                    self.persist.settings(&self.settings);
+                    self.lsp_settings_changed(cx);
+                    self.status = format!("Language server initialize timeout: {value}s");
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "Enter seconds from {} to {}",
+                    settings::MIN_LSP_INITIALIZE_TIMEOUT,
+                    settings::MAX_LSP_INITIALIZE_TIMEOUT
+                )),
+            },
+            PromptKind::LspServerSettings { server } => (|| {
+                let server = server.trim().to_string();
+                let value = if name.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&name) {
+                        Ok(value) if value.is_object() => Some(value),
+                        Ok(_) => return Err("Server settings must be a JSON object".into()),
+                        Err(err) => return Err(format!("Invalid JSON: {err}")),
+                    }
+                };
+                let entry = self.settings.lsp_servers.entry(server.clone()).or_default();
+                entry.settings = value;
+                if entry.is_empty() {
+                    self.settings.lsp_servers.remove(&server);
+                }
+                self.persist.settings(&self.settings);
+                self.lsp_settings_changed(cx);
+                self.status = format!("Updated settings for {server}");
+                Ok(())
+            })(),
+            PromptKind::LspServerInitOptions { server } => (|| {
+                let server = server.trim().to_string();
+                let value = if name.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&name) {
+                        Ok(value) => Some(value),
+                        Err(err) => return Err(format!("Invalid JSON: {err}")),
+                    }
+                };
+                let entry = self.settings.lsp_servers.entry(server.clone()).or_default();
+                entry.initialization_options = value;
+                if entry.is_empty() {
+                    self.settings.lsp_servers.remove(&server);
+                }
+                self.persist.settings(&self.settings);
+                self.lsp_settings_changed(cx);
+                self.status = format!("Updated initialization options for {server}");
+                Ok(())
+            })(),
+            PromptKind::LspServerEnv { server } => (|| {
+                let server = server.trim().to_string();
+                let mut env = std::collections::BTreeMap::new();
+                for part in name.split([';', '\n']) {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let Some((key, value)) = part.split_once('=') else {
+                        return Err("Use KEY=VALUE entries separated by semicolons".into());
+                    };
+                    let key = key.trim();
+                    if key.is_empty() {
+                        return Err("Environment variable names cannot be empty".into());
+                    }
+                    env.insert(key.to_string(), value.trim().to_string());
+                }
+                let entry = self.settings.lsp_servers.entry(server.clone()).or_default();
+                entry.env = env;
+                if entry.is_empty() {
+                    self.settings.lsp_servers.remove(&server);
+                }
+                self.persist.settings(&self.settings);
+                self.lsp_settings_changed(cx);
+                self.status = format!("Updated environment for {server}");
+                Ok(())
+            })(),
             PromptKind::GotoLine => match name.parse::<usize>() {
                 Ok(number) if number > 0 => {
                     let Some(doc_index) = self.active_tab().map(|tab| tab.doc) else {
@@ -21887,7 +22154,7 @@ impl ZPad {
         for index in indices.into_iter().rev() {
             self.remove_tab_at(index);
         }
-        self.drop_unused_docs();
+        self.drop_unused_docs(cx);
         self.clamp_panes();
         self.save_session(cx);
     }
@@ -30378,6 +30645,7 @@ impl Render for ZPad {
                 show_app_menu: self.show_app_menu,
                 show_settings: self.show_settings,
                 remote_active: self.remote.overlay.is_some(),
+                lsp_active: self.lsp.is_active(),
                 distraction_free,
             };
             self.toolbar_view.update(cx, |view, cx| {
@@ -30503,6 +30771,10 @@ impl Render for ZPad {
             }
             indent_spaces.hash(&mut static_hasher);
             indent_size.hash(&mut static_hasher);
+            let lsp_snapshot = self.lsp_active_snapshot();
+            let lsp_bar_label = lsp_snapshot.bar_label();
+            lsp_snapshot.active.hash(&mut static_hasher);
+            lsp_bar_label.hash(&mut static_hasher);
             let static_key = static_hasher.finish();
             let static_changed = self.status_bar_static_key != Some(static_key);
 
@@ -30597,6 +30869,8 @@ impl Render for ZPad {
                         self.startup_ms.round() as u64
                     ),
                     remote_badge: self.remote_status_badge(),
+                    lsp_label: Some(lsp_bar_label.clone()),
+                    lsp_active: lsp_snapshot.active,
                     distraction_free,
                     width: status_bar_width,
                 };
@@ -30613,6 +30887,8 @@ impl Render for ZPad {
                 let line_numbers = self.settings.line_numbers != "off";
                 let auto_save = self.settings.auto_save;
                 let remote_badge_now = self.remote_status_badge();
+                let lsp_label_now = Some(lsp_snapshot.bar_label());
+                let lsp_active_now = lsp_snapshot.active;
                 self.status_bar_view.update(cx, move |view, cx| {
                     let p = &mut view.props;
                     let mut changed = false;
@@ -30662,6 +30938,14 @@ impl Render for ZPad {
                     }
                     if p.auto_save != auto_save {
                         p.auto_save = auto_save;
+                        changed = true;
+                    }
+                    if p.lsp_label != lsp_label_now {
+                        p.lsp_label = lsp_label_now.clone();
+                        changed = true;
+                    }
+                    if p.lsp_active != lsp_active_now {
+                        p.lsp_active = lsp_active_now;
                         changed = true;
                     }
                     if p.distraction_free != distraction_free {
@@ -31052,6 +31336,8 @@ impl Render for ZPad {
                 let settings_language = self.settings_language.clone();
                 let settings_lang_picker_open = self.settings_lang_picker_open;
                 let formatter_lang_picker_open = self.formatter_lang_picker_open;
+                let lsp_lang_picker_open = self.lsp_lang_picker_open;
+                let lsp_active = self.lsp.is_active();
                 let formatter_test = self.formatter_test.clone();
                 let (formatter_path, formatter_root) =
                     self.formatter_context(&settings_language, cx);
@@ -31075,6 +31361,8 @@ impl Render for ZPad {
                     &settings_language,
                     settings_lang_picker_open,
                     formatter_lang_picker_open,
+                    lsp_lang_picker_open,
+                    lsp_active,
                     formatter_path.as_deref(),
                     formatter_root.as_deref(),
                     &settings_effective,
@@ -31102,6 +31390,24 @@ impl Render for ZPad {
                     &language,
                     items,
                     self.formatter_picker_sel,
+                    t.surface,
+                    t.border,
+                    t.muted,
+                    t.accent,
+                    t.text,
+                    cx,
+                ))
+            })
+            .when(self.lsp_panel.is_some(), |el| {
+                let tab = self.lsp_panel.unwrap_or(lsp::LspPanelTab::Servers);
+                let snapshot = self.lsp_active_snapshot();
+                let problems = self.lsp.problems();
+                let log_text = self.lsp.log_text();
+                el.child(lsp_panel_overlay(
+                    tab,
+                    snapshot,
+                    problems,
+                    log_text,
                     t.surface,
                     t.border,
                     t.muted,
@@ -31284,6 +31590,19 @@ impl Render for ZPad {
                         PromptKind::HistoryFileMb => PromptKind::HistoryFileMb,
                         PromptKind::FormatterCommand { language } => PromptKind::FormatterCommand {
                             language: language.clone(),
+                        },
+                        PromptKind::LspCommand { language } => PromptKind::LspCommand {
+                            language: language.clone(),
+                        },
+                        PromptKind::LspInitializeTimeout => PromptKind::LspInitializeTimeout,
+                        PromptKind::LspServerSettings { server } => PromptKind::LspServerSettings {
+                            server: server.clone(),
+                        },
+                        PromptKind::LspServerInitOptions { server } => PromptKind::LspServerInitOptions {
+                            server: server.clone(),
+                        },
+                        PromptKind::LspServerEnv { server } => PromptKind::LspServerEnv {
+                            server: server.clone(),
                         },
                     },
                     value: prompt.value.clone(),
@@ -40632,6 +40951,17 @@ fn app_menu_overlay(
             ][..],
         ),
         (
+            "LSP",
+            &[
+                CommandId::LspToggle,
+                CommandId::LspRestart,
+                CommandId::LspShowServers,
+                CommandId::LspShowProblems,
+                CommandId::LspShowLog,
+                CommandId::LspSettings,
+            ][..],
+        ),
+        (
             "View",
             &[
                 CommandId::CommandPalette,
@@ -41070,6 +41400,11 @@ fn prompt_overlay(
         PromptKind::HistoryTotalMb => "Local history · capacity (MB)",
         PromptKind::HistoryFileMb => "Local history · max file size (MB)",
         PromptKind::FormatterCommand { .. } => "Formatter command",
+        PromptKind::LspCommand { .. } => "Language server command",
+        PromptKind::LspInitializeTimeout => "LSP · Initialize timeout",
+        PromptKind::LspServerSettings { .. } => "Language server · Settings JSON",
+        PromptKind::LspServerInitOptions { .. } => "Language server · Initialization options",
+        PromptKind::LspServerEnv { .. } => "Language server · Environment",
     };
     let placeholder = match &prompt.kind {
         PromptKind::LargeFileViewMb => format!(
@@ -41105,6 +41440,21 @@ fn prompt_overlay(
         PromptKind::HistoryFileMb => "1–200 MB".to_string(),
         PromptKind::FormatterCommand { language } => {
             format!("Command for {} (empty disables)", language_display_name(language))
+        }
+        PromptKind::LspCommand { language } => {
+            format!("Command for {} (empty disables)", lsp_language_label(language))
+        }
+        PromptKind::LspInitializeTimeout => {
+            format!(
+                "Seconds ({}–{})",
+                settings::MIN_LSP_INITIALIZE_TIMEOUT,
+                settings::MAX_LSP_INITIALIZE_TIMEOUT
+            )
+        }
+        PromptKind::LspServerSettings { .. } => "JSON object (empty clears)".to_string(),
+        PromptKind::LspServerInitOptions { .. } => "JSON value (empty clears)".to_string(),
+        PromptKind::LspServerEnv { .. } => {
+            "KEY=VALUE; KEY2=VALUE (empty clears)".to_string()
         }
         _ => "Type a name".to_string(),
     };
@@ -42888,6 +43238,7 @@ fn settings_language_overrides_section(
                         this.settings_language = id.clone();
                         this.settings_lang_picker_open = false;
                         this.formatter_lang_picker_open = false;
+                        this.lsp_lang_picker_open = false;
                         this.formatter_test = None;
                         cx.notify();
                     }))
@@ -42974,6 +43325,7 @@ fn settings_language_overrides_section(
                             this.settings_language = id_select.clone();
                             this.settings_lang_picker_open = false;
                             this.formatter_lang_picker_open = false;
+                            this.lsp_lang_picker_open = false;
                             this.formatter_test = None;
                             cx.notify();
                         }))
@@ -43799,6 +44151,978 @@ fn settings_formatter_section(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn lsp_panel_overlay(
+    tab: lsp::LspPanelTab,
+    snapshot: lsp::LspSnapshot,
+    problems: Vec<lsp::LspProblem>,
+    log_text: String,
+    surface: u32,
+    border: u32,
+    muted: u32,
+    accent: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let tab_button = |id: &'static str, label: String, target: lsp::LspPanelTab, active: bool| {
+        div()
+            .id(id)
+            .h(px(24.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(10.))
+            .when(active, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!active, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.lsp_panel = Some(target);
+                cx.notify();
+            }))
+            .child(label)
+    };
+    let problem_count = problems.len();
+    let body = match tab {
+        lsp::LspPanelTab::Servers => {
+            let mut body = div()
+                .id("lsp-servers-body")
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .max_h(px(420.))
+                .overflow_y_scroll();
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("lsp-panel-toggle")
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(rgba(if snapshot.active { border } else { accent }))
+                            .text_size(px(10.))
+                            .text_color(gpui::white())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lsp_toggle_active(cx);
+                            }))
+                            .child(if snapshot.active {
+                                "Disable for this session"
+                            } else {
+                                "Enable language servers"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("lsp-panel-restart")
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(rgba(border))
+                            .text_size(px(10.))
+                            .text_color(rgba(text))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgba(surface)))
+                            .on_click(cx.listener(|this, _, _, cx| this.lsp_restart(cx)))
+                            .child("Restart"),
+                    )
+                    .child(
+                        div()
+                            .id("lsp-panel-settings")
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(rgba(border))
+                            .text_size(px(10.))
+                            .text_color(rgba(text))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgba(surface)))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_lsp_settings(cx)))
+                            .child("Language server settings…"),
+                    ),
+            );
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(border))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgba(if snapshot.active {
+                                accent
+                            } else {
+                                muted
+                            }))
+                            .child(snapshot.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgba(muted))
+                            .child(snapshot.detail.clone()),
+                    ),
+            );
+            if snapshot.servers.is_empty() {
+                body = body.child(
+                    div()
+                        .p(px(8.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child(if snapshot.doc_error.is_some() {
+                            snapshot.doc_error.clone().unwrap_or_default()
+                        } else if snapshot.active {
+                            "No language server is running. Open a Rust, Python, Go, C/C++, TypeScript/JavaScript, Vue, Lua or LaTeX file with a matching language server installed.".to_string()
+                        } else {
+                            "Language servers are off. Enable them for this session or turn on LSP on launch in Settings.".to_string()
+                        }),
+                );
+            }
+            for server in snapshot.servers {
+                let color = match server.state {
+                    lsp::LspServerState::Ready => accent,
+                    lsp::LspServerState::Starting => muted,
+                    lsp::LspServerState::Failed => 0xFFF08A8A,
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(text))
+                                    .child(server.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgba(color))
+                                    .child(server.state.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgba(muted))
+                                    .child(format!("{} · {}", server.language, clip_text(&server.root.display().to_string(), 48))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(9.))
+                            .text_color(rgba(muted))
+                            .child(format!("{} · {} open document(s)", server.command_line, server.open_docs)),
+                    );
+                if let Some(error) = &server.error {
+                    row = row.child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgba(0xFFF08A8A))
+                            .child(error.clone()),
+                    );
+                }
+                for progress in &server.progress {
+                    row = row.child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgba(accent))
+                            .child(progress.clone()),
+                    );
+                }
+                body = body.child(row);
+            }
+            body.into_any_element()
+        }
+        lsp::LspPanelTab::Problems => {
+            let mut body = div()
+                .id("lsp-problems-body")
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .max_h(px(420.))
+                .overflow_y_scroll();
+            if problems.is_empty() {
+                body = body.child(
+                    div()
+                        .p(px(8.))
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child("No problems reported by language servers."),
+                );
+            }
+            for (index, problem) in problems.into_iter().enumerate() {
+                let (severity, color) = match problem.severity {
+                    0 => ("Error", 0xFFF08A8A),
+                    1 => ("Warning", 0xFFE8C97A),
+                    2 => ("Info", accent),
+                    _ => ("Hint", muted),
+                };
+                let name = problem
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let detail = format!(
+                    "{}:{}:{} · {}",
+                    name,
+                    problem.line + 1,
+                    problem.column + 1,
+                    problem.message
+                );
+                let source = match (&problem.source, &problem.code) {
+                    (Some(source), Some(code)) => format!("{source} ({code}) · {}", problem.server),
+                    (Some(source), None) => format!("{source} · {}", problem.server),
+                    (None, Some(code)) => format!("{code} · {}", problem.server),
+                    (None, None) => problem.server.clone(),
+                };
+                let problem_for_click = problem.clone();
+                body = body.child(
+                    div()
+                        .id(("lsp-problem-row", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .p(px(6.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(rgba(border))
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.lsp_jump_to_problem(problem_for_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(48.))
+                                .flex_shrink_0()
+                                .text_size(px(9.))
+                                .text_color(rgba(color))
+                                .child(severity),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgba(text))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(detail),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(rgba(muted))
+                                        .child(source),
+                                ),
+                        ),
+                );
+            }
+            body.into_any_element()
+        }
+        lsp::LspPanelTab::Log => {
+            let for_copy = log_text.clone();
+            let mut body = div()
+                .id("lsp-log-body")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .max_h(px(420.))
+                .overflow_y_scroll();
+            body = body.child(
+                div()
+                    .id("lsp-log-copy")
+                    .self_end()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(rgba(border))
+                    .text_size(px(9.))
+                    .text_color(rgba(text))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgba(surface)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(for_copy.clone()));
+                        this.status = "Copied language server log".into();
+                        cx.notify();
+                    }))
+                    .child("Copy log"),
+            );
+            if log_text.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgba(muted))
+                        .child("No log output yet."),
+                );
+            } else {
+                for line in log_text.lines().take(800) {
+                    body = body.child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(9.))
+                            .text_color(rgba(text))
+                            .child(line.to_string()),
+                    );
+                }
+            }
+            body.into_any_element()
+        }
+    };
+    div()
+        .id("lsp-panel-backdrop")
+        .absolute()
+        .inset(px(0.))
+        .flex()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .occlude()
+        .on_click(cx.listener(|this, _, _, cx| this.close_lsp_panel(cx)))
+        .child(
+            div()
+                .id("lsp-panel")
+                .absolute()
+                .top(px(72.))
+                .w(px(680.))
+                .max_h(px(620.))
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(14.))
+                .rounded(px(12.))
+                .bg(rgba(surface))
+                .border(px(1.))
+                .border_color(rgba(border))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .text_color(rgba(text))
+                                        .child("Language Servers"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgba(muted))
+                                        .child("LSP diagnostics and features for open files"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("lsp-panel-close")
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(10.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| this.close_lsp_panel(cx)))
+                                .child("Close"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(tab_button(
+                            "lsp-tab-servers",
+                            "Servers".to_string(),
+                            lsp::LspPanelTab::Servers,
+                            tab == lsp::LspPanelTab::Servers,
+                        ))
+                        .child(tab_button(
+                            "lsp-tab-problems",
+                            format!("Problems ({problem_count})"),
+                            lsp::LspPanelTab::Problems,
+                            tab == lsp::LspPanelTab::Problems,
+                        ))
+                        .child(tab_button(
+                            "lsp-tab-log",
+                            "Server log".to_string(),
+                            lsp::LspPanelTab::Log,
+                            tab == lsp::LspPanelTab::Log,
+                        )),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgba(muted))
+                        .child("Esc closes · Toolbar LSP button or Ctrl+Shift+P toggles language servers · Settings configures servers and options"),
+                ),
+        )
+}
+
+fn lsp_language_label(id: &str) -> String {
+    match id {
+        "rust" => "Rust".into(),
+        "python" => "Python".into(),
+        "c" => "C".into(),
+        "cpp" => "C++".into(),
+        "go" => "Go".into(),
+        "javascript" => "JavaScript".into(),
+        "typescript" => "TypeScript".into(),
+        "typescriptreact" => "TypeScript React".into(),
+        "javascriptreact" => "JavaScript React".into(),
+        "vue" => "Vue".into(),
+        "lua" => "Lua".into(),
+        "latex" => "LaTeX".into(),
+        other => language_display_name(other),
+    }
+}
+
+fn lsp_languages(settings: &Settings, current: &str) -> Vec<String> {
+    let mut languages: Vec<String> = Vec::new();
+    for server in zpad_lsp::SERVERS {
+        for language in server.languages {
+            let language = match *language {
+                "tsx" => "typescriptreact",
+                "jsx" => "javascriptreact",
+                other => other,
+            };
+            if !languages.iter().any(|existing| existing == language) {
+                languages.push(language.to_string());
+            }
+        }
+    }
+    for language in settings.lsp_commands.keys() {
+        if !languages.contains(language) {
+            languages.push(language.clone());
+        }
+    }
+    let current = current.trim().to_ascii_lowercase();
+    let current = match current.as_str() {
+        "tsx" => "typescriptreact".to_string(),
+        "jsx" => "javascriptreact".to_string(),
+        _ => current,
+    };
+    if !current.is_empty() && !languages.contains(&current) {
+        languages.insert(0, current);
+    }
+    languages
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_lsp_section(
+    settings: &Settings,
+    settings_language: &str,
+    picker_open: bool,
+    active: bool,
+    path: Option<&Path>,
+    root: Option<&Path>,
+    surface: u32,
+    border: u32,
+    muted: u32,
+    accent: u32,
+    text: u32,
+    cx: &mut Context<ZPad>,
+) -> impl IntoElement {
+    let language = settings_language.trim().to_ascii_lowercase();
+    let language = match language.as_str() {
+        "tsx" => "typescriptreact".to_string(),
+        "jsx" => "javascriptreact".to_string(),
+        _ => language,
+    };
+    let display = lsp_language_label(&language);
+    let languages = lsp_languages(settings, &language);
+    let preview = lsp::preview_plan(settings, &language, path, root);
+    let commands = settings.lsp_commands.get(&language);
+    let custom_line = commands.and_then(|commands| {
+        let first = commands.first()?;
+        zpad_lsp::server_with_command(&language, first)
+            .is_none()
+            .then(|| first.clone())
+    });
+    let mut section = div()
+        .id("settings-lsp-section")
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(text))
+                                .child(format!("Language server for {display}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(muted))
+                                .child("Automatic detection, a built-in server, a custom command, or disabled."),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("configure-lsp-button")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(rgba(border))
+                        .text_size(px(10.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let language = this.settings_language.clone();
+                            this.configure_lsp_command_for(language, cx);
+                        }))
+                        .child("Edit command…"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(muted))
+                        .child("Language"),
+                )
+                .child(
+                    div()
+                        .id("lsp-language-select")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .bg(rgba(border))
+                        .text_size(px(11.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lsp_lang_picker_open = !this.lsp_lang_picker_open;
+                            cx.notify();
+                        }))
+                        .child(display.clone())
+                        .child("▾"),
+                ),
+        );
+    if picker_open {
+        let mut picker = div()
+            .id("lsp-language-picker")
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .p(px(5.))
+            .rounded(px(6.))
+            .bg(rgba(border));
+        for (index, id) in languages.iter().enumerate() {
+            let id_for_click = id.clone();
+            let selected = *id == language;
+            picker = picker.child(
+                div()
+                    .id(("lsp-language-option", index))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .when(selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                    .when(!selected, |el| el.bg(rgba(surface)).text_color(rgba(text)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_language = id_for_click.clone();
+                        this.lsp_lang_picker_open = false;
+                        this.formatter_lang_picker_open = false;
+                        this.formatter_test = None;
+                        cx.notify();
+                    }))
+                    .child(lsp_language_label(id)),
+            );
+        }
+        section = section.child(picker);
+    }
+    let (status_color, status_title) = match preview.installed {
+        Some(true) => (accent, format!("{} · ready", preview.title)),
+        Some(false) if preview.title == "Unavailable" => (0xFFF08A8A, preview.title.clone()),
+        Some(false) => (0xFFF08A8A, format!("{} · unavailable", preview.title)),
+        None => (muted, preview.title.clone()),
+    };
+    let mut status_box = div()
+        .id("lsp-status")
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .p(px(7.))
+        .rounded(px(6.))
+        .bg(rgba(border))
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgba(status_color))
+                .child(status_title),
+        )
+        .child(
+            div()
+                .font_family("monospace")
+                .text_size(px(10.))
+                .text_color(rgba(text))
+                .child(preview.detail.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(9.))
+                .text_color(rgba(if active { accent } else { muted }))
+                .child(if active {
+                    "Language servers are enabled for this session."
+                } else {
+                    "Language servers are off for this session. Toggle the LSP button in the toolbar or run LSP: Toggle Language Servers from Ctrl+Shift+P."
+                }),
+        );
+    if !settings.lsp_enabled {
+        status_box = status_box.child(
+            div()
+                .text_size(px(9.))
+                .text_color(rgba(muted))
+                .child("LSP on launch is off; turn it on above to start language servers automatically on future launches."),
+        );
+    }
+    section = section.child(status_box);
+    let lang_rows = language.clone();
+    let mut rows = div().flex().flex_col().gap(px(4.));
+    let auto_selected = commands.is_none();
+    let auto_installed = zpad_lsp::auto_servers(&language).find(|server| {
+        lsp::server_program_available(settings, server.name)
+    });
+    let auto_detail = match auto_installed {
+        Some(server) => format!("Detects an installed server · found {}", server.name),
+        None => format!("Detects an installed server · none found for {display}"),
+    };
+    let lang_auto = lang_rows.clone();
+    rows = rows.child(
+        div()
+            .id("lsp-server-auto")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(auto_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!auto_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.lsp_set_language_choice(&lang_auto, lsp::LspChoiceKind::Auto, cx);
+            }))
+            .child(if auto_selected { "●" } else { "○" })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.)).child("Auto (recommended)"))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .when(auto_selected, |el| el.text_color(gpui::white()))
+                            .when(!auto_selected, |el| el.text_color(rgba(muted)))
+                            .child(auto_detail),
+                    ),
+            )
+            .child(if auto_selected { "✓" } else { "" }),
+    );
+    for (index, server) in zpad_lsp::servers_for(&language).enumerate() {
+        let installed = lsp::server_program_available(settings, server.name);
+        let command_line = server.command_line();
+        let selected = commands.is_some_and(|commands| {
+            commands.len() == 1 && commands[0].trim() == command_line
+        });
+        let row_language = lang_rows.clone();
+        let detail = if installed {
+            command_line.clone()
+        } else {
+            format!("{} · {}", command_line, server.install_hint)
+        };
+        let command_for_click = command_line.clone();
+        rows = rows.child(
+            div()
+                .id(("lsp-server-preset", index))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(7.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+                .when(!selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+                .hover(move |style| style.bg(rgba(surface)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.lsp_set_language_choice(
+                        &row_language,
+                        lsp::LspChoiceKind::Command(command_for_click.clone()),
+                        cx,
+                    );
+                }))
+                .child(if selected { "●" } else { "○" })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_size(px(11.)).child(server.name))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(surface))
+                                        .text_size(px(8.))
+                                        .when(installed, |el| el.text_color(rgba(accent)))
+                                        .when(!installed, |el| el.text_color(rgba(0xFFF08A8A)))
+                                        .child(if installed { "Installed" } else { "Not installed" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .when(selected, |el| el.text_color(gpui::white()))
+                                .when(!selected, |el| el.text_color(rgba(muted)))
+                                .child(detail),
+                        ),
+                )
+                .child(if selected { "✓" } else { "" }),
+        );
+    }
+    let custom_selected = custom_line.is_some();
+    let custom_detail = custom_line
+        .clone()
+        .unwrap_or_else(|| "Any executable with --stdio · language server options supported".into());
+    let lang_custom = lang_rows.clone();
+    rows = rows.child(
+        div()
+            .id("lsp-server-custom")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(custom_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!custom_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.configure_lsp_command_for(lang_custom.clone(), cx);
+            }))
+            .child(if custom_selected { "●" } else { "○" })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.)).child("Custom command…"))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(9.))
+                            .when(custom_selected, |el| el.text_color(gpui::white()))
+                            .when(!custom_selected, |el| el.text_color(rgba(muted)))
+                            .child(custom_detail),
+                    ),
+            )
+            .child(if custom_selected { "✓" } else { "" }),
+    );
+    let off_selected = commands.is_some_and(Vec::is_empty);
+    let lang_off = lang_rows.clone();
+    rows = rows.child(
+        div()
+            .id("lsp-server-off")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .p(px(7.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(off_selected, |el| el.bg(rgba(accent)).text_color(gpui::white()))
+            .when(!off_selected, |el| el.bg(rgba(border)).text_color(rgba(text)))
+            .hover(move |style| style.bg(rgba(surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.lsp_set_language_choice(&lang_off, lsp::LspChoiceKind::Disabled, cx);
+            }))
+            .child(if off_selected { "●" } else { "○" })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.)).child("Disabled"))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .when(off_selected, |el| el.text_color(gpui::white()))
+                            .when(!off_selected, |el| el.text_color(rgba(muted)))
+                            .child("Do not start a language server for this language"),
+                    ),
+            )
+            .child(if off_selected { "✓" } else { "" }),
+    );
+    section = section.child(
+        div()
+            .id("lsp-server-list")
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .p(px(3.))
+            .rounded(px(6.))
+            .bg(rgba(surface))
+            .child(rows),
+    );
+    if let Some(server) = preview.server_name.clone() {
+        let config = settings.lsp_servers.get(&server).cloned().unwrap_or_default();
+        let summary = format!(
+            "{} settings · {} init options · {} env",
+            if config.settings.is_some() { "1" } else { "0" },
+            if config.initialization_options.is_some() { "1" } else { "0" },
+            config.env.len()
+        );
+        let server_settings = server.clone();
+        let server_init = server.clone();
+        let server_env = server;
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(text))
+                                .child(format!("Options for {server_settings}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgba(muted))
+                                .child(summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("lsp-server-settings-button")
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(rgba(border))
+                        .text_size(px(9.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.configure_lsp_server_field(server_settings.clone(), 0, cx);
+                        }))
+                        .child("Settings JSON…"),
+                )
+                .child(
+                    div()
+                        .id("lsp-server-init-button")
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(rgba(border))
+                        .text_size(px(9.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.configure_lsp_server_field(server_init.clone(), 1, cx);
+                        }))
+                        .child("Init…"),
+                )
+                .child(
+                    div()
+                        .id("lsp-server-env-button")
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(rgba(border))
+                        .text_size(px(9.))
+                        .text_color(rgba(text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgba(surface)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.configure_lsp_server_field(server_env.clone(), 2, cx);
+                        }))
+                        .child("Env…"),
+                ),
+        );
+    }
+    section.child(
+        div()
+            .text_size(px(9.))
+            .text_color(rgba(muted))
+            .child("Servers run locally with the document's project as their working directory. Diagnostics, completion, hover, definitions, references, rename, code actions, formatting, symbols and inlay hints are provided through the editor providers."),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn settings_overlay(
     settings: &Settings,
     query: &str,
@@ -43806,6 +45130,8 @@ fn settings_overlay(
     settings_language: &str,
     settings_lang_picker_open: bool,
     formatter_lang_picker_open: bool,
+    lsp_lang_picker_open: bool,
+    lsp_active: bool,
     formatter_path: Option<&Path>,
     formatter_root: Option<&Path>,
     effective: &EffectiveSettingsView,
@@ -43852,6 +45178,9 @@ fn settings_overlay(
         m("local history versions retention days capacity file limit snapshot undo replace");
     let format_visible = m(
         "format formatter formatting format on save rustfmt gofmt prettier biome oxfmt clang-format black ruff shfmt google-java-format taplo fantomas swift-format swiftformat jq xmllint custom command stdin stdout placeholders temp-file rust-edition test output error preview disable enable toggle",
+    );
+    let lsp_visible = m(
+        "lsp language server language servers rust-analyzer rust-glancer clangd gopls pyright basedpyright typescript-language-server vue-language-server lua-language-server texlab inlay hints diagnostics completion rename code action semantic tokens initialize timeout auto custom disabled",
     );
     let language_overrides_visible = m(
         "language overrides override editorconfig effective source tab size tabs spaces soft wrap",
@@ -44537,6 +45866,113 @@ fn settings_overlay(
                         formatter_path,
                         formatter_root,
                         formatter_test,
+                        surface,
+                        border,
+                        muted,
+                        accent,
+                        text,
+                        cx,
+                    ))
+                })
+                .child(div().when(filtering, |el| el.hidden()).h(px(1.)).bg(rgba(border)))
+                .child(
+                    div()
+                        .when(!lsp_visible, |el| el.hidden())
+                        .text_size(px(12.))
+                        .text_color(rgba(muted))
+                        .child("Language servers (LSP)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!lsp_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("LSP on launch"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-lsp-enabled",
+                            if settings.lsp_enabled { "On" } else { "Off" },
+                            settings.lsp_enabled,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.lsp_set_default_enabled(!this.settings.lsp_enabled, cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!lsp_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Inlay hints"),
+                        )
+                        .child(settings_choice(
+                            "setting-choice-lsp-inlay-hints",
+                            if settings.lsp_inlay_hints { "On" } else { "Off" },
+                            settings.lsp_inlay_hints,
+                            accent,
+                            border,
+                            cx,
+                            |this, cx| {
+                                this.lsp_set_inlay_hints(!this.settings.lsp_inlay_hints, cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .when(!lsp_visible, |el| el.hidden())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgba(muted))
+                                .child("Initialize timeout"),
+                        )
+                        .child(
+                            div()
+                                .id("lsp-initialize-timeout-button")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(rgba(border))
+                                .text_size(px(11.))
+                                .text_color(rgba(text))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgba(surface)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_prompt(
+                                        PromptKind::LspInitializeTimeout,
+                                        this.settings.lsp_initialize_timeout.to_string(),
+                                        cx,
+                                    );
+                                }))
+                                .child(format!("{}s", settings.lsp_initialize_timeout)),
+                        ),
+                )
+                .when(lsp_visible, |el| {
+                    el.child(settings_lsp_section(
+                        settings,
+                        settings_language,
+                        lsp_lang_picker_open,
+                        lsp_active,
+                        formatter_path,
+                        formatter_root,
                         surface,
                         border,
                         muted,
@@ -46429,6 +47865,16 @@ fn main() {
         let snippet_completions = completion::SnippetCompletionStore::default();
         completion::register_snippet_completion_provider(cx, snippet_completions.clone());
         let navigation = navigation::NavigationContext::default();
+        let lsp_init = lsp::LspHandle::new();
+        let lsp_handle = lsp_init.handle.clone();
+        lsp::register_providers(cx, lsp_handle.clone());
+        navigation.set_lsp_handle(lsp_handle.clone());
+        let lsp_for_command = lsp_handle.clone();
+        let _lsp_command = gpui_monaco::register_command(
+            cx,
+            "zpad.lsp.executeCommand",
+            move |arguments, _cx| lsp_for_command.execute_code_action_command(arguments),
+        );
         navigation::register_providers(cx, navigation.clone());
         gpui_monaco::set_model_resolver(cx, navigation::resolve_model_for_uri);
         let snippet_completions_for_window = snippet_completions;
@@ -46436,6 +47882,8 @@ fn main() {
         cx.open_window(options, move |window, cx| {
             let snippet_completions = snippet_completions_for_window.clone();
             let navigation = navigation_for_window.clone();
+            let lsp_handle = lsp_handle.clone();
+            let lsp_wake_rx = Some(lsp_init.wake_rx);
             let view = cx.new(|cx| {
                 ZPad::new(
                     settings.clone(),
@@ -46446,6 +47894,8 @@ fn main() {
                     instance_rx.take(),
                     snippet_completions,
                     navigation,
+                    lsp_handle,
+                    lsp_wake_rx,
                     window,
                     cx,
                 )
@@ -46547,6 +47997,12 @@ fn main() {
                 }
                 if keys.update(cx, |this, cx| {
                     this.formatter_picker_key(&event.keystroke, cx)
+                }) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.update(cx, |this, cx| {
+                    this.lsp_panel_key(&event.keystroke, cx)
                 }) {
                     cx.stop_propagation();
                     return;

@@ -53,6 +53,7 @@ pub struct NavigationContext {
 struct NavigationState {
     workspace_root: Option<PathBuf>,
     show_hidden: bool,
+    lsp: Option<crate::lsp::LspHandle>,
 }
 
 impl NavigationContext {
@@ -62,6 +63,15 @@ impl NavigationContext {
 
     pub fn set_show_hidden(&self, show_hidden: bool) {
         self.inner.borrow_mut().show_hidden = show_hidden;
+    }
+
+    pub fn set_lsp_handle(&self, lsp: crate::lsp::LspHandle) {
+        self.inner.borrow_mut().lsp = Some(lsp);
+    }
+
+    fn lsp_serves(&self, resource: &str, feature: fn(&zpad_lsp::Capabilities) -> bool) -> bool {
+        let lsp = self.inner.borrow().lsp.clone();
+        lsp.is_some_and(|lsp| lsp.serves_with(resource, feature))
     }
 
     fn snapshot(&self) -> (Option<PathBuf>, bool) {
@@ -630,6 +640,12 @@ impl DefinitionProvider for ZPadDefinitionProvider {
         position: PointUtf16,
         cx: &mut App,
     ) -> Task<anyhow::Result<Vec<Location>>> {
+        if self
+            .state
+            .lsp_serves(context.resource.as_ref(), |caps| caps.definition)
+        {
+            return Task::ready(Ok(Vec::new()));
+        }
         let started = perf_enabled().then(Instant::now);
         let Some(inputs) = collect_query_inputs(context, position, &self.state, cx) else {
             return Task::ready(Ok(Vec::new()));
@@ -662,6 +678,12 @@ impl ReferenceProvider for ZPadReferenceProvider {
         reference_context: ReferenceContext,
         cx: &mut App,
     ) -> Task<anyhow::Result<Vec<Location>>> {
+        if self
+            .state
+            .lsp_serves(context.resource.as_ref(), |caps| caps.references)
+        {
+            return Task::ready(Ok(Vec::new()));
+        }
         let started = perf_enabled().then(Instant::now);
         let Some(inputs) = collect_query_inputs(context, position, &self.state, cx) else {
             return Task::ready(Ok(Vec::new()));

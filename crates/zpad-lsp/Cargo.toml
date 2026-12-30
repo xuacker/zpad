@@ -1,0 +1,24 @@
+[package]
+name = "zpad-lsp"
+description = "Language server client: processes, message transport and document sync (adapted from Winc's winc-lsp)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+globset = { version = "0.4", default-features = false }
+notify.workspace = true
+ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+
+# 按进程组终止服务器及其派生的进程。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
